@@ -11,6 +11,8 @@
 #include "thread/failure_cleanup_deadline.h"
 
 #include <QCoreApplication>
+#include <QDateTime>
+#include <QDebug>
 #include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>

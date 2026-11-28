@@ -13,6 +13,8 @@
 #include "capture/test_hook_gate.h"
 
 #include <QCoreApplication>
+#include <QDateTime>
+#include <QDebug>
 #include <QElapsedTimer>
 #include <QEventLoop>
 #include <QFile>
@@ -32,6 +34,20 @@
 
 namespace {
 using namespace subtitle;
+inline QDebug finishLog(quint64 job, const char *event)
+{
+    return qInfo() << "[SubDiag:finish] utcMs=" << QDateTime::currentMSecsSinceEpoch()
+                   << "job=" << job << event;
+}
+struct FinishTrace {
+    quint64 job;
+    const char *event;
+    QElapsedTimer elapsed;
+    FinishTrace(quint64 id, const char *name) : job(id), event(name) {
+        elapsed.start(); finishLog(job, event) << "enter";
+    }
+    ~FinishTrace() { finishLog(job, event) << "exit elapsedMs=" << elapsed.elapsed(); }
+};
 std::filesystem::path pathOf(const QString &s) { return std::filesystem::u8path(s.toUtf8().toStdString()); }
 QString stringOf(const std::filesystem::path &p) { return QString::fromStdString(p.u8string()); }
 // Private wire between Runner and Service: 0 queued, 1 live, 2 finishing,

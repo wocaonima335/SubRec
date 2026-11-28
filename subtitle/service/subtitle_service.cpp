@@ -13,6 +13,8 @@
 #include "subtitle/tap/audio_tap.h"
 #include "capture/test_hook_gate.h"
 #include <QCoreApplication>
+#include <QDateTime>
+#include <QDebug>
 #include <QDir>
 #include <QFileInfo>
 #include <QProcess>
@@ -24,6 +26,20 @@
 
 namespace {
 using namespace subtitle;
+inline QDebug finishLog(quint64 job, const char *event)
+{
+    return qInfo() << "[SubDiag:finish] utcMs=" << QDateTime::currentMSecsSinceEpoch()
+                   << "job=" << job << event;
+}
+struct FinishTrace {
+    quint64 job;
+    const char *event;
+    QElapsedTimer elapsed;
+    FinishTrace(quint64 id, const char *name) : job(id), event(name) {
+        elapsed.start(); finishLog(job, event) << "enter";
+    }
+    ~FinishTrace() { finishLog(job, event) << "exit elapsedMs=" << elapsed.elapsed(); }
+};
 QString hook(const char *name) { auto value = capture::test::hookEnvironment(name); return value ? QString::fromUtf8(value) : QString{}; }
 std::unique_ptr<QSettings> settings() {
     auto ini = hook("SUBREC_TEST_ASR_SETTINGS");
