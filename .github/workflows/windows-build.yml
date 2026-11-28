@@ -33,6 +33,9 @@
 #   job only runs it as a smoke test of the freshly built DLLs. See packaging/ffmpeg/README.md.
 # - Artifacts are unsigned: Windows SmartScreen will warn ("More info" -> "Run anyway").
 #   Verify the published SHA256 instead (see README).
+# workflow_dispatch fast=true keeps FFmpeg and build/ci + build/ci-tests only.
+# FFmpeg has no cache and still cross-compiles; the existing Qt cache is reused.
+# test_filter only selects build/ci-tests; fast mode never runs asr-msvc-only tests.
 name: windows-build
 
 on:
@@ -42,6 +45,17 @@ on:
     tags: ['v*']
   pull_request:
   workflow_dispatch:
+    inputs:
+      test_filter:
+        description: 'CTest -R regex for build/ci-tests only; empty keeps the full existing ci set'
+        type: string
+        required: false
+        default: ''
+      fast:
+        description: 'Tests only: skip packaging and asr-msvc (its tests do not run), autotest and release'
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -146,9 +160,11 @@ jobs:
         run: python packaging/installer/package.py version
 
       - name: Test installer packaging helpers
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.fast == true) }}
         run: python packaging/installer/test_package.py -v
 
       - name: Check installer translation inputs
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.fast == true) }}
         shell: pwsh
         run: |
           foreach ($file in 'ChineseSimplified.isl', 'ChineseSimplified.LICENSE.txt') {
@@ -259,12 +275,20 @@ jobs:
 
       - name: Run device-independent tests
         timeout-minutes: 10
+        shell: pwsh
+        env:
+          SUBREC_CI_TEST_FILTER: ${{ github.event_name == 'workflow_dispatch' && inputs.test_filter || '' }}
         # Release FFmpeg omits AAC decoding, lavfi and file fixture components.
         # PowerShell parser tests remain available to PC2's full test build.
-        run: >
-          ctest --test-dir build/ci-tests -L "^ci$"
-          -LE "^(device|needs_ffmpeg_test_components|needs_powershell|needs_asr_model)$"
-          --output-on-failure --timeout 180 --no-tests=error
+        # Pass the optional regex as one argument; default/push/PR append no -R.
+        run: |
+          $ctestFilterArgs = @()
+          if ($env:SUBREC_CI_TEST_FILTER) {
+            $ctestFilterArgs = @('-R', $env:SUBREC_CI_TEST_FILTER)
+          }
+          ctest --test-dir build/ci-tests -L "^ci$" `
+          -LE "^(device|needs_ffmpeg_test_components|needs_powershell|needs_asr_model)$" `
+          --output-on-failure --timeout 180 --no-tests=error @ctestFilterArgs
 
       # AI subtitle (M0 skeleton, docs/subtitle/work-packages.md): every subtitle library including the
       # Qt targets, the per-header checks and the ASR host from tools/asr_host, built with this MinGW
@@ -292,6 +316,7 @@ jobs:
           Write-Host $ver
 
       - name: Compile subtitle UI hooks (test configuration only)
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.fast == true) }}
         shell: pwsh
         run: |
           # Start with NEW_UI enabled so shell_module AUTOMOC sees all Q_OBJECT sources.
@@ -311,6 +336,7 @@ jobs:
       # Shared portable/installer payload: new UI and subtitles, with test hooks stripped.
       # CMake links subtitle libraries into appSubRec.exe; it does not POST_BUILD-copy asr/.
       - name: Configure new UI integration
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.fast == true) }}
         shell: pwsh
         run: >
           cmake -S . -B build/ci-new-ui -G Ninja
@@ -324,9 +350,11 @@ jobs:
           -DSUBREC_STRIP_TEST_HOOKS=ON
 
       - name: Build new UI integration
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.fast == true) }}
         run: cmake --build build/ci-new-ui --target appSubRec --parallel
 
       - name: Deploy (windeployqt)
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.fast == true) }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -359,6 +387,7 @@ jobs:
       # texts from the MinGW toolchain. Tag builds fail on a missing file; other builds get
       # licenses/INCOMPLETE-DO-NOT-DISTRIBUTE.txt.
       - name: Package license material
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.fast == true) }}
         shell: pwsh
         env:
           IS_RELEASE: ${{ startsWith(github.ref, 'refs/tags/v') }}
@@ -413,6 +442,7 @@ jobs:
       # This step re-checks the artifact. Tag builds fail on any problem; other builds get
       # sources/INCOMPLETE-DO-NOT-DISTRIBUTE.txt.
       - name: Package corresponding source (GPL)
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.fast == true) }}
         shell: pwsh
         env:
           IS_RELEASE: ${{ startsWith(github.ref, 'refs/tags/v') }}
@@ -484,6 +514,7 @@ jobs:
           Get-ChildItem $srcFull | Select-Object Name, Length
 
       - name: Install pinned Inno Setup
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.fast == true) }}
         shell: pwsh
         # Historical implementation notes below (superseded by coordinator verification on 2026-11-12):
         # 6.4.3 is a candidate pin, NOT verified online in the implementation sandbox.
@@ -503,6 +534,7 @@ jobs:
           Write-Host 'Compiler engine version: Inno Setup 6.7.1 confirmed'
 
       - name: Prepare installer payload and upgrade cleanup
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.fast == true) }}
         id: package
         shell: pwsh
         env:
@@ -513,6 +545,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Installer preparation failed' }
 
       - name: Build unsigned installer
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.fast == true) }}
         shell: pwsh
         env:
           APP_VERSION: ${{ steps.ver.outputs.version }}
@@ -527,6 +560,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "ISCC failed: $LASTEXITCODE" }
 
       - name: Installer smoke test (install, upgrade, uninstall)
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.fast == true) }}
         timeout-minutes: 10
         shell: pwsh
         env:
@@ -534,7 +568,7 @@ jobs:
         run: ./packaging/installer/smoke-test.ps1 -Setup "out/$env:ASSET_STEM-win64-setup.exe"
 
       - name: Preserve installer test logs
-        if: always()
+        if: ${{ always() && !(github.event_name == 'workflow_dispatch' && inputs.fast == true) }}
         uses: actions/upload-artifact@v4
         with:
           name: installer-test-logs-${{ github.run_id }}-${{ github.run_attempt }}
@@ -543,12 +577,14 @@ jobs:
           retention-days: 14
 
       - name: Portable zip, corresponding source and SHA256SUMS
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.fast == true) }}
         shell: pwsh
         env:
           ASSET_STEM: ${{ steps.package.outputs.stem }}
         run: python packaging/installer/package.py bundle --stem "$env:ASSET_STEM"
 
       - uses: actions/upload-artifact@v4
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.fast == true) }}
         with:
           name: ${{ steps.package.outputs.stem }}-win64
           path: out/
@@ -557,6 +593,7 @@ jobs:
 
       # Reuse the fourth build tree; do not add another configure/build or alter dist/SubRec.
       - name: Deploy autotest application (windeployqt, hooks on)
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.fast == true) }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -615,6 +652,7 @@ jobs:
           '@ | Set-Content -LiteralPath "$out/README.txt" -Encoding utf8
 
       - name: Upload autotest application for ASR assembly
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.fast == true) }}
         uses: actions/upload-artifact@v4
         with:
           name: ${{ steps.ver.outputs.stem }}-win64-autotest-app
@@ -623,6 +661,7 @@ jobs:
           retention-days: 14
 
   asr-msvc:
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.fast == true) }}
     runs-on: windows-latest
     timeout-minutes: 30
     env:
@@ -802,6 +841,7 @@ jobs:
 
   # Only this test bundle depends on ASR; official packaging and release stay independent.
   autotest:
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.fast == true) }}
     needs: [build, asr-msvc]
     runs-on: windows-latest
     steps:
@@ -844,7 +884,7 @@ jobs:
 
   release:
     needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: ${{ startsWith(github.ref, 'refs/tags/v') && !(github.event_name == 'workflow_dispatch' && inputs.fast == true) }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write   # only used to create a draft release on tags
