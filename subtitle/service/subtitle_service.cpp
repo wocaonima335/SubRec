@@ -4,6 +4,8 @@
 // Package D: the preceding comments describe the replaced M0 stub.
 // ---- SubtitleService ----
 #include "subtitle/service/subtitle_service.h"
+#include "subtitle/service/subtitle_diagnostics.h"
+#include <atomic>
 #include "subtitle/service/subtitle_job_runner.h"
 #include "subtitle/host/asr_host_client_factory.h"
 #include "subtitle/audio/ingest_worker.h"
@@ -37,11 +39,17 @@ QString hostPath() {
 #endif
     return path;
 }
+struct IngestDiagnostics {
+    std::atomic<qint64> committed{0}, written{0}, sampledUtcMs{0};
+};
 struct Ingest {
     std::shared_ptr<AudioTap> tap;
     std::shared_ptr<PcmSpool> spool;
     std::unique_ptr<IngestWorker> worker;
     bool ended = false, finalized = false, reportedError = false;
+    bool joinWaiting = false;
+    std::shared_ptr<IngestDiagnostics> diagnostic;
+    QElapsedTimer joinElapsed;
 };
 // Created and destroyed on the subtitle thread. All disk and ingest joins happen here.
 struct ServiceWorker : QObject {
@@ -53,8 +61,8 @@ struct ServiceWorker : QObject {
     SteadyClock clock;
     QTimer timer;
     std::map<JobId, Ingest> ingests;
-    void begin(JobId id, QString video, std::shared_ptr<AudioTap> tap, EngineRequest request, LiveConfig live, bool realtime) {
-        Ingest in; in.tap = tap; in.spool = std::make_shared<PcmSpool>();
+    void begin(JobId id, QString video, std::shared_ptr<AudioTap> tap, EngineRequest request, LiveConfig live, bool realtime, std::shared_ptr<IngestDiagnostics> diagnostic) {
+        Ingest in; in.diagnostic = std::move(diagnostic); in.tap = tap; in.spool = std::make_shared<PcmSpool>();
         auto path = std::filesystem::u8path(video.toUtf8().toStdString()); path.replace_extension(".subtitle.wav");
         auto st = in.spool->create(path);
         if (st.ok()) { in.worker = std::make_unique<IngestWorker>(tap, in.spool, clock); st = in.worker->start(); }
@@ -65,6 +73,9 @@ struct ServiceWorker : QObject {
     void poll() {
         for (auto it = ingests.begin(); it != ingests.end();) {
             auto &[id, in] = *it;
+            in.diagnostic->committed.store(in.spool->committedSamples(), std::memory_order_relaxed);
+            in.diagnostic->written.store(in.spool->writtenSamples(), std::memory_order_relaxed);
+            in.diagnostic->sampledUtcMs.store(QDateTime::currentMSecsSinceEpoch(), std::memory_order_relaxed);
             runner->notifyCommitted(id, in.spool->committedSamples());
             const auto splice = in.spool->takeSplice(); if (splice >= 0) runner->notifySplice(id, splice);
             auto error = in.worker->lastError();
@@ -72,7 +83,17 @@ struct ServiceWorker : QObject {
                 in.reportedError = true; runner->cancelJob(id);
                 emit runner->levelChanged(id, 4, "spool"); emit runner->jobFailed(id, int(error.code), QString::fromStdString(error.message));
             }
+            if (in.ended && !in.joinWaiting) {
+                in.joinWaiting = true; in.joinElapsed.start();
+                finishLog(id, "ingest join(0) first-wait") << "committed=" << in.spool->committedSamples()
+                                                         << "written=" << in.spool->writtenSamples();
+            }
             if (in.ended && in.worker->join(std::chrono::milliseconds(0))) {
+                finishLog(id, "ingest join(0) success") << "waitMs=" << in.joinElapsed.elapsed()
+                    << "committed=" << in.spool->committedSamples() << "written=" << in.spool->writtenSamples();
+                in.diagnostic->committed.store(in.spool->committedSamples(), std::memory_order_relaxed);
+                in.diagnostic->written.store(in.spool->writtenSamples(), std::memory_order_relaxed);
+                in.diagnostic->sampledUtcMs.store(QDateTime::currentMSecsSinceEpoch(), std::memory_order_relaxed);
                 // publish/finalize happened before the successful join.
                 runner->notifyCommitted(id, in.spool->committedSamples());
                 const auto lastSplice = in.spool->takeSplice(); if (lastSplice >= 0) runner->notifySplice(id, lastSplice);
@@ -82,10 +103,13 @@ struct ServiceWorker : QObject {
         }
     }
     void end(JobId id, bool finalized) {
+        FinishTrace trace(id, "ServiceWorker end");
         auto it = ingests.find(id); if (it == ingests.end()) return;
         it->second.ended = true; it->second.finalized = finalized;
         // RecordingAudioHook's end is after the producer has stopped.
-        it->second.tap->finish(); poll();
+        finishLog(id, "tap finish start");
+        it->second.tap->finish();
+        finishLog(id, "tap finish end"); poll();
     }
     void shutdown(int timeoutMs) {
         QElapsedTimer elapsed; elapsed.start();
@@ -111,6 +135,7 @@ struct ServiceState : QObject {
         factory = std::make_unique<DefaultAsrHostClientFactory>(hostPath(), args);
         runner = new SubtitleJobRunner(factory.get());
         worker = new ServiceWorker(runner);
+        runnerDiagnostic = runnerProgressDiagnostics(runner);
         runner->moveToThread(&thread); thread.setObjectName("subtitle");
         connect(&thread, &QThread::finished, runner, &QObject::deleteLater);
         connect(runner, &SubtitleJobRunner::stateChanged, this, [this](quint64 id, int state, double progress, double lag) {
@@ -137,7 +162,8 @@ struct ServiceState : QObject {
             emit this->q->jobProgress(videos[id], state, int(progress * 100)); emit this->q->changed();
         });
         connect(runner, &SubtitleJobRunner::currentSplitChanged, this, [this](JobId id, QString c, QString t) {
-            if (id != current) return; pendingConfirmed = c; pendingTentative = t;
+            if (id != current) return;
+            pendingConfirmed = c; pendingTentative = t;
         });
         connect(runner, &SubtitleJobRunner::levelChanged, this, [this](JobId id, int l, QString why) {
             if (id != current) return; level = l;
@@ -171,6 +197,8 @@ struct ServiceState : QObject {
     bool available = false, closing = false, recording = false;
     QString mode = "off", state = "off", lastSrt, error, video, confirmed, tentative, pendingConfirmed, pendingTentative, reason;
     double progress = 0, lag = 0; int level = 0;
+    std::shared_ptr<IngestDiagnostics> diagnostic = std::make_shared<IngestDiagnostics>();
+    std::shared_ptr<const RunnerProgressDiagnostics> runnerDiagnostic;
     EngineRequest request; LiveConfig live;
     SubtitleService::EngineRequestProvider engineRequestProvider;
 };
@@ -215,16 +243,21 @@ std::shared_ptr<AudioTap> SubtitleService::beginRecording(const std::filesystem:
         auto tap = std::make_shared<AudioTap>(); const auto id = ++s->current;
         s->video = QString::fromStdString(path.u8string()); s->videos[id] = s->video;
         s->recording = true; s->state = "live"; s->level = s->mode == "after" ? 3 : 0;
+        s->diagnostic = std::make_shared<IngestDiagnostics>();
         s->progress = s->lag = 0; s->error.clear(); s->lastSrt.clear(); s->reason.clear();
         s->pendingConfirmed.clear(); s->pendingTentative.clear();
         auto w = s->worker; auto video = s->video; auto live = s->live; const bool realtime = s->mode == "live";
-        QMetaObject::invokeMethod(s->runner, [w, id, video, tap, request, live, realtime] { w->begin(id, video, tap, request, live, realtime); }, Qt::QueuedConnection);
+        auto diagnostic = s->diagnostic;
+        QMetaObject::invokeMethod(s->runner, [w, id, video, tap, request, live, realtime, diagnostic] { w->begin(id, video, tap, request, live, realtime, diagnostic); }, Qt::QueuedConnection);
         emit changed(); return tap;
     } catch (...) { return {}; }
 }
 void SubtitleService::endRecording(bool finalized) noexcept {
     try {
-        auto s = stateOf(this); if (!s->recording || s->closing) return;
+        auto s = stateOf(this);
+        FinishTrace trace(s->current, "SubtitleService endRecording");
+        finishLog(s->current, "endRecording request") << "finalized=" << finalized << "recording=" << s->recording << "closing=" << s->closing;
+        if (!s->recording || s->closing) return;
         s->recording = false; s->state = finalized ? "finishing" : "idle";
         auto w = s->worker; auto id = s->current;
         QMetaObject::invokeMethod(s->runner, [w, id, finalized] { w->end(id, finalized); }, Qt::QueuedConnection); emit changed();
@@ -271,4 +304,16 @@ void SubtitleService::shutdown(int timeoutMs) {
     auto s = stateOf(this); if (s->closing) return; s->closing = true; s->recording = false;
     auto w = s->worker; auto t = &s->thread;
     QMetaObject::invokeMethod(s->runner, [w, t, timeoutMs] { w->shutdown(std::max(0, timeoutMs)); t->quit(); }, Qt::QueuedConnection);
+}
+
+subtitle::ServiceDiagnostics subtitle::serviceDiagnostics(const SubtitleService *service)
+{
+    const auto s = stateOf(service);
+    ServiceDiagnostics result;
+    result.committed16k = s->diagnostic->committed.load(std::memory_order_relaxed);
+    result.written16k = s->diagnostic->written.load(std::memory_order_relaxed);
+    result.sampledUtcMs = s->diagnostic->sampledUtcMs.load(std::memory_order_relaxed);
+    if (s->runnerDiagnostic->job.load(std::memory_order_acquire) == s->current)
+        result.lastProgressUtcMs = s->runnerDiagnostic->lastProgressUtcMs.load(std::memory_order_relaxed);
+    return result;
 }

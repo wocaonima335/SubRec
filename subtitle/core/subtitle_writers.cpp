@@ -1,4 +1,6 @@
 #include "subtitle/core/subtitle_writers.h"
+#include "subtitle/core/diagnostic_log.h"
+#include <chrono>
 
 #include <algorithm>
 #include <cerrno>
@@ -29,6 +31,62 @@ namespace subtitle {
 namespace testing { thread_local int64_t atomicFailAfter = -1; }
 #endif
 namespace {
+// Per-thread windows avoid cross-job locks on the synchronous write path.
+struct WriteDiagnostic {
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point start = Clock::now(), stageAt = start;
+    const char *stage = "open", *failedStage = nullptr, *targetKind = "other";
+    double openMs = 0, writeMs = 0, flushMs = 0, closeMs = 0, renameMs = 0;
+    unsigned long nativeError = 0;
+    bool success = false;
+    size_t bytes;
+    explicit WriteDiagnostic(size_t size) : bytes(size) {}
+    void mark(const char *next, double &elapsed) {
+        const auto now = Clock::now();
+        elapsed = std::chrono::duration<double, std::milli>(now - stageAt).count();
+        stageAt = now; stage = next;
+    }
+    void error() {
+        if (failedStage) return;
+        failedStage = stage;
+#ifdef _WIN32
+        nativeError = GetLastError();
+#else
+        nativeError = static_cast<unsigned long>(errno);
+#endif
+    }
+    ~WriteDiagnostic() {
+        const auto now = Clock::now();
+        const double total = std::chrono::duration<double, std::milli>(now - start).count();
+        // Include the unfinished stage on early returns (open/rename errors, exceptions).
+        if (!success) {
+            const double tail = std::chrono::duration<double, std::milli>(now - stageAt).count();
+            if (stage == std::string_view("open")) openMs += tail;
+            else if (stage == std::string_view("write")) writeMs += tail;
+            else if (stage == std::string_view("flush")) flushMs += tail;
+            else if (stage == std::string_view("close")) closeMs += tail;
+            else if (stage == std::string_view("rename") && (!failedStage || std::string_view(failedStage) == "rename")) renameMs += tail;
+        }
+        static thread_local auto window = now;
+        static thread_local uint64_t count = 0;
+        static thread_local double maximum = 0;
+        ++count; maximum = std::max(maximum, total);
+        char line[640];
+        if (!success || total > 50) {
+            std::snprintf(line, sizeof line,
+                "[SubDiag:write] call kind=%s bytes=%llu ok=%d totalMs=%.3f openMs=%.3f writeMs=%.3f flushMs=%.3f closeMs=%.3f renameMs=%.3f failedStage=%s nativeError=%lu",
+                targetKind, static_cast<unsigned long long>(bytes), int(success), total, openMs, writeMs, flushMs, closeMs, renameMs,
+                success ? "none" : (failedStage ? failedStage : stage), nativeError);
+            diagnostic::log(line);
+        }
+        if (now - window >= std::chrono::seconds(10)) {
+            std::snprintf(line, sizeof line, "[SubDiag:write] summary count=%llu maxMs=%.3f windowMs=%.0f",
+                static_cast<unsigned long long>(count), maximum,
+                std::chrono::duration<double, std::milli>(now - window).count());
+            diagnostic::log(line); window = now; count = 0; maximum = 0;
+        }
+    }
+};
 std::string newlineText(std::string_view text, std::string_view nl)
 {
     std::string out;
@@ -387,20 +445,25 @@ bool parseSrt(std::string_view input, std::vector<Cue> &out)
 
 Status writeFileAtomic(const std::filesystem::path &target, std::string_view bytes)
 {
+    WriteDiagnostic diag(bytes.size());
     // The Runner serializes writes to a given target (the frozen .tmp convention).
     std::filesystem::path temp;
     bool ownsTemp = false;
     auto cleanup = [&] { if (ownsTemp) { std::error_code ec; std::filesystem::remove(temp, ec); } };
     try {
         if (target.empty() || target.filename().empty()) return Status::error(ErrorCode::InvalidArgument, "Empty subtitle target");
+        const auto extension = target.extension();
+        diag.targetKind = extension == ".part" ? "part" : extension == ".srt" ? "srt"
+            : extension == ".json" ? "sidecar" : "other";
         temp = target; temp += ".tmp";
 #ifdef _WIN32
         HANDLE file = CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (file == INVALID_HANDLE_VALUE) return Status::error(ErrorCode::SrtTargetNotWritable, "Cannot create subtitle temporary file");
+        if (file == INVALID_HANDLE_VALUE) { diag.error(); return Status::error(ErrorCode::SrtTargetNotWritable, "Cannot create subtitle temporary file"); }
 #else
         const int file = ::open(temp.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0666);
-        if (file < 0) return Status::error(ErrorCode::SrtTargetNotWritable, "Cannot create subtitle temporary file");
+        if (file < 0) { diag.error(); return Status::error(ErrorCode::SrtTargetNotWritable, "Cannot create subtitle temporary file"); }
 #endif
+        diag.mark("write", diag.openMs);
         ownsTemp = true;
         bool good = true;
         size_t offset = 0;
@@ -408,40 +471,46 @@ Status writeFileAtomic(const std::filesystem::path &target, std::string_view byt
             size_t count = std::min<size_t>(bytes.size() - offset, 65536);
 #ifdef SUBREC_CORE_TEST_SEAM
             if (testing::atomicFailAfter >= 0) {
-                if (offset >= uint64_t(testing::atomicFailAfter)) { good = false; break; }
+                if (offset >= uint64_t(testing::atomicFailAfter)) { diag.error(); good = false; break; }
                 count = std::min(count, size_t(testing::atomicFailAfter) - offset);
             }
 #endif
 #ifdef _WIN32
             DWORD written = 0;
-            if (!WriteFile(file, bytes.data() + offset, DWORD(count), &written, nullptr) || !written) { good = false; break; }
+            if (!WriteFile(file, bytes.data() + offset, DWORD(count), &written, nullptr) || !written) { diag.error(); good = false; break; }
 #else
             const auto written = ::write(file, bytes.data() + offset, count);
             if (written < 0 && errno == EINTR) continue;
-            if (written <= 0) { good = false; break; }
+            if (written <= 0) { diag.error(); good = false; break; }
 #endif
             offset += size_t(written);
         }
+        diag.mark("flush", diag.writeMs);
 #ifdef _WIN32
-        if (good && !FlushFileBuffers(file)) good = false;
-        if (!CloseHandle(file)) good = false;
+        if (good && !FlushFileBuffers(file)) { diag.error(); good = false; }
+        diag.mark("close", diag.flushMs);
+        if (!CloseHandle(file)) { diag.error(); good = false; }
 #else
         if (good) {
             int flushed;
             do { flushed = ::fsync(file); } while (flushed < 0 && errno == EINTR);
-            if (flushed < 0) good = false;
+            if (flushed < 0) { diag.error(); good = false; }
         }
-        if (::close(file) != 0) good = false;
+        diag.mark("close", diag.flushMs);
+        if (::close(file) != 0) { diag.error(); good = false; }
 #endif
+        diag.mark("rename", diag.closeMs);
         if (!good) { cleanup(); return Status::error(ErrorCode::SrtWriteFailed, "Writing/flushing subtitle temporary file failed"); }
 #ifdef _WIN32
         if (!MoveFileExW(temp.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
 #else
         if (::rename(temp.c_str(), target.c_str()) != 0) {
 #endif
-            cleanup(); return Status::error(ErrorCode::SrtRenameFailed, "Replacing subtitle target failed");
+            diag.error(); cleanup(); return Status::error(ErrorCode::SrtRenameFailed, "Replacing subtitle target failed");
         }
+        diag.mark("done", diag.renameMs);
         ownsTemp = false;
+        diag.success = true;
         return Status::success();
     } catch (const std::bad_alloc &) {
         cleanup(); return Status::error(ErrorCode::OutOfMemory);

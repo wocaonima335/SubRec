@@ -17,6 +17,7 @@ namespace {
 struct File {
     std::FILE *stream = nullptr;
     Status error;
+    std::atomic<int64_t> diagnosticWritten{0};
     bool finalized = false;
     ~File() { if (stream) std::fclose(stream); }
 };
@@ -111,6 +112,7 @@ Status PcmSpool::append(const float *pcm, size_t n) try
         }
         const size_t written = std::fwrite(bytes.data(), 1, count * 2, file->stream);
         m_written += int64_t(written / 2);
+        file->diagnosticWritten.store(m_written, std::memory_order_relaxed);
         if (written != count * 2) return file->error = ioError(ErrorCode::SpoolWriteFailed);
         pcm += count;
         n -= count;
@@ -143,7 +145,12 @@ Status PcmSpool::finalize() try
 }
 catch (const std::bad_alloc &) { return Status::error(ErrorCode::OutOfMemory); }
 catch (...) { return Status::error(ErrorCode::SpoolFinalizeFailed); }
-int64_t PcmSpool::writtenSamples() const noexcept { return m_written; }
+// A diagnostic reader may sample this mirror while append is active; never read
+// the writer-owned m_written concurrently. The File lifetime is owned by the job.
+int64_t PcmSpool::writtenSamples() const noexcept {
+    const auto *file = static_cast<const File *>(m_file);
+    return file ? file->diagnosticWritten.load(std::memory_order_relaxed) : 0;
+}
 std::filesystem::path PcmSpool::path() const { return m_path; }
 int64_t PcmSpool::committedSamples() const noexcept { return m_committed.load(std::memory_order_acquire); }
 int64_t PcmSpool::takeSplice() noexcept { return m_splice.exchange(-1, std::memory_order_acq_rel); }

@@ -29,6 +29,7 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <utility>
@@ -116,6 +117,7 @@ private:
         };
         std::vector<Cmd> cmds;
         bool paused = false;
+        uint64_t pauseRevision = 0;
         bool cancelled = false;
         bool finishing = false;
         int64_t finishTotal = 0;
@@ -133,6 +135,14 @@ private:
     void decodeLoopLive(JobInfo job);
     void decodeLoopRefine(subtitle::proto::Refine rf);
     void sendError(subtitle::JobId job, subtitle::Status st);
+    template <typename... T> void diag(subtitle::JobId job, const T &...fields) {
+        try {
+            std::ostringstream line;
+            line << "[SubDiag:host] monoMs=" << nowMs() << " job=" << job << ' ';
+            (line << ... << fields);
+            m_io.write(subtitle::proto::Log{"info", line.str()});
+        } catch (...) {} // Diagnostic allocation must not abort a job.
+    }
     void setState(int s) { m_state.store(s, std::memory_order_relaxed); }
 
     HostOptions m_opt;
@@ -142,6 +152,8 @@ private:
     std::unique_ptr<IAsrEngine> m_engine;
     std::unique_ptr<IVad> m_vad;
     subtitle::LiveConfig m_live;
+    std::string m_diagConfig;
+    int m_loadedThreads = 0;
 
     Shared m_sh;
     std::thread m_decodeThread;
@@ -157,6 +169,7 @@ private:
 
 void HostRuntime::sendError(subtitle::JobId job, subtitle::Status st)
 {
+    diag(job, "error code=", static_cast<int>(st.code));
     m_io.write(subtitle::proto::Error{job, static_cast<int>(st.code), st.message});
 }
 
@@ -201,6 +214,21 @@ void HostRuntime::handleLoad(const subtitle::proto::Load &ld)
     m_engine = std::move(engine);
     m_vad = std::move(vad);
     m_live = ld.live;
+    m_loadedThreads = ld.request.threads;
+    // Identifiers only: never log model directories, prompts or environment values.
+    const auto identifier = [](const std::string &value) {
+        return value.size() <= 80 && value.find_first_not_of(
+            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-") == std::string::npos
+            ? value : std::string("<non-identifier>");
+    };
+    std::ostringstream config;
+    config << "engine=" << identifier(engineId) << " model=" << identifier(ld.request.modelId)
+           << " backend=" << identifier(backend) << " threads=" << m_loadedThreads
+           << " partialIntervalMs=" << m_live.partialIntervalMs << " maxSegmentMs=" << m_live.maxSegmentMs
+           << " vad.threshold=" << ld.request.vad.threshold << " vad.minSpeechMs=" << ld.request.vad.minSpeechMs
+           << " vad.minSilenceMs=" << ld.request.vad.minSilenceMs << " vad.speechPadMs=" << ld.request.vad.speechPadMs
+           << " vad.maxSegmentMs=" << ld.request.vad.maxSegmentMs;
+    m_diagConfig = config.str();
     setState(kStateIdle);
     m_io.write(subtitle::proto::Loaded{backend.empty() ? std::string("cpu") : backend, loadMs, ""});
 }
@@ -301,6 +329,7 @@ void HostRuntime::startDecodeRefine(subtitle::proto::Refine rf)
 
 void HostRuntime::stopDecodeThread()
 {
+    if (m_decodeThread.joinable()) diag(0, "control received stopDecodeThread");
     {
         std::lock_guard<std::mutex> lock(m_sh.mu);
         m_sh.stop = true;
@@ -313,6 +342,7 @@ void HostRuntime::stopDecodeThread()
     std::lock_guard<std::mutex> lock(m_sh.mu);
     m_sh.cmds.clear();
     m_sh.paused = false;
+    m_sh.pauseRevision = 0;
     m_sh.cancelled = false;
     m_sh.finishing = false;
     m_sh.finishTotal = 0;
@@ -329,6 +359,7 @@ void HostRuntime::decodeLoopLive(JobInfo job)
     // - 同段不冲突：重启后 VAD 从静音初始化，段起点 ≥ resumeFrom16k（minBegin 钳制），
     //   新 id ≥ resumeFrom16k > 历史全部 id；与重启前同一段的编号相比只增不减。
     // - 故障注入（crashAtSeg 等）保持按本地段号计数，见 fakeInjectionSegBase。
+    diag(job.id, "start ", m_diagConfig);
     SegmentStateMachine ssm;
     ssm.configure(m_live, job.resumeFrom16k, job.resumeFrom16k);
     fakeInjectionSegBase().store(job.resumeFrom16k, std::memory_order_relaxed);
@@ -344,6 +375,48 @@ void HostRuntime::decodeLoopLive(JobInfo job)
     // splice 按位置排队：先把音频喂到拼接点、再强制封口（IO 线程可能在解码线程观察到语音
     // 开始之前就已送达 splice，若立即应用会是 no-op）。到达顺序即位置顺序（主进程按序发送）。
     std::deque<int64_t> pendingSplices;
+    int64_t diagAt = nowMs(), lastB = -1, lastE = -1;
+    uint64_t partialCount = 0, repeated = 0, finalCount = 0, pauseRevision = 0;
+    double partialMin = 0, partialMax = 0, partialSum = 0;
+    std::string finalRanges;
+    int64_t lastCommitted = fedUpto, lastFinishTotal = 0;
+    bool lastFinishing = false, doneSent = false;
+    auto summary = [&](bool finishing, int64_t total, bool force) {
+        const auto now = nowMs();
+        if (!force && now - diagAt < 5000) return;
+        size_t pending; bool paused;
+        { std::lock_guard<std::mutex> lock(m_sh.mu); pending = m_sh.cmds.size(); paused = m_sh.paused; }
+        diag(job.id, "summary windowMs=", now - diagAt, " reader=", m_reader->committed(),
+             " committed=", lastCommitted, " fedUpto=", fedUpto, " finishTotal=", total,
+             " finishing=", finishing, " finishApplied=", finishApplied, " paused=", paused,
+             " pendingCmds=", pending, " pendingSplices=", pendingSplices.size(),
+             " partialN=", partialCount, " decodeMs.min/avg/max=", partialMin, '/',
+             partialCount ? partialSum / static_cast<double>(partialCount) : 0, '/', partialMax,
+             " partial.id/b16k/e16k/seq=", partialSeg, '/', lastB, '/', lastE, '/', partialSeq,
+             " repeatedRange=", repeated, " finalN=", finalCount, " final.id/b/e/decodeMs=", finalRanges,
+             " done.finishing/applied/fed/idle/vadQuiet=", finishing, '/', finishApplied, '/',
+             fedUpto >= total, '/', ssm.idle(), '/', !m_vad->inSpeech());
+        diagAt = now; partialCount = repeated = finalCount = 0;
+        partialMin = partialMax = partialSum = 0; finalRanges.clear();
+    };
+    auto applyCommands = [&] {
+        for (const Shared::Cmd &cmd : m_sh.cmds) {
+            if (cmd.kind == Shared::Cmd::Splice) {
+                pendingSplices.push_back(cmd.a);
+                diag(job.id, "control queued splice at16k=", cmd.a);
+            } else {
+                ssm.setPartialIntervalMs(static_cast<int>(cmd.a));
+                diag(job.id, "control applied setLevel partialIntervalMs=", cmd.a,
+                     " threadsUnchanged=", m_loadedThreads);
+            }
+        }
+        m_sh.cmds.clear();
+        if (pauseRevision != m_sh.pauseRevision) {
+            diag(job.id, "control observed pause/resume paused=", m_sh.paused,
+                 " revision=", m_sh.pauseRevision, " requestsSinceObserved=", m_sh.pauseRevision - pauseRevision);
+            pauseRevision = m_sh.pauseRevision;
+        }
+    };
 
     for (; !aborted;) {
         bool finishing = false;
@@ -353,34 +426,30 @@ void HostRuntime::decodeLoopLive(JobInfo job)
             m_sh.cv.wait_for(lock, std::chrono::milliseconds(20), [this] {
                 return m_sh.stop || m_sh.cancelled || m_sh.finishing || !m_sh.cmds.empty();
             });
-            if (m_sh.stop || m_sh.cancelled)
+            if (m_sh.stop || m_sh.cancelled) {
+                diag(job.id, "control applied stop=", m_sh.stop, " cancel=", m_sh.cancelled);
                 break;
-            for (const Shared::Cmd &cmd : m_sh.cmds) {
-                if (cmd.kind == Shared::Cmd::Splice)
-                    pendingSplices.push_back(cmd.a);
-                else
-                    ssm.setPartialIntervalMs(static_cast<int>(cmd.a));
             }
-            m_sh.cmds.clear();
+            applyCommands();
             if (m_sh.paused) {
+                diag(job.id, "pause wait enter");
                 setState(kStatePaused);
                 m_sh.cv.wait(lock, [this] {
                     return m_sh.stop || m_sh.cancelled || m_sh.finishing || !m_sh.paused
                         || !m_sh.cmds.empty();
                 });
-                if (m_sh.stop || m_sh.cancelled)
+                diag(job.id, "pause wait exit paused=", m_sh.paused, " finish=", m_sh.finishing,
+                     " stop=", m_sh.stop, " cancel=", m_sh.cancelled);
+                if (m_sh.stop || m_sh.cancelled) {
+                    diag(job.id, "control applied stop=", m_sh.stop, " cancel=", m_sh.cancelled);
                     break;
-                for (const Shared::Cmd &cmd : m_sh.cmds) {
-                    if (cmd.kind == Shared::Cmd::Splice)
-                        pendingSplices.push_back(cmd.a);
-                    else
-                        ssm.setPartialIntervalMs(static_cast<int>(cmd.a));
                 }
-                m_sh.cmds.clear();
+                applyCommands();
                 setState(kStateDecoding);
             }
             finishing = m_sh.finishing;
             finishTotal = m_sh.finishTotal;
+            lastFinishing = finishing; lastFinishTotal = finishTotal;
         }
 
         // ---- 尾随读取新增音频并喂 VAD（不越过最近的拼接点）----
@@ -391,6 +460,7 @@ void HostRuntime::decodeLoopLive(JobInfo job)
             committed = std::min(committed, finishTotal);
         if (!pendingSplices.empty())
             committed = std::min(committed, pendingSplices.front());
+        lastCommitted = committed;
         if (fedUpto < committed) {
             subtitle::Status st = m_reader->read(fedUpto, committed, pcm);
             if (!st.ok()) {
@@ -416,6 +486,7 @@ void HostRuntime::decodeLoopLive(JobInfo job)
             pendingSplices.pop_front();
             m_vad->forceCut(at);
             ssm.onSplice(at);
+            diag(job.id, "control applied splice at16k=", at, " fedUpto=", fedUpto);
         }
 
         // ---- finish：音频已喂到 committed / total16k，现在封口（自然端点，不标 forcedCut）----
@@ -428,9 +499,12 @@ void HostRuntime::decodeLoopLive(JobInfo job)
             closed.clear();
             ssm.onFinish(finishTotal);
             finishApplied = true;
+            diag(job.id, "control applied finish total16k=", finishTotal, " fedUpto=", fedUpto);
+            summary(finishing, finishTotal, true);
         }
 
         // ---- 出 partial / final ----
+        unsigned finalsDrained = 0;
         for (;;) {
             const auto act = ssm.next(committed, nowMs(), false);
             if (act.kind == SegmentStateMachine::Action::None)
@@ -474,6 +548,16 @@ void HostRuntime::decodeLoopLive(JobInfo job)
                 p.tokens = tmp.words;
                 p.seq = partialSeq;
                 m_io.write(subtitle::proto::PartialMsg{p});
+                if (lastB == act.b16k && lastE == act.e16k) {
+                    if (!repeated) diag(job.id, "anomaly repeated partial b16k=", lastB, " e16k=", lastE);
+                    ++repeated;
+                }
+                lastB = act.b16k; lastE = act.e16k;
+                partialMin = partialCount ? std::min(partialMin, double(tmp.decodeMs)) : tmp.decodeMs;
+                partialMax = std::max(partialMax, double(tmp.decodeMs)); partialSum += tmp.decodeMs; ++partialCount;
+                // One partial per outer iteration: refresh controls and the reader watermark
+                // even when recognize() takes longer than the partial interval.
+                break;
             } else {
                 subtitle::Status st = m_reader->read(act.b16k, act.e16k, pcm);
                 if (!st.ok()) {
@@ -497,15 +581,32 @@ void HostRuntime::decodeLoopLive(JobInfo job)
                 }
                 m_decodeMsTotal.store(m_decodeMsTotal.load(std::memory_order_relaxed) + f.decodeMs,
                                       std::memory_order_relaxed);
+                ++finalCount;
+                // Emit at most eight ranges per summary, including during catch-up.
+                {
+                    std::ostringstream range;
+                    range << f.id << '/' << f.begin16k << '/' << f.end16k << '/' << f.decodeMs << ';';
+                    finalRanges += range.str();
+                }
                 m_io.write(subtitle::proto::FinalMsg{f});
                 m_io.write(subtitle::proto::Progress{job.id, act.e16k,
                                                      m_decodeMsTotal.load(std::memory_order_relaxed)});
+                summary(finishing, finishTotal, finalCount >= 8);
+                // Finals still drain in batches, but a pending control wins between decodes.
+                std::lock_guard<std::mutex> lock(m_sh.mu);
+                if (++finalsDrained >= 8 || m_sh.stop || m_sh.cancelled || !m_sh.cmds.empty()
+                    || m_sh.paused || m_sh.finishing != finishing)
+                    break;
             }
         }
         if (aborted)
             break;
 
-        if (finishing && finishApplied && fedUpto >= finishTotal && ssm.idle() && !m_vad->inSpeech()) {
+        const bool done = finishing && finishApplied && fedUpto >= finishTotal && ssm.idle() && !m_vad->inSpeech();
+        summary(finishing, finishTotal, done);
+        if (done) {
+            doneSent = true;
+            diag(job.id, "done sent");
             m_io.write(subtitle::proto::Done{job.id});
             break;
         }
@@ -516,6 +617,8 @@ void HostRuntime::decodeLoopLive(JobInfo job)
         if (m_sh.cancelled)
             m_io.write(subtitle::proto::Cancelled{job.id});
     }
+    if (!doneSent) summary(lastFinishing, lastFinishTotal, true);
+    diag(job.id, "decode exit aborted=", aborted);
     m_jobActive.store(false, std::memory_order_relaxed);
     setState(kStateIdle);
 }
@@ -621,6 +724,16 @@ int HostRuntime::run()
                                                 + subtitle::proto::typeName(m)});
             continue;
         }
+        if (std::holds_alternative<subtitle::proto::SetLevel>(m)
+            || std::holds_alternative<subtitle::proto::Splice>(m)
+            || std::holds_alternative<subtitle::proto::Pause>(m)
+            || std::holds_alternative<subtitle::proto::Resume>(m)
+            || std::holds_alternative<subtitle::proto::Finish>(m)
+            || std::holds_alternative<subtitle::proto::Cancel>(m)
+            || std::holds_alternative<subtitle::proto::Quit>(m)) {
+            try { diag(0, "control received ", subtitle::proto::encode(m)); }
+            catch (...) {} // Logging only; command dispatch must still proceed.
+        }
         if (const auto *ld = std::get_if<subtitle::proto::Load>(&m)) {
             handleLoad(*ld);
         } else if (const auto *op = std::get_if<subtitle::proto::Open>(&m)) {
@@ -639,10 +752,12 @@ int HostRuntime::run()
         } else if (std::holds_alternative<subtitle::proto::Pause>(m)) {
             std::lock_guard<std::mutex> lock(m_sh.mu);
             m_sh.paused = true;
+            ++m_sh.pauseRevision;
             m_sh.cv.notify_all();
         } else if (std::holds_alternative<subtitle::proto::Resume>(m)) {
             std::lock_guard<std::mutex> lock(m_sh.mu);
             m_sh.paused = false;
+            ++m_sh.pauseRevision;
             m_sh.cv.notify_all();
         } else if (const auto *fin = std::get_if<subtitle::proto::Finish>(&m)) {
             std::lock_guard<std::mutex> lock(m_sh.mu);

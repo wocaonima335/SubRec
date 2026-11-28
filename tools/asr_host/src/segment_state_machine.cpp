@@ -34,6 +34,8 @@ void SegmentStateMachine::configure(const subtitle::LiveConfig &live, int64_t re
     m_segBegin = 0;
     m_segId = -1;
     m_nextPartialAtMs = -1;
+    m_lastPartialSeg = -1;
+    m_lastPartialUpto = -1;
     m_pending.clear();
 }
 
@@ -146,8 +148,11 @@ SegmentStateMachine::Action SegmentStateMachine::next(int64_t committed16k, int6
     if (m_open && !partialInFlight && m_partialIntervalMs > 0 && committed16k > m_segBegin) {
         if (m_nextPartialAtMs < 0) {
             m_nextPartialAtMs = nowMs + m_partialIntervalMs;   // 只武装，不出 partial
-        } else if (nowMs >= m_nextPartialAtMs) {
+        } else if (nowMs >= m_nextPartialAtMs
+                   && (m_segId != m_lastPartialSeg || committed16k > m_lastPartialUpto)) {
             m_nextPartialAtMs = nowMs + m_partialIntervalMs;
+            m_lastPartialSeg = m_segId;
+            m_lastPartialUpto = committed16k;
             Action a;
             a.kind = Action::Partial;
             a.id = m_segId;

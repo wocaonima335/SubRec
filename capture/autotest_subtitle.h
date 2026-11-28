@@ -7,6 +7,7 @@
 #include "recorder/ffrecorder.h"
 #include "subtitle/core/subtitle_writers.h"
 #include "subtitle/service/subtitle_service.h"
+#include "subtitle/service/subtitle_diagnostics.h"
 #include "thread/failure_cleanup_deadline.h"
 
 #include <QCoreApplication>
@@ -45,8 +46,21 @@ inline void runSubtitleAutoTest(QObject *owner, SubtitleService *service,
         capture_stop::armAutoTestExitWatchdog(code, capture_stop::timeout() + std::chrono::milliseconds(1500));
         QCoreApplication::exit(code);
     };
+    const auto logPhase = [state, service = QPointer<SubtitleService>(service)](const char *event) {
+        if (!service) return;
+        const auto d = subtitle::serviceDiagnostics(service.data());
+        qInfo() << "[SubDiag:autotest] utcMs=" << QDateTime::currentMSecsSinceEpoch()
+            << "event=" << event << "phase=" << int(state->phase) << "phaseMs=" << state->elapsed.elapsed()
+            << "captureState=" << int(FFRecorder::getInstance().captureScheduler().state())
+            << "service=" << service->state() << "level=" << service->degradeLevel()
+            << "reason=" << service->degradeReason() << "lagSec=" << service->lagSeconds()
+            << "committed16k=" << d.committed16k << "written16k=" << d.written16k
+            << "sampledUtcMs=" << d.sampledUtcMs << "lastProgressUtcMs=" << d.lastProgressUtcMs
+            << "lastError=" << service->lastError();
+    };
+    logPhase("starting");
     QObject::connect(timer, &QTimer::timeout, owner,
-                     [state, service = QPointer<SubtitleService>(service), stop, exitWith, recordMs] {
+                     [state, service = QPointer<SubtitleService>(service), stop, exitWith, recordMs, logPhase] {
         if (!service) { exitWith(AutoTestBadEnvironment); return; }
         auto &recorder = FFRecorder::getInstance();
         const auto captureState = recorder.captureScheduler().state();
@@ -58,19 +72,20 @@ inline void runSubtitleAutoTest(QObject *owner, SubtitleService *service,
         case State::Starting:
             if (captureState == CaptureSchedulerState::Running) {
                 state->phase = State::Recording;
-                state->elapsed.restart();
+                state->elapsed.restart(); logPhase("recording");
             } else if (state->elapsed.elapsed() > 20000) exitWith(AutoTestNotRunning);
             break;
         case State::Recording:
             state->sawLine |= !service->currentLine().isEmpty();
             if (state->elapsed.elapsed() >= recordMs) {
                 state->phase = State::Finishing;
-                state->elapsed.restart();
+                state->elapsed.restart(); logPhase("finishing");
                 stop(); // existing shell stop action and its watchdog
             }
             break;
         case State::Finishing:
             if (captureState == CaptureSchedulerState::Idle && service->state() == QLatin1String("done")) {
+                logPhase("done");
                 QFile srt(service->lastSrtPath());
                 std::vector<subtitle::Cue> cues;
                 const bool hasCues = srt.open(QIODevice::ReadOnly)
@@ -81,7 +96,9 @@ inline void runSubtitleAutoTest(QObject *owner, SubtitleService *service,
                 qInfo() << "[AutoTest] subtitle currentLine=" << state->sawLine << "cues=" << cues.size()
                         << "dropped=" << recorder.captureScheduler().subtitleDroppedBlocks();
                 exitWith(ok ? AutoTestOk : AutoTestNoOutput);
-            } else if (state->elapsed.elapsed() > 30000) exitWith(AutoTestStopTimeout);
+            } else if (state->elapsed.elapsed() > 30000) {
+                logPhase("timeout"); exitWith(AutoTestStopTimeout);
+            }
             break;
         }
     });

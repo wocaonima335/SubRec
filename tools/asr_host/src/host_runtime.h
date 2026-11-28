@@ -94,6 +94,8 @@ private:
     int64_t m_segBegin = 0;
     subtitle::SegId m_segId = -1;
     int64_t m_nextPartialAtMs = -1;    // -1 = 未武装（新段的首次 next() 只武装不出 partial）
+    subtitle::SegId m_lastPartialSeg = -1;
+    int64_t m_lastPartialUpto = -1;
     std::vector<Pending> m_pending;
 };
 

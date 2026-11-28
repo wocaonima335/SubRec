@@ -1,6 +1,8 @@
 // ---- SubtitleJobRunner ----
 // Package D orchestration; public interfaces remain frozen.
 #include "subtitle/service/subtitle_job_runner.h"
+#include "subtitle/service/subtitle_diagnostics.h"
+#include "subtitle/core/diagnostic_log.h"
 #include "subtitle/host/asr_host_client_factory.h"
 #include "subtitle/host/asr_protocol.h"
 #include "subtitle/live/host_watchdog.h"
@@ -80,7 +82,7 @@ struct Job {
     int attempts = 0, ooms = 0;
     double rtf = 0, decodeTotal = 0, partialDecodeMs = 0;
     qint64 busyAt = 0;
-    qint64 decodedEnd = 0, rtfAt = 0;
+    qint64 decodedEnd = 0, rtfAt = 0, diagnosticPartialUpto = -1;
     SegId nextId = 0;
     std::map<int64_t, SegId> segmentIds;
     std::filesystem::path srt;
@@ -95,6 +97,7 @@ struct Job {
 struct RunnerState : QObject {
     explicit RunnerState(SubtitleJobRunner *q, AsrHostClientFactory *factory)
         : QObject(q), q(q), factory(factory), poll(this), retry(this) {
+        diagnostic::sink.store(+[](const char *line) { qInfo().noquote() << line; }, std::memory_order_release);
         if (!factory) { ownedFactory = std::make_unique<DefaultAsrHostClientFactory>(QString{}); this->factory = ownedFactory.get(); }
         poll.setInterval(std::min(1000, testDuration(1000))); poll.start(); retry.setSingleShot(true);
         connect(&poll, &QTimer::timeout, this, [this] { tick(); });
@@ -114,6 +117,13 @@ struct RunnerState : QObject {
     bool opened = false, closing = false, expectedExit = false;
     int exitOverride = 0;
     QString confirmed, tentative;
+    QElapsedTimer hostLogWindow;
+    quint64 suppressedHostLogs = 0;
+    std::shared_ptr<RunnerProgressDiagnostics> diagnostic = std::make_shared<RunnerProgressDiagnostics>();
+    void recordProgress(JobId id) {
+        diagnostic->lastProgressUtcMs.store(QDateTime::currentMSecsSinceEpoch(), std::memory_order_relaxed);
+        diagnostic->job.store(id, std::memory_order_release);
+    }
 #ifdef Q_OS_WIN
     uint64_t cpuIdle = 0, cpuKernel = 0, cpuUser = 0, procCpu = 0;
     qint64 cpuAt = 0;
@@ -150,6 +160,9 @@ struct RunnerState : QObject {
         if (&j == active) { detachHost(); active = nullptr; next(); }
     }
     void level(Job &j, DegradeLevel l, const std::string &reason) {
+        qInfo() << "[SubDiag:finish] level utcMs=" << QDateTime::currentMSecsSinceEpoch()
+                << "job=" << j.id << "from=" << int(j.degrade.level()) << "to=" << int(l)
+                << "reason=" << QString::fromStdString(reason) << "committed=" << j.committed << "done=" << j.done;
         j.degrade.forceLevel(l, reason); j.merger.onLevelChanged(l);
         if (&j == active && host && opened) {
             if (l == DegradeLevel::L3Deferred && !j.finishing) host->pauseJob(j.id);
@@ -162,7 +175,8 @@ struct RunnerState : QObject {
         emit q->levelChanged(j.id, int(l), QString::fromStdString(reason)); display(j); report(j);
     }
     void finishCommand(Job &j) {
-        if (!host || !opened) return;
+        FinishTrace trace(j.id, "finishCommand");
+        if (!host || !opened) { finishLog(j.id, "finishCommand deferred") << "host=" << bool(host) << "opened=" << opened; return; }
         host->setPriority(false); host->resumeJob(j.id);
         host->setLevel(j.id, j.degrade.level(), std::clamp(j.request.threads, 1, 4), 0);
         host->append(j.id, j.total);
@@ -170,6 +184,7 @@ struct RunnerState : QObject {
         // ensures the final input is closed even in that ordering (C issue in notes).
         host->splice(j.id, j.total);
         host->finish(j.id, j.total);
+        finishLog(j.id, "finish command submitted") << "total16k=" << j.total;
     }
     void launch() {
         if (!active || active->terminal || (closing && !active->finishing)) return;
@@ -178,6 +193,17 @@ struct RunnerState : QObject {
         host = factory->create("live");
         if (!host) { fail(j, int(ErrorCode::HostStartFailed), "Factory returned no host"); return; }
         j.watchdog.onProcessStarted(); j.merger.onHostRestarted(); display(j, true);
+        connect(host.get(), &AsrHostClient::hostLog, this, [this](const QString &level, QString text) {
+            // Our host already aggregates hot events. Preserve its transitions; bound other
+            // engine/stderr chatter to one sample per five seconds, with a dropped count.
+            if (!text.startsWith("[SubDiag:host]")) {
+                if (hostLogWindow.isValid() && hostLogWindow.elapsed() < 5000) { ++suppressedHostLogs; return; }
+                hostLogWindow.start();
+                qInfo() << "[SubDiag:client] hostLog level=" << level << "suppressed=" << suppressedHostLogs
+                        << "text=" << text.left(1024).replace('\n', ' ').replace('\r', ' ');
+                suppressedHostLogs = 0;
+            } else qInfo().noquote() << text.left(4096).replace('\n', ' ').replace('\r', ' ');
+        });
         connect(host.get(), &AsrHostClient::ready, this, [this](const QStringList &) {
             if (!active) return;
             active->watchdog.onLoadStarted(); auto req = active->request;
@@ -199,6 +225,9 @@ struct RunnerState : QObject {
         });
         connect(host.get(), &AsrHostClient::partialReady, this, [this](PartialSegment p) {
             if (!active || p.job != active->id) return;
+            if (p.upto16k > active->diagnosticPartialUpto) {
+                active->diagnosticPartialUpto = p.upto16k; recordProgress(p.job);
+            }
             active->partialDecodeMs += std::max<qint64>(0, clock.nowMs() - active->busyAt);
             active->watchdog.onIdle(); p.id = active->segmentId(p.begin16k); active->merger.onPartial(p); display(*active);
         });
@@ -212,15 +241,20 @@ struct RunnerState : QObject {
                 j.rtf += weight * (r - j.rtf); j.rtfAt = now; j.partialDecodeMs = 0;
             }
             f.id = j.segmentId(f.begin16k); j.merger.onFinal(f);
+            if (f.end16k > j.done) recordProgress(j.id);
             j.done = std::max<qint64>(j.done, f.end16k); display(j);
             auto st = j.merger.flushPart(srtPartPath(j.srt), {});
             if (!st.ok()) fail(j, int(st.code), QString::fromStdString(st.message));
         });
         connect(host.get(), &AsrHostClient::progress, this, [this](JobId id, qint64 done, double decode) {
             if (!active || id != active->id) return; auto &j = *active;
+            if (done > j.done) recordProgress(id);
             j.decodedEnd = done; j.decodeTotal = decode; j.done = std::max(j.done, done); report(j);
         });
         connect(host.get(), &AsrHostClient::jobDone, this, [this](JobId id) {
+            const char *reason = !active ? "no-active-job" : active->id != id ? "job-mismatch"
+                : !active->finishing ? "not-finishing" : "accepted";
+            finishLog(id, "done received") << "decision=" << reason << "activeJob=" << (active ? active->id : 0);
             if (!active || active->id != id || !active->finishing) return;
             complete(*active);
         });
@@ -254,20 +288,32 @@ struct RunnerState : QObject {
         host->start(j.live && !j.finishing);
     }
     Status sidecar(Job &j, bool incomplete) {
+        FinishTrace trace(j.id, "sidecar write");
         QJsonObject object;
         object["incomplete"] = incomplete;
         object["segments"] = QJsonDocument::fromJson(QByteArray::fromStdString(toJson(j.doc.segmentsForSidecar()))).array();
         auto p = j.srt; p.replace_extension(".subrec.json");
         const auto bytes = QJsonDocument(object).toJson();
-        return writeFileAtomic(p, std::string_view(bytes.constData(), size_t(bytes.size())));
+        const auto st = writeFileAtomic(p, std::string_view(bytes.constData(), size_t(bytes.size())));
+        finishLog(j.id, "sidecar result") << "code=" << int(st.code);
+        return st;
     }
     void complete(Job &j) {
+        FinishTrace trace(j.id, "complete");
+        QElapsedTimer writeTime; writeTime.start();
+        finishLog(j.id, "finalize start") << "writeSrt=" << j.writeSrt;
         Status st = j.writeSrt ? j.merger.finalize(j.srt, {}) : j.merger.flushPart(srtPartPath(j.srt), {});
+        finishLog(j.id, "finalize end") << "elapsedMs=" << writeTime.elapsed() << "code=" << int(st.code);
         if (!st.ok()) { fail(j, int(st.code), QString::fromStdString(st.message)); return; }
         st = sidecar(j, false);
         if (!st.ok()) { fail(j, int(st.code), QString::fromStdString(st.message)); return; }
         j.terminal = true;
-        if (j.writeSrt) { QFile::remove(stringOf(srtPartPath(j.srt))); emit q->stateChanged(j.id, 3, 1, 0); emit q->jobFinished(j.id, stringOf(j.srt)); }
+        if (j.writeSrt) {
+            finishLog(j.id, "part removal start"); writeTime.restart();
+            const bool removed = QFile::remove(stringOf(srtPartPath(j.srt)));
+            finishLog(j.id, "part removal end") << "removed=" << removed << "elapsedMs=" << writeTime.elapsed();
+            emit q->stateChanged(j.id, 3, 1, 0); emit q->jobFinished(j.id, stringOf(j.srt));
+        }
         else emit q->jobFailed(j.id, int(ErrorCode::JobCancelled), "Recording was not finalized");
         display(j, true); detachHost(); active = nullptr; next();
     }
@@ -355,7 +401,9 @@ void SubtitleJobRunner::submit(quint64 id, QString video, QString spool, EngineR
 void SubtitleJobRunner::notifyCommitted(quint64 id, qint64 n) { auto s = state(this); if (auto j = s->find(id); j && !j->terminal) { if (n > j->committed) j->paused = false; j->committed = std::max(j->committed, n); if (j == s->active && s->opened) s->host->append(id, j->committed); } }
 void SubtitleJobRunner::notifySplice(quint64 id, qint64 n) { auto s = state(this); if (auto j = s->find(id); j && !j->terminal) { j->paused = true; j->merger.onSplice(n); s->display(*j, true); if (j == s->active && s->opened) s->host->splice(id, n); } }
 void SubtitleJobRunner::finishJob(quint64 id, qint64 total, bool writeSrt) {
+    FinishTrace trace(id, "finishJob");
     auto s = state(this); auto j = s->find(id); if (!j || j->terminal) return;
+    finishLog(id, "finishing set") << "total16k=" << total << "writeSrt=" << writeSrt;
     j->paused = false; j->finishing = true; j->writeSrt = writeSrt; j->total = std::max<qint64>(0, total); j->committed = j->total; s->report(*j);
     if (!writeSrt) { if (j == s->active) s->complete(*j); else { j->terminal = true; j->merger.flushPart(srtPartPath(j->srt), {}); emit jobFailed(id, int(ErrorCode::JobCancelled), "Recording was not finalized"); } return; }
     if (j != s->active) return;
@@ -390,7 +438,10 @@ void SubtitleJobRunner::shutdown(int timeoutMs) {
     s->retry.stop(); s->poll.stop(); s->expectedExit = true;
     for (auto &[id, j] : s->jobs) if (!j->terminal) {
         j->merger.onHostRestarted();
+        QElapsedTimer writeTime; writeTime.start();
+        finishLog(id, "shutdown finalize start") << "writeSrt=" << (j->writeSrt && j->finishing);
         const auto st = j->writeSrt && j->finishing ? j->merger.finalize(j->srt, {}) : j->merger.flushPart(srtPartPath(j->srt), {});
+        finishLog(id, "shutdown finalize end") << "elapsedMs=" << writeTime.elapsed() << "code=" << int(st.code);
         s->sidecar(*j, true); j->terminal = true;
         emit jobFailed(id, int(st.ok() ? ErrorCode::ShutdownIncomplete : st.code), "Subtitle output incomplete at shutdown");
     }
@@ -404,3 +455,8 @@ void SubtitleJobRunner::shutdown(int timeoutMs) {
 // M0 puts Q_OBJECT on the class declaration line; explicitly request moc
 // so CMake automoc does not miss that frozen spelling.
 #include "moc_subtitle_job_runner.cpp"
+
+std::shared_ptr<const subtitle::RunnerProgressDiagnostics> subtitle::runnerProgressDiagnostics(const SubtitleJobRunner *runner)
+{
+    return state(runner)->diagnostic;
+}

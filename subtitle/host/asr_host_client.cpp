@@ -9,6 +9,8 @@
 #include "capture/test_hook_gate.h"
 
 #include <QCoreApplication>
+#include <QDebug>
+#include <QDateTime>
 #include <QElapsedTimer>
 #include <QFileInfo>
 #include <QProcess>
@@ -39,10 +41,14 @@ struct ClientState : QObject {
             if (keep) { logBytes += int(keep); emit this->q->hostLog("stderr", QString::fromUtf8(bytes.constData(), keep)); }
         });
         connect(&process, &QProcess::finished, this, [this](int code, QProcess::ExitStatus status) {
-            read(); stopTimer.stop(); appendTimer.stop(); pending.clear();
+            qInfo() << "[SubDiag:client] process finished utcMs=" << QDateTime::currentMSecsSinceEpoch()
+                    << "pid=" << diagnosticPid << "exitCode=" << code << "exitStatus=" << int(status);
+            read(); protocolSummary(true); stopTimer.stop(); appendTimer.stop(); pending.clear();
             emit this->q->exited(code, status == QProcess::CrashExit);
         });
         connect(&process, &QProcess::errorOccurred, this, [this](QProcess::ProcessError e) {
+            qWarning() << "[SubDiag:client] process error utcMs=" << QDateTime::currentMSecsSinceEpoch()
+                       << "pid=" << diagnosticPid << "error=" << int(e) << "state=" << int(process.state());
             if (e == QProcess::FailedToStart)
                 emit this->q->failed(0, int(QFileInfo::exists(process.program()) ? ErrorCode::HostBlocked : ErrorCode::HostMissing), process.errorString());
         });
@@ -62,6 +68,43 @@ struct ClientState : QObject {
     QByteArray input;
     bool invalid = false, greeted = false;
     std::map<JobId, qint64> pending;
+    QElapsedTimer protocolWindow;
+    std::map<std::string, quint64> messageCounts;
+    qint64 diagnosticPid = 0;
+    JobId appendJob = 0, finishJob = 0;
+    qint64 appendWatermark = -1, finishWatermark = -1, lastWrite = 0, peakQueued = 0;
+    quint64 writeAnomalies = 0;
+    bool queueHigh = false, writeShort = false, sendSkipped = false;
+    void protocolSummary(bool force = false) {
+        if (!protocolWindow.isValid()) { protocolWindow.start(); return; }
+        if (!force && protocolWindow.elapsed() < 5000) return;
+        if (messageCounts.empty()) return;
+        QStringList counts;
+        for (const auto &[type, n] : messageCounts) counts << QString::fromStdString(type) + '=' + QString::number(n);
+        qInfo().noquote() << "[SubDiag:client] summary utcMs=" << QDateTime::currentMSecsSinceEpoch()
+            << "windowMs=" << protocolWindow.elapsed() << counts.join(' ')
+            << "appendJob=" << appendJob << "append16k=" << appendWatermark
+            << "finishJob=" << finishJob << "finish16k=" << finishWatermark
+            << "writeReturn=" << lastWrite << "bytesToWrite=" << process.bytesToWrite()
+            << "peakBytesToWrite=" << peakQueued << "writeAnomalies=" << writeAnomalies;
+        messageCounts.clear(); peakQueued = 0; writeAnomalies = 0; protocolWindow.restart();
+    }
+    void trace(const proto::Message &msg, bool sending) {
+        const std::string type = proto::typeName(msg);
+        ++messageCounts[(sending ? "tx." : "rx.") + type];
+        if (const auto a = std::get_if<proto::Append>(&msg)) { appendJob = a->jobId; appendWatermark = a->committed16k; }
+        if (const auto f = std::get_if<proto::Finish>(&msg)) { finishJob = f->jobId; finishWatermark = f->total16k; }
+        const bool frequent = type == "append" || type == "hb" || type == "busy" || type == "partial"
+            || type == "final" || type == "progress" || type == "log";
+        if (!frequent) {
+            // Only these command payloads contain exclusively numeric control data.
+            const bool control = type == "setLevel" || type == "splice" || type == "finish"
+                || type == "pause" || type == "resume" || type == "cancel" || type == "quit";
+            qInfo().noquote() << "[SubDiag:client]" << (sending ? "send" : "receive")
+                << "utcMs=" << QDateTime::currentMSecsSinceEpoch()
+                << QString::fromStdString(control ? proto::encode(msg) : type);
+        }
+    }
 #ifdef Q_OS_WIN
     HANDLE job = nullptr;
     qint64 assignedPid = 0;
@@ -69,7 +112,23 @@ struct ClientState : QObject {
     void send(const proto::Message &msg) {
         if (process.state() == QProcess::Running) {
             auto line = proto::encode(msg); line += '\n';
-            process.write(line.data(), qint64(line.size()));
+            if (sendSkipped) qInfo() << "[SubDiag:client] send resumed";
+            sendSkipped = false;
+            trace(msg, true);
+            lastWrite = process.write(line.data(), qint64(line.size()));
+            const auto queued = process.bytesToWrite(); peakQueued = std::max(peakQueued, queued);
+            const bool shortWrite = lastWrite != qint64(line.size());
+            const bool high = queued > 256 * 1024;
+            if (shortWrite || high) ++writeAnomalies;
+            if (shortWrite != writeShort || high != queueHigh)
+                qWarning() << "[SubDiag:client] write anomaly/transition type=" << proto::typeName(msg)
+                           << "requested=" << line.size() << "returned=" << lastWrite << "bytesToWrite=" << queued;
+            queueHigh = high; writeShort = shortWrite;
+            protocolSummary();
+        } else {
+            if (!sendSkipped)
+                qWarning() << "[SubDiag:client] send skipped type=" << proto::typeName(msg) << "processState=" << int(process.state());
+            sendSkipped = true; ++messageCounts[std::string("skipped.") + proto::typeName(msg)]; protocolSummary();
         }
     }
     void flush() {
@@ -78,6 +137,7 @@ struct ClientState : QObject {
     }
     void bad(ErrorCode code, const QString &message) {
         if (invalid) return;
+        qWarning() << "[SubDiag:client] protocol decode/reject code=" << int(code) << "reason=" << message;
         invalid = true; input.clear();
         emit q->failed(0, int(code), message);
         q->stop(100);
@@ -97,9 +157,14 @@ struct ClientState : QObject {
                 Status error;
                 auto msg = proto::decode(std::string_view(line.constData(), size_t(line.size())), &error);
                 if (!msg) {
-                    if (error.code == ErrorCode::NotSupported) { emit q->hostLog("warn", QString::fromStdString(error.message)); continue; }
+                    if (error.code == ErrorCode::NotSupported) {
+                        if (++messageCounts["decode.unsupported"] == 1)
+                            qWarning() << "[SubDiag:client] protocol decode unsupported code=" << int(error.code);
+                        emit q->hostLog("warn", QString::fromStdString(error.message)); continue;
+                    }
                     bad(ErrorCode::HostProtocolError, QString::fromStdString(error.message)); break;
                 }
+                trace(*msg, false);
                 if (auto h = std::get_if<proto::Hello>(&*msg)) {
                     if (h->protocol != proto::kProtocolVersion) { bad(ErrorCode::HostVersionMismatch, "ASR protocol version mismatch"); break; }
                     if (!greeted) { greeted = true; QStringList backends; for (auto &b : h->backends) backends << QString::fromStdString(b); emit q->ready(backends); }
@@ -116,6 +181,7 @@ struct ClientState : QObject {
                 else if (auto v = std::get_if<proto::Error>(&*msg)) emit q->failed(v->jobId, v->code, QString::fromStdString(v->message));
                 else if (auto v = std::get_if<proto::Log>(&*msg)) emit q->hostLog(QString::fromStdString(v->level), QString::fromStdString(v->text));
             }
+            protocolSummary();
             if (input.size() > qsizetype(proto::kMaxLineBytes)) bad(ErrorCode::HostProtocolError, "Protocol line exceeds 1 MiB");
         }
     }
@@ -135,6 +201,9 @@ void AsrHostClient::start(bool lowPriority) {
     auto s = state(this);
     if (isRunning()) return;
     s->input.clear(); s->invalid = s->greeted = false;
+    s->protocolWindow.start(); s->messageCounts.clear(); s->diagnosticPid = 0; s->appendJob = s->finishJob = 0;
+    s->appendWatermark = s->finishWatermark = -1; s->lastWrite = s->peakQueued = 0;
+    s->writeAnomalies = 0; s->queueHigh = s->writeShort = s->sendSkipped = false;
     s->pending.clear(); s->stopTimer.stop(); s->appendTimer.stop(); s->lastAppend.invalidate();
     auto env = QProcessEnvironment::systemEnvironment();
     env.remove("SUBREC_ASR_TEST_HOOKS");
@@ -150,6 +219,8 @@ void AsrHostClient::start(bool lowPriority) {
     // Replace this connection on subsequent starts, without removing protocol handlers.
     s->process.disconnect(&s->process, &QProcess::started, this, nullptr);
     connect(&s->process, &QProcess::started, this, [this, s] {
+        s->diagnosticPid = s->process.processId();
+        qInfo() << "[SubDiag:client] process started utcMs=" << QDateTime::currentMSecsSinceEpoch() << "pid=" << s->diagnosticPid;
         const auto limits = m_role == "refine" ? JobLimits::forRefine() : JobLimits::forLive(QThread::idealThreadCount());
 #ifdef Q_OS_WIN
         if (!assignJobObject(limits)) { emit failed(0, int(ErrorCode::HostBlocked), "Cannot assign ASR Job Object"); kill(); return; }
