@@ -96,6 +96,8 @@ struct Job {
     bool finishing = false, writeSrt = true, terminal = false, unavailable = false, restored = false, deferredRetry = false, afterRetry = false;
     qint64 committed = 0, total = 0, resume = 0, busyBegin = 0, busyEnd = 0, done = 0;
     int attempts = 0, ooms = 0;
+    LoadSample lastSample;                 // 诊断：最近一次送入 degrade.tick 的样本
+    LoadSample windowStartSample;          // 诊断：约 10 s 前的样本（rec 窗口起点的近似）
     double rtf = 0, decodeTotal = 0, partialDecodeMs = 0;
     qint64 busyAt = 0;
     qint64 decodedEnd = 0, rtfAt = 0, diagnosticPartialUpto = -1;
@@ -175,10 +177,15 @@ struct RunnerState : QObject {
         emit q->jobFailed(j.id, code, message);
         if (&j == active) { detachHost(); active = nullptr; next(); }
     }
-    void level(Job &j, DegradeLevel l, const std::string &reason) {
+    void level(Job &j, DegradeLevel l, const std::string &reason, std::optional<DegradeLevel> from = {}) {
+        const auto &s = j.lastSample, &w = j.windowStartSample;
         qInfo() << "[SubDiag:finish] level utcMs=" << QDateTime::currentMSecsSinceEpoch()
-                << "job=" << j.id << "from=" << int(j.degrade.level()) << "to=" << int(l)
-                << "reason=" << QString::fromStdString(reason) << "committed=" << j.committed << "done=" << j.done;
+                << "job=" << j.id << "from=" << int(from.value_or(j.degrade.level())) << "to=" << int(l)
+                << "reason=" << QString::fromStdString(reason) << "committed=" << j.committed << "done=" << j.done
+                << "lagSec=" << s.lagSec << "rtf=" << s.rtfEwma << "sysCpu=" << s.sysCpu
+                << "hostCpuCores=" << s.hostCpuCores
+                << "drops10s~=" << qint64(s.health.videoTickDrops - w.health.videoTickDrops)
+                << "frames10s~=" << qint64(s.health.videoFrames - w.health.videoFrames);
         j.degrade.forceLevel(l, reason); j.merger.onLevelChanged(l);
         if (&j == active && host && opened) {
             if (l == DegradeLevel::L3Deferred && !j.finishing) host->pauseJob(j.id);
@@ -382,7 +389,11 @@ struct RunnerState : QObject {
                 bool ok = false; const auto cores = QString::fromLatin1(value).toDouble(&ok);
                 if (ok && std::isfinite(cores) && cores >= 0) s.hostCpuCores = cores;
             }
-            if (auto changed = j.degrade.tick(s)) level(j, changed->first, changed->second);
+            if (j.lastSample.nowMs == 0 || s.nowMs - j.windowStartSample.nowMs > 10000)
+                j.windowStartSample = j.lastSample.nowMs ? j.lastSample : s;
+            j.lastSample = s;
+            const auto before = j.degrade.level();   // change() 会先改 m_level，需在 tick 前取 from
+            if (auto changed = j.degrade.tick(s)) level(j, changed->first, changed->second, before);
         }
         display(j); report(j);
         if (j.merger.shouldFlushPart(clock.nowMs())) {
