@@ -4,7 +4,8 @@
 // - IO（main）：ProtocolIo 读命令、命令分发、load；stdin EOF / 协议错误 → 退出。
 // - 心跳：每 kHeartbeatIntervalMs 发 hb{seq, state, rssMB}；fakeHangAllActive 置位后停发（§11.1 hangAll）。
 // - 解码：SpoolTailReader 尾随 spool → 能量 VAD → SegmentStateMachine → IAsrEngine；
-//   每次解码前发 busy，partial/final 后发 progress；finish 全部 final 发完 → done。
+//   每次解码前发 busy，final 后发 progress；静音（无开段、无待出 final）时按 ≥1 s 限频发
+//   静音水位 progress；finish 全部 final 发完 → done。
 // - 父看门：ParentWatch（独立实现文件）。
 //
 // 命令路由：append 只推进 committed（原子）；splice/setLevel/pause/resume/finish/cancel 入共享队列，
@@ -154,6 +155,8 @@ private:
     subtitle::LiveConfig m_live;
     std::string m_diagConfig;
     int m_loadedThreads = 0;
+    // 静音水位边距：VAD 之后仍可能回溯出的最早段起点距 fedUpto 的上界（见 handleLoad）。
+    int64_t m_quietMargin16k = 0;
 
     Shared m_sh;
     std::thread m_decodeThread;
@@ -215,6 +218,11 @@ void HostRuntime::handleLoad(const subtitle::proto::Load &ld)
     m_vad = std::move(vad);
     m_live = ld.live;
     m_loadedThreads = ld.request.threads;
+    // Silero（sherpa）报开段时段起点回退 minSpeech + 2 个 512 窗，再外扩 speechPad；
+    // EnergyVad 未成段的语音游程 ≤ minSpeech，残帧 < 512。另留 1 个 512 窗余量。
+    m_quietMargin16k = (static_cast<int64_t>(std::max(0, ld.request.vad.minSpeechMs))
+                        + std::max(0, ld.request.vad.speechPadMs)) * subtitle::kAsrSamplesPerMs
+                       + 3 * 512;
     // Identifiers only: never log model directories, prompts or environment values.
     const auto identifier = [](const std::string &value) {
         return value.size() <= 80 && value.find_first_not_of(
@@ -381,6 +389,8 @@ void HostRuntime::decodeLoopLive(JobInfo job)
     std::string finalRanges;
     int64_t lastCommitted = fedUpto, lastFinishTotal = 0;
     bool lastFinishing = false, doneSent = false;
+    // 已发 progress 的最大 done16k 与最近一次发送时刻（final 与静音水位共用，保证 done16k 单调）。
+    int64_t progressSent16k = job.resumeFrom16k, progressAtMs = nowMs();
     auto summary = [&](bool finishing, int64_t total, bool force) {
         const auto now = nowMs();
         if (!force && now - diagAt < 5000) return;
@@ -591,6 +601,8 @@ void HostRuntime::decodeLoopLive(JobInfo job)
                 m_io.write(subtitle::proto::FinalMsg{f});
                 m_io.write(subtitle::proto::Progress{job.id, act.e16k,
                                                      m_decodeMsTotal.load(std::memory_order_relaxed)});
+                progressSent16k = std::max(progressSent16k, act.e16k);
+                progressAtMs = nowMs();
                 summary(finishing, finishTotal, finalCount >= 8);
                 // Finals still drain in batches, but a pending control wins between decodes.
                 std::lock_guard<std::mutex> lock(m_sh.mu);
@@ -601,6 +613,21 @@ void HostRuntime::decodeLoopLive(JobInfo job)
         }
         if (aborted)
             break;
+
+        // ---- 静音水位 progress ----
+        // VAD 已消费、确定不会再成段的音频也算处理完；否则 runner 的 lag（committed − done）会把
+        // 静音算成积压。只在录制中完全静音（无开段、无待出 final、VAD 不在段内）时推进，水位
+        // 退到 fedUpto − m_quietMargin16k，不越过之后可能回溯出的段起点；说话期间 done 仍只随 final 走。
+        if (!finishing && ssm.idle() && !m_vad->inSpeech()) {
+            const int64_t quiet = fedUpto - m_quietMargin16k;
+            const int64_t now = nowMs();
+            if (quiet > progressSent16k && now - progressAtMs >= 1000) {
+                m_io.write(subtitle::proto::Progress{job.id, quiet,
+                                                     m_decodeMsTotal.load(std::memory_order_relaxed)});
+                progressSent16k = quiet;
+                progressAtMs = now;
+            }
+        }
 
         const bool done = finishing && finishApplied && fedUpto >= finishTotal && ssm.idle() && !m_vad->inSpeech();
         summary(finishing, finishTotal, done);

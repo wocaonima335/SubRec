@@ -580,6 +580,99 @@ TEST(live_progress_decode_ms_includes_partials)
     CHECK(!exit.timedOut && !exit.signaled && exit.code == 0);
 }
 
+// ---- O1：静音期 progress 推进 done（lag 不再把静音算成积压）----
+
+TEST(live_quiet_progress_advances_done)
+{
+    std::string spool = newSpoolPath();
+    WavSpoolBuilder wav;
+    CHECK(wav.create(spool));
+    wav.appendSilenceMs(4000);
+    wav.flush();
+    const int64_t total = wav.writtenSamples();
+
+    HostSession s;
+    s.start();
+    CHECK_MSG(s.loadFake(0, 10000), "load fake");
+    s.openJob(spool, 0, total);
+
+    // 纯静音：无 final，但 ≥1 s 后应有 progress，done16k 落在 (0, total] 且只退一个固定边距（< 1 s 音频）。
+    proto::Message m;
+    std::vector<proto::Message> others;
+    CHECK_MSG(s.waitFor("progress", m, 4000, &others), "quiet progress without final");
+    for (const proto::Message &o : others)
+        CHECK(std::string(proto::typeName(o)) != "final");
+    const proto::Progress &pr = std::get<proto::Progress>(m);
+    CHECK(pr.done16k > 0);
+    CHECK(pr.done16k <= total);
+    CHECK(pr.done16k >= total - 16000);
+    s.quit();
+    auto exit = s.proc.waitForExit(5000);
+    CHECK(!exit.timedOut && !exit.signaled && exit.code == 0);
+}
+
+TEST(live_quiet_progress_never_passes_segment_begin)
+{
+    std::string spool = newSpoolPath();
+    WavSpoolBuilder wav;
+    CHECK(wav.create(spool));
+    wav.appendSilenceMs(2000);
+    wav.flush();
+
+    HostSession s;
+    s.start();
+    CHECK_MSG(s.loadFake(0, 10000), "load fake");
+    s.openJob(spool, 0, wav.writtenSamples());
+
+    // 先让静音水位推进一次，再追加语音（无尾静音：段只在 finish 时封口）。
+    std::vector<proto::Message> seen;
+    proto::Message m;
+    CHECK_MSG(s.waitFor("progress", m, 4000, &seen), "quiet progress before speech");
+    seen.push_back(std::move(m));
+    wav.appendSpeechMs(3000);
+    wav.flush();
+    const int64_t total = wav.writtenSamples();
+    s.appendCommitted(total);
+    // 段开着期间（> 1 s 限频窗口）不得再发越过段起点的 progress。
+    const int64_t till = HostSession::nowMs() + 1500;
+    while (HostSession::nowMs() < till) {
+        const int remain = static_cast<int>(std::max<int64_t>(1, till - HostSession::nowMs()));
+        if (!s.readMsg(m, remain))
+            break;
+        const std::string t = proto::typeName(m);
+        if (t != "hb" && t != "log")
+            seen.push_back(std::move(m));
+    }
+    s.finishJob(total);
+    const int64_t deadline = HostSession::nowMs() + 8000;
+    bool sawDone = false;
+    while (!sawDone && HostSession::nowMs() < deadline) {
+        const int remain = static_cast<int>(std::max<int64_t>(1, deadline - HostSession::nowMs()));
+        if (!s.readMsg(m, remain))
+            break;
+        const std::string t = proto::typeName(m);
+        sawDone = t == "done";
+        if (t != "hb" && t != "log")
+            seen.push_back(std::move(m));
+    }
+    CHECK_MSG(sawDone, "done after finish");
+
+    int64_t finalBegin = -1, quietMax = -1;
+    for (const proto::Message &o : seen) {
+        const std::string t = proto::typeName(o);
+        if (t == "final" && finalBegin < 0)
+            finalBegin = finalOf(o).begin16k;
+        else if (t == "progress" && finalBegin < 0)
+            quietMax = std::max(quietMax, std::get<proto::Progress>(o).done16k);
+    }
+    CHECK(finalBegin >= 0);
+    CHECK(quietMax > 0);
+    CHECK(quietMax <= finalBegin);   // final 之前的 progress 只来自静音水位，不越过段起点（含 speechPad）
+    s.quit();
+    auto exit = s.proc.waitForExit(5000);
+    CHECK(!exit.timedOut && !exit.signaled && exit.code == 0);
+}
+
 // ---- setLevel 关 partial ----
 
 TEST(live_set_level_disables_partial)

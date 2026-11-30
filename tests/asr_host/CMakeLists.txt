@@ -82,6 +82,8 @@ set(ASR_HOST_TEST_CASES
     live_finish_feeds_all_committed_before_sealing
     live_restart_boundary_matches_no_restart
     live_progress_decode_ms_includes_partials
+    live_quiet_progress_advances_done
+    live_quiet_progress_never_passes_segment_begin
     live_set_level_disables_partial
     live_garbage_stdout_keeps_protocol_clean
     fault_crash_at_seg
