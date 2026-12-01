@@ -98,6 +98,8 @@ struct Job {
     int attempts = 0, ooms = 0;
     LoadSample lastSample;                 // 诊断：最近一次送入 degrade.tick 的样本
     LoadSample windowStartSample;          // 诊断：约 10 s 前的样本（rec 窗口起点的近似）
+    std::optional<RecorderHealth> recBase; // O2：rec 计数基线（host 已打开且录制已连续出帧后建立）
+    uint64_t recPrevFrames = 0;            // O2：上一 tick 看到的原始 videoFrames
     double rtf = 0, decodeTotal = 0, partialDecodeMs = 0;
     qint64 busyAt = 0;
     qint64 decodedEnd = 0, rtfAt = 0, diagnosticPartialUpto = -1;
@@ -392,8 +394,25 @@ struct RunnerState : QObject {
             if (j.lastSample.nowMs == 0 || s.nowMs - j.windowStartSample.nowMs > 10000)
                 j.windowStartSample = j.lastSample.nowMs ? j.lastSample : s;
             j.lastSample = s;
+            // O2: the level diagnostics above keep raw measurements; only the controller's
+            // rec inputs are narrowed. rec means live ASR starves a running recording, so
+            // (a) a host that is not open (model load/reload) contributes no CPU: pausing
+            // the job cannot relieve it; (b) drops/frames count from a baseline taken once
+            // the host is open and two successive health snapshots both show new frames,
+            // which leaves capture-start timestamp artifacts outside every rec window.
+            LoadSample fed = s;
+            if (!opened) fed.hostCpuCores = 0;
+            if (j.recBase && (health.videoFrames < j.recBase->videoFrames || health.videoTickDrops < j.recBase->videoTickDrops))
+                j.recBase.reset();   // New capture session: establish a fresh baseline.
+            if (!j.recBase && opened && j.recPrevFrames && health.videoFrames > j.recPrevFrames) {
+                j.recBase = health;
+                finishLog(j.id, "rec baseline") << "frames=" << health.videoFrames << "drops=" << health.videoTickDrops;
+            }
+            j.recPrevFrames = health.videoFrames;
+            if (!j.recBase) fed.health = {};
+            else { fed.health.videoFrames -= j.recBase->videoFrames; fed.health.videoTickDrops -= j.recBase->videoTickDrops; }
             const auto before = j.degrade.level();   // change() 会先改 m_level，需在 tick 前取 from
-            if (auto changed = j.degrade.tick(s)) level(j, changed->first, changed->second, before);
+            if (auto changed = j.degrade.tick(fed)) level(j, changed->first, changed->second, before);
         }
         display(j); report(j);
         if (j.merger.shouldFlushPart(clock.nowMs())) {

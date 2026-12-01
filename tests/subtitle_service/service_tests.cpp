@@ -269,6 +269,43 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(service.state(), QString("idle"), 5000);
         service.shutdown(100);
     }
+    void rec_startup_baseline() {
+        // O2 (o5 on 02207d8): one capture-start stale stamp plus model-load CPU sent the job
+        // to L3 "rec" on the first full window. 3 frames per 20 ms sample keep that single
+        // drop above the unchanged 0.2 % criterion (1 of ~30 frames per scaled 200 ms window),
+        // and the injected 1-core host CPU spans the model load as well.
+        ScopedEnvironment cpu("SUBREC_TEST_ASR_HOST_CPU_CORES", "1");
+        for (const bool slowLoad : {true, false}) {
+            Fixture f;
+            // Slow: load is held for 400 ms (two windows), as in o5. Fast: the fake engine
+            // opens at once, so only the two-snapshot rule keeps the first drop out.
+            if (slowLoad) f.factory.script = replay("expect hello\nreply-hello\nexpect load\nsleep 400\nsend {\"type\":\"loaded\",\"backend\":\"cpu\",\"loadMs\":400}\nexpect open\nsleep 4000\n");
+            RecorderHealth health; f.runner.onHealthSample(health);
+            int samples = 0; bool unhealthy = false;
+            QTimer sampler; sampler.setInterval(20);
+            connect(&sampler, &QTimer::timeout, &f.runner, [&] {
+                health.videoFrames += 3;
+                // Second snapshot carries the startup artifact (o5: frame 2's stale stamp), so
+                // the controller's first window normally starts drop-free and would count it.
+                if (samples == 1 || unhealthy) ++health.videoTickDrops;
+                f.runner.onHealthSample(health); ++samples;
+            });
+            f.submit(); sampler.start();
+            // (1) Neither the startup drop nor load CPU may count: the first level emission is
+            // the host's loaded/open (or an early L3); then observe three full windows.
+            QTRY_VERIFY_WITH_TIMEOUT(!f.levels.isEmpty(), 3000);
+            const int openedAt = samples;
+            QTRY_VERIFY_WITH_TIMEOUT(samples >= openedAt + 30, 3000);
+            QVERIFY2(!f.hasLevel(3), slowLoad ? "slow load" : "fast load");
+            // (2) Sustained drops while the open host uses CPU still go to L3 "rec" at once.
+            unhealthy = true;
+            QTRY_VERIFY_WITH_TIMEOUT(f.hasLevel(3), 3000);
+            bool rec = false;
+            for (auto &args : f.levels) if (args[1].toInt() == 3) rec = args[2].toString() == "rec";
+            QVERIFY(rec);
+            sampler.stop();
+        }
+    }
     void service_engine_request_provider() {
         // Exercise both the live resource limits and the unmodified after-mode
         // request, for provider success, no provider, and provider nullopt.
