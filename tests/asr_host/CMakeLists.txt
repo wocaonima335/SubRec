@@ -19,6 +19,7 @@ add_executable(asr_host_tests
     test_fake_engine.cpp
     test_fake_host.cpp
     test_host_live.cpp
+    test_segment_budget.cpp
     test_utf8_paths.cpp
 )
 target_include_directories(asr_host_tests PRIVATE
@@ -86,6 +87,10 @@ set(ASR_HOST_TEST_CASES
     live_quiet_progress_never_passes_segment_begin
     live_set_level_disables_partial
     live_garbage_stdout_keeps_protocol_clean
+    ssm_budget_first_partial
+    ssm_budget_defers
+    ssm_budget_resets_on_new_segment
+    ssm_budget_interval_zero
     fault_crash_at_seg
     fault_oom_at_seg
     fault_illegal_instr_exit

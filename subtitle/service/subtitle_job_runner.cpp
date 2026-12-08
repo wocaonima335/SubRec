@@ -101,7 +101,8 @@ struct Job {
     std::optional<RecorderHealth> recBase; // O2：rec 计数基线（host 已打开且录制已连续出帧后建立）
     uint64_t recPrevFrames = 0;            // O2：上一 tick 看到的原始 videoFrames
     double rtf = 0, decodeTotal = 0, partialDecodeMs = 0;
-    qint64 busyAt = 0;
+    qint64 busyAt = 0, loadLogAt = 0;      // O8：loadLogAt = 上次 [SubDiag:load] 的时刻
+    quint64 lineChanges = 0;               // O8：两次 [SubDiag:load] 之间当前句显示变化次数
     qint64 decodedEnd = 0, rtfAt = 0, diagnosticPartialUpto = -1;
     SegId nextId = 0;
     std::map<int64_t, SegId> segmentIds;
@@ -160,7 +161,7 @@ struct RunnerState : QObject {
         QString c = p ? QString::fromStdString(p->confirmedText) : QString{};
         QString t = p ? QString::fromStdString(p->tentativeText) : QString{};
         if (c == confirmed && t == tentative) return;
-        confirmed = c; tentative = t;
+        confirmed = c; tentative = t; ++j.lineChanges;
         emit q->currentSplitChanged(j.id, c, t); emit q->currentLineChanged(j.id, c + t);
     }
     void detachHost() {
@@ -394,6 +395,16 @@ struct RunnerState : QObject {
             if (j.lastSample.nowMs == 0 || s.nowMs - j.windowStartSample.nowMs > 10000)
                 j.windowStartSample = j.lastSample.nowMs ? j.lastSample : s;
             j.lastSample = s;
+            // O8: level lines alone cannot show rtf/lag between transitions; sample every 5 s.
+            if (s.nowMs - j.loadLogAt >= 5000) {
+                j.loadLogAt = s.nowMs;
+                qInfo() << "[SubDiag:load] utcMs=" << QDateTime::currentMSecsSinceEpoch() << "job=" << j.id
+                        << "level=" << int(j.degrade.level()) << "lagSec=" << s.lagSec << "rtf=" << s.rtfEwma
+                        << "sysCpu=" << s.sysCpu << "hostCpuCores=" << s.hostCpuCores
+                        << "committed=" << j.committed << "done=" << j.done
+                        << "lineChanges=" << j.lineChanges << "lineChars=" << (confirmed.size() + tentative.size());
+                j.lineChanges = 0;
+            }
             // O2: the level diagnostics above keep raw measurements; only the controller's
             // rec inputs are narrowed. rec means live ASR starves a running recording, so
             // (a) a host that is not open (model load/reload) contributes no CPU: pausing

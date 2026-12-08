@@ -232,7 +232,9 @@ void SubtitleMerger::onFinal(const FinalSegment &f)
     m_doc.acceptPrepared(fixed, std::move(cues));
     m_doc.setSentenceState(f.id, outcome == SentenceFixer::Outcome::Dropped ? SentenceState::Dropped : SentenceState::Fixed);
     m_finalPending = true;
-    if (!m_display || m_display->id == f.id) {
+    // Compared by id only: a newer sentence's display is kept (even after it expired); the same or an older one yields to this final.
+    // L1 has no partials to refresh m_display, so "== f.id" alone froze the line after one final.
+    if (!m_display || m_display->id <= f.id) {
         m_display.reset();
         if (!fixed.text.empty()) {
             ConfirmedPrefix display; display.job = f.job; display.id = f.id;

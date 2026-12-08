@@ -549,6 +549,7 @@ void HostRuntime::decodeLoopLive(JobInfo job)
                 // 只计 final 会低估 RTF（C2 问题 4）。
                 m_decodeMsTotal.store(m_decodeMsTotal.load(std::memory_order_relaxed) + tmp.decodeMs,
                                       std::memory_order_relaxed);
+                ssm.onPartialDecoded(act.id, tmp.decodeMs);   // O8：段内 partial 解码预算
                 subtitle::PartialSegment p;
                 p.job = job.id;
                 p.id = act.id;

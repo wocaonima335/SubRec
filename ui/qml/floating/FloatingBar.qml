@@ -234,7 +234,8 @@ Window {
             text: root.subtitleLine
             font: Theme.captionFont
             color: Theme.textPrimary
-            elide: Text.ElideRight
+            // Live text grows at the end: keep the newest words visible (O8).
+            elide: Text.ElideLeft
         }
 
         Rectangle {

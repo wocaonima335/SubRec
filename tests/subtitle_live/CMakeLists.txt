@@ -21,6 +21,13 @@ target_link_libraries(subtitle_h_atomic_tests PRIVATE subtitle_live)
 target_compile_definitions(subtitle_h_atomic_tests PRIVATE SUBREC_CORE_TEST_SEAM=1)
 add_test(NAME subtitle_h_flush_midwrite_failure COMMAND subtitle_h_atomic_tests)
 set_tests_properties(subtitle_h_flush_midwrite_failure PROPERTIES TIMEOUT 30 LABELS "subtitle;live;H")
+# O8: the live line follows every final when partials are off (L1).
+add_executable(subtitle_h_display_tests h_display.cpp)
+target_link_libraries(subtitle_h_display_tests PRIVATE subtitle_live)
+foreach(case IN ITEMS l1_each_final newer_display_kept own_final)
+    add_test(NAME subtitle_h_display_${case} COMMAND subtitle_h_display_tests ${case})
+    set_tests_properties(subtitle_h_display_${case} PROPERTIES TIMEOUT 30 LABELS "subtitle;live;H")
+endforeach()
 
 # ---- Package W: injected timestamps and ManualClock, no sleeps or host process. ----
 add_executable(subtitle_w_degrade_tests w_degrade.cpp)
