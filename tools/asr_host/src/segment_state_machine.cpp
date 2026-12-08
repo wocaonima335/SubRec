@@ -10,6 +10,7 @@
 //   话音继续则立刻以新 id 在切点重开。
 // - partial：段内每 partialIntervalMs 一次（从段被 next() 观察到起武装，首次在 interval 之后）；
 //   interval=0 关闭；partialInFlight 时跳过本次不重排计时（§3.4「不排队」）。
+//   O8：另受段内 partial 解码预算约束（kPartialDecodeBudget），超支同样只推迟不重排。
 // - final 的 forcedCut 只由 maxSegment / splice 置位（subtitle_types.h 语义）；VAD 端点与 finish 的
 //   封口是自然端点。
 
@@ -36,6 +37,8 @@ void SegmentStateMachine::configure(const subtitle::LiveConfig &live, int64_t re
     m_nextPartialAtMs = -1;
     m_lastPartialSeg = -1;
     m_lastPartialUpto = -1;
+    m_budgetSeg = -1;
+    m_partialSpentMs = m_partialLastMs = 0;
     m_pending.clear();
 }
 
@@ -107,6 +110,14 @@ void SegmentStateMachine::setPartialIntervalMs(int ms)
     m_partialIntervalMs = ms;
 }
 
+void SegmentStateMachine::onPartialDecoded(subtitle::SegId id, double decodeMs)
+{
+    if (id != m_budgetSeg || !(decodeMs > 0))
+        return;    // 已换段（maxSegment 强切 / VAD 封口）的迟到计费不计入新段
+    m_partialSpentMs += decodeMs;
+    m_partialLastMs = decodeMs;
+}
+
 SegmentStateMachine::Action SegmentStateMachine::next(int64_t committed16k, int64_t nowMs,
                                                       bool partialInFlight)
 {
@@ -146,9 +157,16 @@ SegmentStateMachine::Action SegmentStateMachine::next(int64_t committed16k, int6
 
     // 3. partial 调度。
     if (m_open && !partialInFlight && m_partialIntervalMs > 0 && committed16k > m_segBegin) {
+        if (m_budgetSeg != m_segId) {
+            m_budgetSeg = m_segId;
+            m_partialSpentMs = m_partialLastMs = 0;
+        }
+        // O8 预算：超支时保持武装、不重排计时，音频增长后下一轮 next() 再判。
+        const double audioMs = static_cast<double>(committed16k - m_segBegin) / subtitle::kAsrSamplesPerMs;
+        const bool withinBudget = m_partialSpentMs + m_partialLastMs <= kPartialDecodeBudget * audioMs;
         if (m_nextPartialAtMs < 0) {
             m_nextPartialAtMs = nowMs + m_partialIntervalMs;   // 只武装，不出 partial
-        } else if (nowMs >= m_nextPartialAtMs
+        } else if (nowMs >= m_nextPartialAtMs && withinBudget
                    && (m_segId != m_lastPartialSeg || committed16k > m_lastPartialUpto)) {
             m_nextPartialAtMs = nowMs + m_partialIntervalMs;
             m_lastPartialSeg = m_segId;

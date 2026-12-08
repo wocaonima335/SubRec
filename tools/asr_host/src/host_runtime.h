@@ -77,6 +77,11 @@ public:
     void onSplice(int64_t at16k);
     void onFinish(int64_t total16k);
     void setPartialIntervalMs(int ms);               // setLevel：0 = 关 partial
+    // O8 partial 解码预算：partial 每次从段首重解，开销随段长增长。本段 partial 已花的解码耗时
+    // 加上一次的耗时（作下一次的估计）超过 kPartialDecodeBudget × 段内已提交音频时长时，到点的
+    // partial 推迟（不重排计时），音频增长后补发。final 不受影响。
+    static constexpr double kPartialDecodeBudget = 0.25;
+    void onPartialDecoded(subtitle::SegId id, double decodeMs);   // 解码线程在 partial 识别后调用
     Action next(int64_t committed16k, int64_t nowMs, bool partialInFlight);
     bool idle() const;                               // 无未出完的 final 且无进行中的段（finish 完成判定用）
 
@@ -96,6 +101,8 @@ private:
     int64_t m_nextPartialAtMs = -1;    // -1 = 未武装（新段的首次 next() 只武装不出 partial）
     subtitle::SegId m_lastPartialSeg = -1;
     int64_t m_lastPartialUpto = -1;
+    subtitle::SegId m_budgetSeg = -1;  // O8 预算所属段；换段即清零
+    double m_partialSpentMs = 0, m_partialLastMs = 0;
     std::vector<Pending> m_pending;
 };
 
