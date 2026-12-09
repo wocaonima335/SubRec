@@ -129,6 +129,7 @@ Rectangle {
 
     // S6 error (§3.2.3): 85 % preview overlay; remediation/partial-file line as detail.
     Rectangle {
+        objectName: "nativeCaptureErrorOverlay"
         visible: root.state === "failed"
         anchors.fill: parent
         radius: root.radius
@@ -136,6 +137,7 @@ Rectangle {
         opacity: 0.85
 
         EmptyState {
+            objectName: "nativeCaptureErrorState"
             anchors.fill: parent
             iconName: "circle-alert"
             iconColor: Theme.dangerFg
