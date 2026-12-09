@@ -125,6 +125,8 @@ if(SUBREC_BUILD_SUBTITLE)
     if(SUBREC_BUILD_LIFECYCLE_TESTS)
         enable_testing()
         add_subdirectory(tests/subtitle_pipeline)
+        # COD-10 plan B: keep subtitle-OFF build registration unchanged.
+        add_subdirectory(tests/autotest_ui)
     endif()
     # G/I5: one ABI across production modules and their consumers; isolated test
     # doubles that compile sources directly remain OFF unless explicitly opted in.

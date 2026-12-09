@@ -68,6 +68,8 @@ Q_IMPORT_QML_PLUGIN(SubRec_UiPlugin)
 #include <chrono>
 #include <memory>
 #if defined(SUBREC_HAS_SUBTITLE)
+#include "capture/autotest_ui_policy.h"
+#include "capture/autotest_ui_adapter.h"
 #include "subtitle/service/subtitle_service.h"
 #include "subtitle/models/model_manager.h"
 #include "capture/autotest_subtitle.h"
@@ -572,6 +574,15 @@ void runAutoScenario(QObject *root)
   } else if (scenario == "record_then_settings_page") {
     schedule(200, [] { startRecording(); });
     schedule(500, [root] {
+#if defined(SUBREC_HAS_SUBTITLE)
+#ifdef SUBREC_HAS_NEW_UI
+      if (root->property("autoTestMode").toBool()) {
+        if (!capture::test::invokeAutoTestPage(root, 1, QStringLiteral("settings")))
+          qWarning() << "[AutoTest] new UI settings navigation failed";
+        return;
+      }
+#endif
+#endif
       QMetaObject::invokeMethod(root, "handleSettingItemClick",
                                 Q_ARG(int, 1),
                                 Q_ARG(QString, QStringLiteral("settings")));
@@ -580,6 +591,15 @@ void runAutoScenario(QObject *root)
   } else if (scenario == "record_then_settings_page_only") {
     schedule(200, [] { startRecording(); });
     schedule(500, [root] {
+#if defined(SUBREC_HAS_SUBTITLE)
+#ifdef SUBREC_HAS_NEW_UI
+      if (root->property("autoTestMode").toBool()) {
+        if (!capture::test::invokeAutoTestPage(root, 1, QStringLiteral("settings")))
+          qWarning() << "[AutoTest] new UI settings navigation failed";
+        return;
+      }
+#endif
+#endif
       QMetaObject::invokeMethod(root, "handleSettingItemClick",
                                 Q_ARG(int, 1),
                                 Q_ARG(QString, QStringLiteral("settings")));
@@ -587,6 +607,15 @@ void runAutoScenario(QObject *root)
   } else if (scenario == "record_then_video_list_page") {
     schedule(200, [] { startRecording(); });
     schedule(500, [root] {
+#if defined(SUBREC_HAS_SUBTITLE)
+#ifdef SUBREC_HAS_NEW_UI
+      if (root->property("autoTestMode").toBool()) {
+        if (!capture::test::invokeAutoTestPage(root, 2, QStringLiteral("video-list")))
+          qWarning() << "[AutoTest] new UI library navigation failed";
+        return;
+      }
+#endif
+#endif
       QMetaObject::invokeMethod(root, "handleSettingItemClick",
                                 Q_ARG(int, 2),
                                 Q_ARG(QString, QStringLiteral("video-list")));
@@ -595,6 +624,15 @@ void runAutoScenario(QObject *root)
   } else if (scenario == "record_then_video_list_page_only") {
     schedule(200, [] { startRecording(); });
     schedule(500, [root] {
+#if defined(SUBREC_HAS_SUBTITLE)
+#ifdef SUBREC_HAS_NEW_UI
+      if (root->property("autoTestMode").toBool()) {
+        if (!capture::test::invokeAutoTestPage(root, 2, QStringLiteral("video-list")))
+          qWarning() << "[AutoTest] new UI library navigation failed";
+        return;
+      }
+#endif
+#endif
       QMetaObject::invokeMethod(root, "handleSettingItemClick",
                                 Q_ARG(int, 2),
                                 Q_ARG(QString, QStringLiteral("video-list")));
@@ -1276,6 +1314,21 @@ int main(int argc, char *argv[])
     engine.rootContext()->setContextProperty("shellSettings", &shellSettings);
     engine.rootContext()->setContextProperty("shellStartHidden", startHidden);
 
+#if defined(SUBREC_HAS_SUBTITLE)
+    // COD-10 plan B: opt in only in subtitle builds; the original selection
+    // below remains byte-equivalent when subtitles are compiled out.
+#ifdef SUBREC_HAS_NEW_UI
+    constexpr bool newUiAvailable = true;
+#else
+    constexpr bool newUiAvailable = false;
+#endif
+    const auto uiDecision = capture::test::decideAutoTestUi(
+        autoTestMode, newUiAvailable, app.arguments().contains(QStringLiteral("--old-ui")),
+        qEnvironmentVariable("SUBREC_AUTOTEST_UI"));
+    const bool useNewUi = uiDecision.useNewUi;
+    if (uiDecision.warnUnavailable)
+      qWarning() << "[AutoTest] SUBREC_AUTOTEST_UI=new requested, but this build has no new UI; falling back to old UI";
+#else
 #ifdef SUBREC_HAS_NEW_UI
     // Decision 1: SUBREC_BUILD_NEW_UI builds start on the new interface; --old-ui goes
     // back to qml/Main.qml. AutoTest stays on the old interface: its scenarios probe
@@ -1285,6 +1338,7 @@ int main(int argc, char *argv[])
 #else
     const bool useNewUi = false;
 #endif
+#endif // SUBREC_HAS_SUBTITLE (COD-10 selection)
 
     if (useNewUi) {
 #ifdef SUBREC_HAS_NEW_UI
@@ -1303,6 +1357,10 @@ int main(int argc, char *argv[])
       subrec::ui::AppInfo::setInstance(&appInfo);
       subrec::ui::HotkeyController::setInstance(&hotkeyController);
       subrec::ui::FloatingBarView::setInstance(&floatingBarView);
+#if defined(SUBREC_HAS_SUBTITLE)
+      if (autoTestMode)
+        engine.setInitialProperties({{QStringLiteral("autoTestMode"), true}});
+#endif
       engine.loadFromModule("SubRec.Ui", "AppWindow");
 #endif
     } else {

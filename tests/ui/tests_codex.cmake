@@ -65,3 +65,14 @@ codex_shell_modes(window_controller start actions visibility close no-tray sourc
 target_link_libraries(recording_library_tests PRIVATE ui_moduleplugin)
 target_link_libraries(subtitle_view_tests PRIVATE ui_moduleplugin)
 target_link_libraries(window_resize_handler_tests PRIVATE ui_moduleplugin)
+
+# COD-10: complete AppWindow contract with fake recorder/GL, no capture or ASR.
+qt_add_executable(autotest_new_ui_contract_tests autotest_new_ui_contract_tests.cpp)
+target_link_libraries(autotest_new_ui_contract_tests PRIVATE
+    ui_module ui_moduleplugin ui_test_shell_batch2 Qt6::Test Qt6::Quick Qt6::Widgets)
+subrec_ui_qtest_args(autotest_contract_args autotest_new_ui_contract_tests)
+add_test(NAME autotest_new_ui_contract
+    COMMAND autotest_new_ui_contract_tests ${autotest_contract_args})
+set_tests_properties(autotest_new_ui_contract PROPERTIES TIMEOUT 30
+    LABELS "ci;ui;autotest"
+    ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=software")

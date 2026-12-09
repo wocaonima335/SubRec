@@ -19,6 +19,8 @@ import QtQuick.Layouts
 ApplicationWindow {
     id: appWindow
     property bool initialVisible: true
+    // Set before load only by the subtitle-enabled AutoTest opt-in (COD-10).
+    property bool autoTestMode: false
 
     width: Theme.defaultWindowWidth
     height: Theme.defaultWindowHeight
@@ -98,26 +100,36 @@ ApplicationWindow {
 
     // ---- R9: window-local shortcuts (F9 / F10 / Ctrl+1/2/3) ----
     Shortcut {
+        objectName: "autoTestShortcutRecord"
+        enabled: !appWindow.autoTestMode
         sequence: "F9"
         context: Qt.WindowShortcut
         onActivated: ShellView.requestStartStop()
     }
     Shortcut {
+        objectName: "autoTestShortcutPause"
+        enabled: !appWindow.autoTestMode
         sequence: "F10"
         context: Qt.WindowShortcut
         onActivated: ShellView.requestPauseResume()
     }
     Shortcut {
+        objectName: "autoTestShortcutRecordPage"
+        enabled: !appWindow.autoTestMode
         sequence: "Ctrl+1"
         context: Qt.WindowShortcut
         onActivated: Navigation.open("record")
     }
     Shortcut {
+        objectName: "autoTestShortcutLibraryPage"
+        enabled: !appWindow.autoTestMode
         sequence: "Ctrl+2"
         context: Qt.WindowShortcut
         onActivated: Navigation.open("library")
     }
     Shortcut {
+        objectName: "autoTestShortcutSettingsPage"
+        enabled: !appWindow.autoTestMode
         sequence: "Ctrl+3"
         context: Qt.WindowShortcut
         onActivated: Navigation.open("settings")
@@ -224,6 +236,18 @@ ApplicationWindow {
         RecordPage {}
         LibraryPage {}
         SettingsPage {}
+    }
+
+    // No item is created during normal use. Overlaying the pages also keeps the
+    // compatibility alert independent of navigation, as in the old ui_probe.
+    Loader {
+        active: appWindow.autoTestMode
+        anchors.left: pages.left
+        anchors.right: pages.right
+        anchors.top: pages.top
+        anchors.margins: Theme.space16
+        z: 4
+        sourceComponent: AutoTestCaptureError {}
     }
 
     ToastHost {

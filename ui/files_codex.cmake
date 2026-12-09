@@ -3,6 +3,8 @@
 # (files are flattened into one module directory).
 
 set(UI_CODEX_QML
+    # COD-10: instantiated only for AutoTest's legacy error probe.
+    qml/components/AutoTestCaptureError.qml
     # U6 library
     qml/pages/library/LibraryPage.qml
     qml/pages/library/RecordingTableHeader.qml
