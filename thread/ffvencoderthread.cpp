@@ -10,6 +10,9 @@
 
 #include <QMetaObject>
 #include <QString>
+#if defined(SUBREC_HAS_SUBTITLE)
+#include "subtitle/subtitle_clock.h"
+#endif
 
 extern "C" {
 #include <libavutil/pixfmt.h>
@@ -84,11 +87,31 @@ void FFVEncoderThread::onPauseChanged(bool pausedFlag, int64_t ts_us)
 }
 
 #if defined(SUBREC_HAS_SUBTITLE)
-void FFVEncoderThread::publishHealth()
+void FFVEncoderThread::publishHealth(const TickDecision *decision, int64_t mediaUs, bool stale,
+                                   const subtitle::RecordingSlotContext *context)
 {
     const auto counters = ticks.counters(); // owner thread only
     m_healthDrops.store(counters.slotCollisions + counters.laggedTicks, std::memory_order_relaxed);
     m_healthFrames.store(counters.frames, std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lock(m_evidenceMutex);
+    const auto now = subtitle::SteadyClock{}.nowMs();
+    if (decision) {
+        const auto kind = decision->kind == TickDecision::Kind::Lagged ? subtitle::RecordingSlot::Lagged :
+            decision->kind == TickDecision::Kind::SlotCollision ?
+                (stale ? subtitle::RecordingSlot::Stale : subtitle::RecordingSlot::Early) : subtitle::RecordingSlot::Accept;
+        if (context) m_evidence.observe(now, mediaUs, kind, decision->tick, decision->skippedTicks, *context);
+        else m_evidence.observe(now, mediaUs, kind, decision->tick, decision->skippedTicks);
+    }
+    // Metadata and event evidence are one coherent snapshot, including when the
+    // GUI health timer runs between classification and encoder submission.
+    m_evidence.advance(now, counters.frames,
+                       counters.slotCollisions + counters.laggedTicks, !paused.load());
+}
+
+subtitle::RecordingEvidence FFVEncoderThread::healthEvidence() const
+{
+    std::lock_guard<std::mutex> lock(m_evidenceMutex);
+    return m_evidence.snapshot();
 }
 
 #endif
@@ -96,6 +119,11 @@ void FFVEncoderThread::run()
 {
     ticks.configure(kRecordFrameRate);
 #if defined(SUBREC_HAS_SUBTITLE)
+    static std::atomic<uint64_t> evidenceGeneration{0};
+    {
+        std::lock_guard<std::mutex> lock(m_evidenceMutex);
+        m_evidence.reset(++evidenceGeneration);
+    }
     publishHealth();
 #endif
     missingStamps.store(0);
@@ -180,7 +208,11 @@ void FFVEncoderThread::run()
         const auto staleBefore = ticks.counters().staleStamp;
         const auto decision = ticks.decidePaced(mediaUs, resumed);
 #if defined(SUBREC_HAS_SUBTITLE)
-        publishHealth();
+        const subtitle::RecordingSlotContext evidenceContext{
+            prevLastTick, prevCaptureUs,
+            av_rescale_q(decision.tick, av_inv_q(kRecordFrameRate), AVRational{1, 1000000}),
+            av_rescale_q(1, av_inv_q(kRecordFrameRate), AVRational{1, 1000000})};
+        publishHealth(&decision, mediaUs, ticks.counters().staleStamp != staleBefore, &evidenceContext);
 #endif
         if (decision.kind == TickDecision::Kind::SlotCollision || decision.kind == TickDecision::Kind::Lagged) {
             // Diagnostics only (no behaviour change). Rate limit: first 50 events,

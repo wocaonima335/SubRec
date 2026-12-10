@@ -24,6 +24,7 @@
 
 namespace subtitle {
 class AudioTap;
+struct RecordingEvidence;
 }
 
 class SubtitleService : public QObject, public subtitle::RecordingAudioHook {   // GUI 线程
@@ -81,6 +82,9 @@ public:
     void onRecorderHealth(const subtitle::RecorderHealth &health);   // GUI 线程约 1 Hz；排队转给 Runner::onHealthSample；不健康 → 立即 L3
     using EngineRequestProvider = std::function<std::optional<subtitle::EngineRequest>(const QString &modelId)>;
     void setEngineRequestProvider(EngineRequestProvider provider);   // beginRecording 用 provider(asr/modelId)；未设置/nullopt 回退设置
+
+    // Internal recorder integration, additive to the raw health API.
+    void onRecorderHealth(const subtitle::RecorderHealth &, const subtitle::RecordingEvidence &);
 
 signals:
     void changed();

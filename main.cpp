@@ -1045,7 +1045,8 @@ int main(int argc, char *argv[])
   QTimer subtitleHealthTimer(&subtitleService);
   subtitleHealthTimer.setInterval(1000);
   QObject::connect(&subtitleHealthTimer, &QTimer::timeout, &subtitleService, [&subtitleService] {
-    subtitleService.onRecorderHealth(FFRecorder::getInstance().subtitleHealth());
+    auto &recorder = FFRecorder::getInstance();
+    subtitleService.onRecorderHealth(recorder.subtitleHealth(), recorder.subtitleHealthEvidence());
   });
   subtitleHealthTimer.start();
   g_subtitleService = &subtitleService;

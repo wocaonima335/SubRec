@@ -5,6 +5,7 @@
 #include "capture/capture_error_state.h"
 #if defined(SUBREC_HAS_SUBTITLE)
 #include "subtitle/subtitle_types.h"
+#include "subtitle/live/recording_health.h"
 #endif
 
 #include <QObject>
@@ -69,6 +70,7 @@ public:
 #if defined(SUBREC_HAS_SUBTITLE)
   // Control thread only: capture-source ownership is stable while Running/Paused.
   subtitle::RecorderHealth subtitleHealth() const;
+  subtitle::RecordingEvidence subtitleHealthEvidence() const;
 #endif
   CaptureScheduler &captureScheduler();
   const CaptureScheduler &captureScheduler() const;

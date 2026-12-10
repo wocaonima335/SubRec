@@ -5,6 +5,8 @@
 #include "subtitle/audio/pcm_spool.h"
 #include "subtitle/core/subtitle_writers.h"
 #include "subtitle/tap/audio_tap.h"
+#include "subtitle/live/recording_health.h"
+#include "subtitle/subtitle_clock.h"
 #include <QtTest>
 #include <QTemporaryDir>
 #include <QSettings>
@@ -435,6 +437,50 @@ private slots:
             QVERIFY(rec);
             sampler.stop();
         }
+    }
+    void rec_evidence() {
+        serviceSettings();
+        ScopedEnvironment cpu("SUBREC_TEST_ASR_HOST_CPU_CORES", "0.5");
+        SubtitleService service;
+        auto tap = service.beginRecording(pathOf(settingsDir.filePath("evidence.mp4"))); QVERIFY(tap);
+        RecordingEvidenceCollector collector; collector.reset(1);
+        RecorderHealth health;
+        int samples = 0;
+        int phase = 0;
+        bool early = false, paired = false, burst = false;
+        QTimer sampler; sampler.setInterval(20);
+        connect(&sampler, &QTimer::timeout, &service, [&] {
+            const auto now = SteadyClock{}.nowMs();
+            health.videoFrames += 100;
+            if (phase == 1 && !early) {
+                collector.observe(now, now * 1000, RecordingSlot::Early, health.videoFrames);
+                ++health.videoTickDrops; early = true;
+            } else if (phase == 1 && !paired) {
+                collector.observe(now, now * 1000, RecordingSlot::Lagged, health.videoFrames, 1);
+                ++health.videoTickDrops; paired = true;
+            } else if (phase == 2 && !burst) {
+                collector.observe(now, now * 1000, RecordingSlot::Lagged, health.videoFrames, 4);
+                health.videoTickDrops += 4; burst = true;
+            }
+            collector.advance(now, health.videoFrames, health.videoTickDrops, true);
+            service.onRecorderHealth(health, collector.snapshot());
+            ++samples;
+        });
+        sampler.start();
+        QTRY_VERIFY_WITH_TIMEOUT(samples >= 40, 5000);
+        QCOMPARE(service.degradeLevel(), 0);
+        phase = 1;
+        QTRY_VERIFY_WITH_TIMEOUT(paired, 1000);
+        const int pairAt = samples;
+        QTRY_VERIFY_WITH_TIMEOUT(samples >= pairAt + 30, 3000);
+        QCOMPARE(service.degradeLevel(), 0);
+        phase = 2;
+        QTRY_COMPARE_WITH_TIMEOUT(service.degradeLevel(), 3, 3000);
+        QCOMPARE(service.degradeReason(), QStringLiteral("优先保证录制流畅"));
+        const int burstAt = samples;
+        QTRY_VERIFY_WITH_TIMEOUT(samples >= burstAt + 30, 3000);
+        QCOMPARE(service.degradeLevel(), 3);
+        sampler.stop(); service.endRecording(false); service.shutdown(100);
     }
     void service_engine_request_provider() {
         // Exercise both the live resource limits and the unmodified after-mode

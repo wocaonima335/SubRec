@@ -270,6 +270,15 @@ FFRecorder::~FFRecorder() {
 }
 
 #if defined(SUBREC_HAS_SUBTITLE)
+subtitle::RecordingEvidence FFRecorder::subtitleHealthEvidence() const
+{
+  if (QThread::currentThread() != thread() || !m_scheduler || !d->vEncoderThread)
+    return {};
+  auto evidence = d->vEncoderThread->healthEvidence();
+  evidence.running = evidence.running && m_scheduler->state() == CaptureSchedulerState::Running;
+  return evidence;
+}
+
 subtitle::RecorderHealth FFRecorder::subtitleHealth() const
 {
   subtitle::RecorderHealth health;

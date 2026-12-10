@@ -16,12 +16,16 @@
 #include <QString>
 
 class AsrHostClientFactory;
+namespace subtitle { struct RecordingEvidence; }
 
 class SubtitleJobRunner : public QObject { Q_OBJECT              // "subtitle" QThread
 public:
     // factory 为空时使用 DefaultAsrHostClientFactory（<appDir>/asr/subrec-asr.exe）；测试注入假宿主。
     explicit SubtitleJobRunner(AsrHostClientFactory *factory = nullptr, QObject *parent = nullptr);
     ~SubtitleJobRunner() override;
+
+    // Internal evidence delivery; invoked on the runner thread by the service.
+    void onHealthSample(subtitle::RecorderHealth, const subtitle::RecordingEvidence &);
 
 public slots:
     // ---- 上版签名 ----

@@ -7,6 +7,7 @@
 #include "subtitle/service/subtitle_diagnostics.h"
 #include <atomic>
 #include "subtitle/service/subtitle_job_runner.h"
+#include "subtitle/live/recording_health.h"
 #include "subtitle/host/asr_host_client_factory.h"
 #include "subtitle/audio/ingest_worker.h"
 #include "subtitle/audio/pcm_spool.h"
@@ -283,6 +284,11 @@ void SubtitleService::onRecorderHealth(const subtitle::RecorderHealth &health) {
     auto s = stateOf(this); if (s->closing) return;
     auto runner = s->runner;
     QMetaObject::invokeMethod(runner, [runner, health] { runner->onHealthSample(health); }, Qt::QueuedConnection);
+}
+void SubtitleService::onRecorderHealth(const subtitle::RecorderHealth &health, const subtitle::RecordingEvidence &evidence) {
+    auto s = stateOf(this); if (s->closing) return;
+    auto runner = s->runner;
+    QMetaObject::invokeMethod(runner, [runner, health, evidence] { runner->onHealthSample(health, evidence); }, Qt::QueuedConnection);
 }
 void SubtitleService::setEngineRequestProvider(EngineRequestProvider provider) {
     auto s = stateOf(this); if (s->closing) return;

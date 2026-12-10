@@ -24,6 +24,8 @@
 
 namespace subtitle {
 
+struct RecordingHealthDecision;
+
 struct DegradeThresholds {                  // §6.3 全部阈值、持续时间、最小间隔
     // L0 → L1
     double l0l1LagSec = 6.0;      int l0l1LagHoldMs = 10000;
@@ -53,6 +55,9 @@ public:
     DegradeLevel level() const;
     const std::string &reason() const;
 
+    // Internal evidence path; the original raw-input overload retains its contract.
+    std::optional<std::pair<DegradeLevel, std::string>> tick(const LoadSample &, const RecordingHealthDecision &);
+
 private:                                            // 私有成员归实现方 W，可自由调整
     DegradeThresholds m_thresholds;
     DegradeLevel m_level = DegradeLevel::L0Live;
@@ -65,6 +70,7 @@ private:                                            // 私有成员归实现方 
 
     void clearSustain();
     bool recordingUnhealthy(const LoadSample &);
+    std::optional<std::pair<DegradeLevel, std::string>> tickImpl(const LoadSample &, const RecordingHealthDecision *);
 };
 
 } // namespace subtitle

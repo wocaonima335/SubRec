@@ -3,6 +3,9 @@
 
 #include "ffthread.h"
 #include "queue/video_tick_scheduler.h"
+#if defined(SUBREC_HAS_SUBTITLE)
+#include "subtitle/live/recording_health.h"
+#endif
 
 extern "C"
 {
@@ -37,6 +40,7 @@ public:
 #if defined(SUBREC_HAS_SUBTITLE)
     uint64_t healthDrops() const { return m_healthDrops.load(std::memory_order_relaxed); }
     uint64_t healthFrames() const { return m_healthFrames.load(std::memory_order_relaxed); }
+    subtitle::RecordingEvidence healthEvidence() const;
 #endif
     void requestDrainStop();
     void requestAbort();
@@ -74,8 +78,11 @@ private:
     MediaClock *mediaClock = nullptr;
     VideoTickScheduler ticks;
 #if defined(SUBREC_HAS_SUBTITLE)
-    void publishHealth();
+    void publishHealth(const TickDecision *decision = nullptr, int64_t mediaUs = 0, bool stale = false,
+                       const subtitle::RecordingSlotContext *context = nullptr);
     std::atomic<uint64_t> m_healthDrops{0}, m_healthFrames{0};
+    mutable std::mutex m_evidenceMutex;
+    subtitle::RecordingEvidenceCollector m_evidence;
 #endif
     std::atomic<bool> captureStalled{false};
     std::atomic<uint64_t> missingStamps{0};

@@ -11,6 +11,8 @@ add_library(subtitle_live STATIC
     degrade_controller.h
     host_watchdog.h
     degrade_controller.cpp
+    recording_health.h
+    recording_health.cpp
     host_watchdog.cpp
 )
 target_link_libraries(subtitle_live PUBLIC subtitle_headers subtitle_core)

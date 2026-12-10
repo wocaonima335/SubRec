@@ -7,6 +7,7 @@
 #include "subtitle/host/asr_protocol.h"
 #include "subtitle/live/host_watchdog.h"
 #include "subtitle/live/degrade_controller.h"
+#include "subtitle/live/recording_health.h"
 #include "subtitle/live/subtitle_merger.h"
 #include "subtitle/live/local_agreement.h"
 #include "subtitle/live/sentence_fixer.h"
@@ -111,6 +112,7 @@ struct Job {
     std::filesystem::path srt;
     SubtitleDocument doc; LocalAgreement agreement; SentenceFixer fixer; SubtitleMerger merger;
     DegradeController degrade; HostWatchdog watchdog;
+    RecordingHealthWindow recordingWindow{thresholds()};
     SegId segmentId(int64_t begin) {
         auto [it, inserted] = segmentIds.emplace(begin, nextId);
         if (inserted) ++nextId;
@@ -133,6 +135,7 @@ struct RunnerState : QObject {
     SteadyClock clock;
     LiveConfig config;
     RecorderHealth health;
+    std::optional<RecordingEvidence> evidence;
     QTimer poll, retry;
     std::map<JobId, std::unique_ptr<Job>> jobs;
     std::deque<JobId> queued;
@@ -438,8 +441,10 @@ struct RunnerState : QObject {
             // which leaves capture-start timestamp artifacts outside every rec window.
             LoadSample fed = s;
             if (!opened) fed.hostCpuCores = 0;
-            if (j.recBase && (health.videoFrames < j.recBase->videoFrames || health.videoTickDrops < j.recBase->videoTickDrops))
+            if (j.recBase && (health.videoFrames < j.recBase->videoFrames || health.videoTickDrops < j.recBase->videoTickDrops)) {
                 j.recBase.reset();   // New capture session: establish a fresh baseline.
+                j.recordingWindow.reset();
+            }
             if (!j.recBase && opened && j.recPrevFrames && health.videoFrames > j.recPrevFrames) {
                 j.recBase = health;
                 finishLog(j.id, "rec baseline") << "frames=" << health.videoFrames << "drops=" << health.videoTickDrops;
@@ -448,7 +453,26 @@ struct RunnerState : QObject {
             if (!j.recBase) fed.health = {};
             else { fed.health.videoFrames -= j.recBase->videoFrames; fed.health.videoTickDrops -= j.recBase->videoTickDrops; }
             const auto before = j.degrade.level();   // change() 会先改 m_level，需在 tick 前取 from
-            if (auto changed = j.degrade.tick(fed)) level(j, changed->first, changed->second, before);
+            std::optional<RecordingHealthDecision> decision;
+            if (evidence) decision = j.recordingWindow.evaluate(fed, *evidence, opened && j.recBase.has_value());
+            const auto changed = decision ? j.degrade.tick(fed, *decision) : j.degrade.tick(fed);
+            if (changed) {
+                if (decision && changed->second == "rec") {
+                    qInfo() << "[SubDiag:rec] decision utcMs=" << QDateTime::currentMSecsSinceEpoch()
+                            << "job=" << j.id << "windowMs=" << thresholds().recWindowMs
+                            << "frames=" << double(decision->frames) << "rawDrops=" << double(decision->rawDrops)
+                            << "validatedDrops=" << decision->validatedDrops << "matchedPairs=" << decision->matchedPairs
+                            << "lossBuckets=" << decision->lossBuckets << "largestBurst=" << decision->largestBurst
+                            << "averageHostCpuCores=" << decision->averageCpu << "latestHostCpuCores=" << decision->latestCpu
+                            << "qualification=" << decision->reason << "generation=" << evidence->generation
+                            << "sampleAgeMs=" << (s.nowMs - evidence->observedMs);
+                    qInfo() << "[SubDiag:rec] phase utcMs=" << QDateTime::currentMSecsSinceEpoch()
+                            << "job=" << j.id << "phaseSlipPairs=" << decision->phaseSlipPairs
+                            << "rateLimitedPairs=" << decision->rateLimitedPairs
+                            << "nominalFrames=" << double(decision->nominalFrames);
+                }
+                level(j, changed->first, changed->second, before);
+            }
         }
         display(j); report(j);
         if (j.merger.shouldFlushPart(clock.nowMs())) {
@@ -502,6 +526,9 @@ void SubtitleJobRunner::setLiveConfig(LiveConfig c) {
     if (reload && s->active && s->opened) s->launch();
 }
 void SubtitleJobRunner::onHealthSample(RecorderHealth h) { state(this)->health = h; }
+void SubtitleJobRunner::onHealthSample(RecorderHealth h, const RecordingEvidence &e) {
+    auto s = state(this); s->health = h; s->evidence = e;
+}
 void SubtitleJobRunner::onPauseSplice(JobId id) { auto s = state(this); if (auto j = s->find(id)) notifySplice(id, j->committed); }
 void SubtitleJobRunner::restoreLive(JobId id) {
     auto s = state(this); auto j = s->find(id);

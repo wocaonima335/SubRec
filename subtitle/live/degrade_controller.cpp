@@ -1,4 +1,5 @@
 #include "subtitle/live/degrade_controller.h"
+#include "subtitle/live/recording_health.h"
 
 #include <algorithm>
 
@@ -66,6 +67,16 @@ bool DegradeController::recordingUnhealthy(const LoadSample &sample)
 
 std::optional<std::pair<DegradeLevel, std::string>> DegradeController::tick(const LoadSample &s)
 {
+    return tickImpl(s, nullptr);
+}
+
+std::optional<std::pair<DegradeLevel, std::string>> DegradeController::tick(const LoadSample &s, const RecordingHealthDecision &e)
+{
+    return tickImpl(s, &e);
+}
+
+std::optional<std::pair<DegradeLevel, std::string>> DegradeController::tickImpl(const LoadSample &s, const RecordingHealthDecision *e)
+{
     // Stale observations cannot rewind a sustain timer or the health window.
     if (m_lastSampleMs && s.nowMs < *m_lastSampleMs) return std::nullopt;
     m_lastSampleMs = s.nowMs;
@@ -73,7 +84,7 @@ std::optional<std::pair<DegradeLevel, std::string>> DegradeController::tick(cons
         m_lastTransitionMs = s.nowMs;
         m_anchorForcedTransition = false;
     }
-    const bool rec = recordingUnhealthy(s);
+    const bool rec = e ? e->unhealthy : recordingUnhealthy(s);
     // Failed/deferred jobs only leave these states through an explicit forceLevel.
     if (m_level == DegradeLevel::L4Failed || m_level == DegradeLevel::L3Deferred)
         return std::nullopt;
