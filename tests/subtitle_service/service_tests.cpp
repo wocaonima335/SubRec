@@ -59,10 +59,13 @@ struct Factory : AsrHostClientFactory {
     int launches = 0;
     std::function<QString(int)> options = [](int) { return QString("rtf=0.1"); };
     QString script;
+    std::vector<std::pair<qint64, qint64>> lastBusy;   // per launch: the last busy [b16k, e16k) the host sent
     std::unique_ptr<AsrHostClient> create(const QString &role) override {
         auto c = std::make_unique<AsrHostClient>(script.isEmpty() ? ASR_EXE : FAKEHOST_EXE);
         c->setRole(role);
         c->setExtraArguments(script.isEmpty() ? QStringList{"--engine=fake", "--fake=" + options(launches)} : QStringList{"--script=" + script});
+        lastBusy.resize(launches + 1, {-1, -1});
+        QObject::connect(c.get(), &AsrHostClient::busy, c.get(), [this, launch = launches](qint64 b, qint64 e, qint64) { lastBusy[launch] = {b, e}; });
         ++launches; return c;
     }
 };
@@ -132,6 +135,19 @@ class ServiceTests : public QObject {
         }
         QVERIFY(segments.size() >= count);
     }
+    // The sidecar's single poison entry (negative id); every final lies outside it.
+    std::pair<qint64, qint64> poisonInterval(Fixture &f) {
+        const auto segments = QJsonDocument::fromJson(read(f.dir.filePath("record.subrec.json"))).object()["segments"].toArray();
+        std::pair<qint64, qint64> poison{-1, -1}; int count = 0;
+        for (const auto &s : segments) if (s.toObject()["id"].toInteger() < 0) { ++count; poison = {s.toObject()["begin16k"].toInteger(), s.toObject()["end16k"].toInteger()}; }
+        if (count != 1) return {-1, -1};
+        for (const auto &s : segments) {
+            const auto o = s.toObject();
+            if (o["id"].toInteger() >= 0 && o["end16k"].toInteger() > poison.first && o["begin16k"].toInteger() < poison.second) return {-2, -2};
+        }
+        return poison;
+    }
+    int errorCount(Fixture &f, int c) { int n = 0; for (auto &args : f.failed) if (args[1].toInt() == c) ++n; return n; }
 private slots:
     void init() {
         qRegisterSubtitleMetaTypes(); qputenv("SUBREC_AUTOTEST_SCENARIO", "subtitle-d"); qputenv("SUBREC_TEST_ASR_TIME_SCALE", "0.02");
@@ -163,6 +179,46 @@ private slots:
     void poison_segment() {
         Fixture f; f.factory.options = [](int attempt) { return attempt == 0 ? "crashAtSeg=3" : attempt == 1 ? "crashAtSeg=0" : "rtf=0"; };
         f.submit(); f.finish(); QTRY_COMPARE_WITH_TIMEOUT(f.finished.size(), 1, 5000); QCOMPARE(f.factory.launches, 3); QVERIFY(f.hasError(611)); verifyIntervals(f, 4, true);
+    }
+    void poison_final_interval() {
+        // WP-B2 regression: two final-stage crashes on the same [b, e) are judged poison exactly as
+        // before — only on the second crash, skipping precisely that interval.
+        Fixture f; f.factory.options = [](int attempt) { return attempt == 0 ? "crashAtSeg=3" : attempt == 1 ? "crashAtSeg=0" : "rtf=0"; };
+        int poisonAtLaunch = -1;
+        QObject::connect(&f.runner, &SubtitleJobRunner::jobFailed, [&](quint64, int code) { if (code == 611 && poisonAtLaunch < 0) poisonAtLaunch = f.factory.launches; });
+        f.submit(); f.finish(); QTRY_COMPARE_WITH_TIMEOUT(f.finished.size(), 1, 5000); QCOMPARE(f.factory.launches, 3);
+        QCOMPARE(errorCount(f, 611), 1); QCOMPARE(poisonAtLaunch, 2);
+        const auto first = f.factory.lastBusy[0], second = f.factory.lastBusy[1];
+        QVERIFY(first.first >= 0); QCOMPARE(second, first);
+        QCOMPARE(poisonInterval(f), first);
+        verifyIntervals(f, 4, true);
+    }
+    void poison_partial_segment() {
+        // WP-B2: the host crashes twice on the same, still open segment (partial stage). Audio keeps
+        // arriving, so each partial busy ends at a different committed watermark; the segment must
+        // still be judged poison and skipped instead of burning restarts towards L3.
+        Fixture f(1, 64000); f.factory.options = [](int attempt) { return attempt < 2 ? "crashAtSeg=0" : "rtf=0"; };
+        LiveConfig config; config.partialIntervalMs = 100; f.runner.setLiveConfig(config);
+        EngineRequest request; request.engineId = "fake"; request.vad.minSpeechMs = 64; request.vad.minSilenceMs = 64; request.vad.speechPadMs = 0;
+        int poisonAtLaunch = -1;
+        QObject::connect(&f.runner, &SubtitleJobRunner::jobFailed, [&](quint64, int code) { if (code == 611 && poisonAtLaunch < 0) poisonAtLaunch = f.factory.launches; });
+        f.runner.submit(1, f.video, f.wav, request, {}, true);
+        qint64 committed = 3200; f.runner.notifyCommitted(1, committed);
+        QTimer feed; feed.setInterval(20);   // real-time arrival: 20 ms per tick
+        QObject::connect(&feed, &QTimer::timeout, [&] { committed = std::min(f.total, committed + 320); f.runner.notifyCommitted(1, committed); });
+        feed.start();
+        QTRY_COMPARE_WITH_TIMEOUT(f.factory.launches, 3, 5000);
+        QVERIFY(committed < 64000);          // both crashes happened while the segment was still open
+        feed.stop(); f.runner.notifyCommitted(1, f.total); f.finish();
+        QTRY_COMPARE_WITH_TIMEOUT(f.finished.size(), 1, 8000);
+        QCOMPARE(f.restarts.size(), 2); QVERIFY(f.hasError(611)); QVERIFY(!f.hasLevel(3)); QVERIFY(!f.hasLevel(4));
+        // The first crash is not poison; the second, same segment start with a different end, is.
+        QCOMPARE(errorCount(f, 611), 1); QCOMPARE(poisonAtLaunch, 2);
+        const auto first = f.factory.lastBusy[0], second = f.factory.lastBusy[1];
+        QVERIFY(first.first >= 0); QCOMPARE(second.first, first.first);
+        QVERIFY2(second.second != first.second, "partial busy ends must differ, else the old [b, e) rule also matches");
+        // Skip from the segment start to the farther of the two in-flight ends.
+        QCOMPARE(poisonInterval(f), std::make_pair(first.first, std::max(first.second, second.second)));
     }
     void oom_l1_l3() {
         Fixture f; f.factory.options = [](int attempt) { return attempt == 0 ? "oomAtSeg=3" : attempt == 1 ? "oomAtSeg=0" : "rtf=0"; };

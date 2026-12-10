@@ -95,6 +95,7 @@ struct Job {
     bool paused = false;
     bool finishing = false, writeSrt = true, terminal = false, unavailable = false, restored = false, deferredRetry = false, afterRetry = false;
     qint64 committed = 0, total = 0, resume = 0, busyBegin = 0, busyEnd = 0, done = 0;
+    qint64 failedBusyEnd = 0;              // WP-B2：上一次退出时在途区间的终点（毒段跳过终点取两次较远者）
     int attempts = 0, ooms = 0;
     LoadSample lastSample;                 // 诊断：最近一次送入 degrade.tick 的样本
     LoadSample windowStartSample;          // 诊断：约 10 s 前的样本（rec 窗口起点的近似）
@@ -247,7 +248,11 @@ struct RunnerState : QObject {
         });
         connect(host.get(), &AsrHostClient::heartbeat, this, [this](qint64 seq, int) { if (active) active->watchdog.onHeartbeat(seq); });
         connect(host.get(), &AsrHostClient::busy, this, [this](qint64 b, qint64 e, qint64 n) {
-            if (!active) return; active->busyAt = clock.nowMs(); active->busyBegin = b; active->busyEnd = e; active->watchdog.onBusy(b, e, n);
+            if (!active) return; active->busyAt = clock.nowMs(); active->busyBegin = b; active->busyEnd = e;
+            // WP-B2: the poison key is the segment start. A partial busy ends at the committed
+            // watermark, which differs on every restart, so [b, e) never repeats while the segment
+            // is open. samples stays real, so the decode timeout is unchanged.
+            active->watchdog.onBusy(b, b, n);
         });
         connect(host.get(), &AsrHostClient::partialReady, this, [this](PartialSegment p) {
             if (!active || p.job != active->id) return;
@@ -295,13 +300,16 @@ struct RunnerState : QObject {
             auto &j = *active; int code = exitOverride ? exitOverride : normalizedExit(raw); exitOverride = 0;
             if (unavailableCode(code)) { fail(j, code == proto::kExitCpuUnsupported ? int(ErrorCode::HostCpuUnsupported) : code, "ASR component unavailable"); return; }
             const auto plan = j.watchdog.onExit(code, crashed, resume(j));
+            // poison implies the previous exit also failed in flight on the same segment start;
+            // skip to the farther of the two in-flight ends (plan.skipTo16k is that start here).
+            const qint64 skipTo = std::max(j.failedBusyEnd, j.busyEnd); j.failedBusyEnd = j.busyEnd;
             j.merger.onHostRestarted(); display(j, true);
             if (code == proto::kExitOutOfMemory) {
                 ++j.ooms; level(j, j.ooms == 1 ? DegradeLevel::L1FinalOnly : DegradeLevel::L3Deferred, "oom");
                 if (j.ooms >= 2 && !j.finishing) { j.deferredRetry = true; return; }
             }
             if (plan.poison) {
-                j.doc.markPoison(j.busyBegin, plan.skipTo16k); j.resume = plan.skipTo16k;
+                j.doc.markPoison(j.busyBegin, skipTo); j.resume = skipTo;
                 emit q->jobFailed(j.id, int(ErrorCode::JobPoisonSegment), "Skipped repeatedly failing audio interval");
             }
             if (plan.forceCpu) j.request.backend = Backend::Cpu;
