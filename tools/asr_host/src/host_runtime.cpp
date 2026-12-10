@@ -385,6 +385,7 @@ void HostRuntime::decodeLoopLive(JobInfo job)
     std::deque<int64_t> pendingSplices;
     int64_t diagAt = nowMs(), lastB = -1, lastE = -1;
     uint64_t partialCount = 0, repeated = 0, finalCount = 0, pauseRevision = 0;
+    uint64_t partialErrors = 0, partialErrorsTotal = 0;   // WP-B1：本 summary 窗口 / 本次 open 累计
     double partialMin = 0, partialMax = 0, partialSum = 0;
     std::string finalRanges;
     int64_t lastCommitted = fedUpto, lastFinishTotal = 0;
@@ -403,10 +404,11 @@ void HostRuntime::decodeLoopLive(JobInfo job)
              " partialN=", partialCount, " decodeMs.min/avg/max=", partialMin, '/',
              partialCount ? partialSum / static_cast<double>(partialCount) : 0, '/', partialMax,
              " partial.id/b16k/e16k/seq=", partialSeg, '/', lastB, '/', lastE, '/', partialSeq,
-             " repeatedRange=", repeated, " finalN=", finalCount, " final.id/b/e/decodeMs=", finalRanges,
+             " repeatedRange=", repeated, " partialErrors=", partialErrors, '/', partialErrorsTotal,
+             " finalN=", finalCount, " final.id/b/e/decodeMs=", finalRanges,
              " done.finishing/applied/fed/idle/vadQuiet=", finishing, '/', finishApplied, '/',
              fedUpto >= total, '/', ssm.idle(), '/', !m_vad->inSpeech());
-        diagAt = now; partialCount = repeated = finalCount = 0;
+        diagAt = now; partialCount = repeated = finalCount = partialErrors = 0;
         partialMin = partialMax = partialSum = 0; finalRanges.clear();
     };
     auto applyCommands = [&] {
@@ -522,12 +524,7 @@ void HostRuntime::decodeLoopLive(JobInfo job)
             if (act.e16k <= act.b16k)
                 continue;
             if (act.kind == SegmentStateMachine::Action::Partial) {
-                if (act.id != partialSeg) {
-                    partialSeg = act.id;
-                    partialSeq = 0;
-                } else {
-                    ++partialSeq;
-                }
+                const uint32_t seq = act.id == partialSeg ? partialSeq + 1 : 0;
                 subtitle::Status st = m_reader->read(act.b16k, act.e16k, pcm);
                 if (!st.ok()) {
                     sendError(job.id, st);
@@ -541,10 +538,16 @@ void HostRuntime::decodeLoopLive(JobInfo job)
                 tmp.end16k = act.e16k;
                 st = m_engine->recognize(pcm.data(), pcm.size(), RecognizeKind::Partial, tmp);
                 if (!st.ok()) {
-                    sendError(job.id, st);
-                    aborted = true;
+                    // WP-B1：partial 只是显示，识别失败只丢弃这一次（不发 error、不中止 Job），
+                    // final / SRT 照常；失败不占 seq、不计 decodeMs 与 O8 预算。
+                    ++partialErrorsTotal;
+                    if (!partialErrors++)
+                        diag(job.id, "partial dropped id=", act.id, " b16k=", act.b16k, " e16k=", act.e16k,
+                             " code=", static_cast<int>(st.code), " partialErrors=", partialErrorsTotal);
                     break;
                 }
+                partialSeg = act.id;
+                partialSeq = seq;
                 // partial 也是解码开销：decodeMsTotal 是总解码耗时（供 RTF EWMA，协议 §4 progress），
                 // 只计 final 会低估 RTF（C2 问题 4）。
                 m_decodeMsTotal.store(m_decodeMsTotal.load(std::memory_order_relaxed) + tmp.decodeMs,
@@ -557,7 +560,7 @@ void HostRuntime::decodeLoopLive(JobInfo job)
                 p.upto16k = act.e16k;
                 p.text = tmp.text;
                 p.tokens = tmp.words;
-                p.seq = partialSeq;
+                p.seq = seq;
                 m_io.write(subtitle::proto::PartialMsg{p});
                 if (lastB == act.b16k && lastE == act.e16k) {
                     if (!repeated) diag(job.id, "anomaly repeated partial b16k=", lastB, " e16k=", lastE);

@@ -176,6 +176,19 @@ bool parseInt(std::string_view v, int64_t &out)
     return !s.empty() && end && *end == '\0';
 }
 
+// 测试钩子（WP-B1）：SUBREC_ASR_FAKE_PARTIAL_FAIL=<k> 让每次 load 后的前 k 次 partial 识别返回
+// EngineRecognizeFailed（模拟 SenseVoice partial 出错）。engine_fake.h 的参数表 M0 冻结，不作 --fake 键；
+// FakeAsrEngine 只在 SUBREC_ASR_TEST_HOOKS=1 时可构造，生产路径读不到它。
+int64_t partialFailLimit()
+{
+    static const int64_t limit = [] {
+        const char *v = std::getenv("SUBREC_ASR_FAKE_PARTIAL_FAIL");
+        int64_t n = 0;
+        return v && parseInt(v, n) && n > 0 ? n : int64_t(0);
+    }();
+    return limit;
+}
+
 } // namespace
 
 bool parseFakeOptions(std::string_view text, FakeEngineOptions &out, subtitle::Status *err)
@@ -323,6 +336,10 @@ subtitle::Status FakeAsrEngine::recognize(const float *pcm16k, size_t n, Recogni
     std::string text = fullTextFor(io.id, m_options.lang);
     if (kind == RecognizeKind::Partial) {
         ++m_partialCount;
+        if (static_cast<int64_t>(m_partialCount) <= partialFailLimit()) {
+            io.decodeMs = static_cast<float>(nowMs() - t0);
+            return subtitle::Status::error(subtitle::ErrorCode::EngineRecognizeFailed, "fake partial failure");
+        }
         // 已识别时长 → 露出的码点数（每 250 ms 一个，至少 1 个）。
         const size_t total = codepointCount(text);
         size_t visible = static_cast<size_t>(std::ceil(durationMs / 250.0));

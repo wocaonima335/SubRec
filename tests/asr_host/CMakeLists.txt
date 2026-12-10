@@ -75,6 +75,7 @@ set(ASR_HOST_TEST_CASES
     fakehost_hang_stops_output
     live_endpoint_final_and_done
     live_partial_stream_and_seq
+    live_partial_error_drops_partial_only
     live_splice_forces_cut
     live_max_segment_force_cut
     live_resume_from_16k
@@ -151,6 +152,7 @@ set_tests_properties(
 
 set_tests_properties(
     live_partial_stream_and_seq
+    live_partial_error_drops_partial_only
     live_progress_decode_ms_includes_partials
     live_set_level_disables_partial
     utf8_path_chinese_spool_and_script

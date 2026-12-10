@@ -153,6 +153,72 @@ TEST(live_partial_stream_and_seq)
     CHECK(!exit.timedOut && exit.code == 0);
 }
 
+// ---- WP-B1：partial 识别失败只丢弃这一次 partial，不发 error、final / done 照常 ----
+
+TEST(live_partial_error_drops_partial_only)
+{
+    std::string spool = newSpoolPath();
+    WavSpoolBuilder wav;
+    CHECK(wav.create(spool));
+    wav.appendSpeechMs(3000);
+    wav.appendSilenceMs(1200);
+    wav.flush();
+    const int64_t total = wav.writtenSamples();
+
+    HostSession s;
+    s.start("", "live", {}, {{"SUBREC_ASR_FAKE_PARTIAL_FAIL", "2"}});   // 前 2 次 partial 识别返回错误
+    CHECK_MSG(s.loadFake(150, 10000), "load fake");
+    s.openJob(spool, 0, 0);
+
+    std::vector<proto::Message> partials, finals;
+    int errors = 0;
+    bool dropLogged = false, done = false;
+    auto drain = [&](int64_t till) {
+        while (!done && HostSession::nowMs() < till) {
+            proto::Message m;
+            const int remain = static_cast<int>(std::max<int64_t>(1, till - HostSession::nowMs()));
+            if (!s.readMsg(m, remain))
+                break;
+            const std::string t = proto::typeName(m);
+            if (t == "partial")
+                partials.push_back(std::move(m));
+            else if (t == "final")
+                finals.push_back(std::move(m));
+            else if (t == "error")
+                ++errors;
+            else if (t == "done")
+                done = true;
+            else if (t == "log" && std::get<proto::Log>(m).text.find("partial dropped") != std::string::npos)
+                dropLogged = true;
+        }
+    };
+    int64_t committed = 0;
+    while (committed < total) {
+        committed = std::min<int64_t>(total, committed + 1600);   // 100 ms
+        s.appendCommitted(committed);
+        drain(HostSession::nowMs() + 120);
+    }
+    s.finishJob(total);
+    drain(HostSession::nowMs() + 8000);
+
+    CHECK_MSG(errors == 0, "partial recognize failure must not send error");
+    CHECK_MSG(done, "job must still reach done");
+    CHECK_MSG(dropLogged, "dropped partial must be logged");
+    CHECK(finals.size() == 1);
+    const FinalSegment &f = finalOf(finals[0]);
+    CHECK(f.id == 0);
+    CHECK(f.end16k > 49800 && f.end16k < 51200);
+    CHECK(partials.size() >= 2);                  // 失败之后的 partial 照常发出
+    for (size_t i = 0; i < partials.size(); ++i) {
+        const PartialSegment &p = partialOf(partials[i]);
+        CHECK(p.job == s.job && p.id == 0);
+        CHECK(p.seq == i);                        // 丢弃的 partial 不占 seq
+    }
+    s.quit();
+    auto exit = s.proc.waitForExit(5000);
+    CHECK(!exit.timedOut && exit.code == 0);
+}
+
 // ---- splice 强制封口 ----
 
 TEST(live_splice_forces_cut)

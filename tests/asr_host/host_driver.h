@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -63,7 +64,8 @@ struct HostSession {
     }
 
     void start(const std::string &fakeArgs = "", const std::string &role = "live",
-               const std::vector<std::string> &unsetEnv = {})
+               const std::vector<std::string> &unsetEnv = {},
+               std::map<std::string, std::string> setEnv = {})
     {
         std::vector<std::string> args;
         if (!role.empty())
@@ -71,7 +73,8 @@ struct HostSession {
         args.push_back("--engine=fake");
         if (!fakeArgs.empty())
             args.push_back("--fake=" + fakeArgs);
-        CHECK(proc.spawn(asrExe(), args, {{"SUBREC_ASR_TEST_HOOKS", "1"}}, unsetEnv));
+        setEnv["SUBREC_ASR_TEST_HOOKS"] = "1";
+        CHECK(proc.spawn(asrExe(), args, setEnv, unsetEnv));
         handshake(role);
     }
 
