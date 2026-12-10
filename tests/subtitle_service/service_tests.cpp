@@ -34,6 +34,19 @@ struct ScopedEnvironment {
         : name(key), previous(qgetenv(key)), wasSet(qEnvironmentVariableIsSet(key)) { qputenv(key, value); }
     ~ScopedEnvironment() { if (wasSet) qputenv(name.constData(), previous); else qunsetenv(name.constData()); }
 };
+// Collects log lines (e.g. the runner's "watchdog kill code= 707") while QtTest still prints them.
+struct LogCapture {
+    static inline QStringList *lines = nullptr;
+    static inline QtMessageHandler previous = nullptr;
+    QStringList captured;
+    LogCapture() { lines = &captured; previous = qInstallMessageHandler(handler); }
+    ~LogCapture() { qInstallMessageHandler(previous); lines = nullptr; }
+    static void handler(QtMsgType type, const QMessageLogContext &context, const QString &message) {
+        if (lines) lines->append(message);
+        if (previous) previous(type, context, message);
+    }
+    int count(const QString &text) const { int n = 0; for (const auto &line : captured) n += line.contains(text); return n; }
+};
 // A self-executable fake host, like the relay below, records the actual wire
 // request atomically so tests never observe a partially written JSON document.
 int captureRequests(const QString &path) {
@@ -105,6 +118,12 @@ struct Fixture {
     bool hasLevel(int l) { for (auto &args : levels) if (args[1].toInt() == l) return true; return false; }
     bool hasError(int c) { for (auto &args : failed) if (args[1].toInt() == c) return true; return false; }
     void finish() { runner.finishJob(1, total, true); }
+    // Live job whose audio is committed by the test, as during a real recording.
+    void submitLive(int partialIntervalMs) {
+        LiveConfig config; config.partialIntervalMs = partialIntervalMs; runner.setLiveConfig(config);
+        EngineRequest request; request.engineId = "fake"; request.vad.minSpeechMs = 64; request.vad.minSilenceMs = 64; request.vad.speechPadMs = 0;
+        runner.submit(1, video, wav, request, {}, true);
+    }
 };
 }
 class ServiceTests : public QObject {
@@ -219,6 +238,61 @@ private slots:
         QVERIFY2(second.second != first.second, "partial busy ends must differ, else the old [b, e) rule also matches");
         // Skip from the segment start to the farther of the two in-flight ends.
         QCOMPARE(poisonInterval(f), std::make_pair(first.first, std::max(first.second, second.second)));
+    }
+    void partial_drop_stall_no_timeout() {
+        // B2b: every partial is dropped (B1), then audio stops while the segment is still open. The
+        // last busy is never answered, but the host owes nothing until it gets new audio: no 707 and
+        // no restart, however long the stall.
+        ScopedEnvironment drop("SUBREC_ASR_FAKE_PARTIAL_FAIL", "1000000");
+        LogCapture log; Fixture f(1, 64000); f.submitLive(100);
+        qint64 committed = 3200; f.runner.notifyCommitted(1, committed);
+        QTimer feed; feed.setInterval(20);
+        QObject::connect(&feed, &QTimer::timeout, [&] { committed += 320; f.runner.notifyCommitted(1, committed); });
+        feed.start();
+        QTRY_VERIFY_WITH_TIMEOUT(!f.factory.lastBusy.empty() && f.factory.lastBusy[0].first >= 0, 3000);
+        feed.stop(); QVERIFY(committed < 64000);
+        // The last busy is a (dropped) partial covering all committed audio of the open segment.
+        QTRY_COMPARE_WITH_TIMEOUT(f.factory.lastBusy[0].second, committed, 3000);
+        // Scaled clock: the 10 s minimum decode timeout is 200 ms; the partial's own limit is 3x its audio.
+        const int limitMs = int(std::max<qint64>(200, (committed - f.factory.lastBusy[0].first) * 3 / 16));
+        QTest::qWait(3 * limitMs + 1000);
+        QCOMPARE(f.factory.launches, 1); QCOMPARE(f.restarts.size(), 0); QCOMPARE(log.count("watchdog kill"), 0);
+        QCOMPARE(f.cues(f.srt + ".part"), 0);   // no final either: the segment is still open
+        // Audio resumes and the recording ends normally on the same host.
+        f.runner.notifyCommitted(1, f.total); f.finish();
+        QTRY_COMPARE_WITH_TIMEOUT(f.finished.size(), 1, 8000);
+        QCOMPARE(f.factory.launches, 1); QCOMPARE(f.restarts.size(), 0); QCOMPARE(f.cues(), 1);
+    }
+    void partial_hang_timeout() {
+        // B2b counterpart: the host really hangs inside a partial while audio keeps arriving, so the
+        // decode deadline still fires (707), the host restarts and the job completes.
+        LogCapture log; Fixture f(1, 64000); f.factory.options = [](int attempt) { return attempt == 0 ? "hangAtSeg=0" : "rtf=0"; };
+        f.submitLive(100);
+        qint64 committed = 3200; f.runner.notifyCommitted(1, committed);
+        QTimer feed; feed.setInterval(20);
+        QObject::connect(&feed, &QTimer::timeout, [&] { committed = std::min(f.total, committed + 320); f.runner.notifyCommitted(1, committed); });
+        feed.start();
+        QTRY_COMPARE_WITH_TIMEOUT(f.factory.launches, 2, 8000);
+        QVERIFY(committed < 64000);   // killed while the segment was open, i.e. inside the partial
+        QCOMPARE(log.count("watchdog kill code= 707"), 1); QCOMPARE(f.restarts.size(), 1);
+        feed.stop(); f.runner.notifyCommitted(1, f.total); f.finish();
+        QTRY_COMPARE_WITH_TIMEOUT(f.finished.size(), 1, 8000); QCOMPARE(f.factory.launches, 2); QCOMPARE(f.cues(), 1);
+    }
+    void splice_final_hang_timeout() {
+        // B2b: a pause splices the open segment and the host hangs decoding that final. No audio
+        // follows, but a final is owed at the splice point, so the deadline still fires (707).
+        LogCapture log; Fixture f(1, 64000); f.factory.options = [](int attempt) { return attempt == 0 ? "hangAtSeg=0" : "rtf=0"; };
+        f.submitLive(0);
+        qint64 committed = 3200; f.runner.notifyCommitted(1, committed);
+        QTimer feed; feed.setInterval(20);
+        QObject::connect(&feed, &QTimer::timeout, [&] { committed += 320; f.runner.notifyCommitted(1, committed); });
+        feed.start(); QTest::qWait(200); feed.stop();
+        f.runner.notifySplice(1, committed);
+        QTRY_COMPARE_WITH_TIMEOUT(f.factory.launches, 2, 8000);
+        QCOMPARE(f.factory.lastBusy[0].first, qint64(0)); QVERIFY(f.factory.lastBusy[0].second <= committed);
+        QCOMPARE(log.count("watchdog kill code= 707"), 1); QCOMPARE(f.restarts.size(), 1);
+        f.runner.notifyCommitted(1, f.total); f.finish();
+        QTRY_COMPARE_WITH_TIMEOUT(f.finished.size(), 1, 8000); QCOMPARE(f.factory.launches, 2);
     }
     void oom_l1_l3() {
         Fixture f; f.factory.options = [](int attempt) { return attempt == 0 ? "oomAtSeg=3" : attempt == 1 ? "oomAtSeg=0" : "rtf=0"; };

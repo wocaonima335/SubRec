@@ -96,6 +96,7 @@ struct Job {
     bool finishing = false, writeSrt = true, terminal = false, unavailable = false, restored = false, deferredRetry = false, afterRetry = false;
     qint64 committed = 0, total = 0, resume = 0, busyBegin = 0, busyEnd = 0, done = 0;
     qint64 failedBusyEnd = 0;              // WP-B2：上一次退出时在途区间的终点（毒段跳过终点取两次较远者）
+    bool inFlight = false; qint64 busySamples = 0;   // B2b：最近一次 busy 尚无 partial/final 回应，及其样本数
     int attempts = 0, ooms = 0;
     LoadSample lastSample;                 // 诊断：最近一次送入 degrade.tick 的样本
     LoadSample windowStartSample;          // 诊断：约 10 s 前的样本（rec 窗口起点的近似）
@@ -152,6 +153,15 @@ struct RunnerState : QObject {
 #endif
     Job *find(JobId id) { auto i = jobs.find(id); return i == jobs.end() ? nullptr : i->second.get(); }
     qint64 resume(Job &j) { return std::max<qint64>(j.resume, j.doc.resumePoint16k()); }
+    // B2b: the host has nothing to decode beyond the in-flight busy: not finishing, and either paused
+    // by L3 or given no audio past the busy end. A splice at the busy end closes the segment there,
+    // so that busy is a final still owed and keeps its deadline.
+    bool waitsForInput(const Job &j) const {
+        if (j.finishing) return false;
+        if (j.degrade.level() == DegradeLevel::L3Deferred) return true;
+        const auto &hard = j.doc.hardBoundaries16k();
+        return j.committed <= j.busyEnd && !std::binary_search(hard.begin(), hard.end(), j.busyEnd);
+    }
     void report(Job &j) {
         const int state = j.terminal ? (j.unavailable ? 5 : 4) : (j.finishing ? 2 : 1);
         emit q->stateChanged(j.id, state, j.committed ? std::clamp(double(j.done) / j.committed, 0.0, 1.0) : 0.0,
@@ -219,7 +229,7 @@ struct RunnerState : QObject {
         detachHost(); expectedExit = false; exitOverride = 0;
         host = factory->create("live");
         if (!host) { fail(j, int(ErrorCode::HostStartFailed), "Factory returned no host"); return; }
-        j.watchdog.onProcessStarted(); j.merger.onHostRestarted(); display(j, true);
+        j.watchdog.onProcessStarted(); j.inFlight = false; j.merger.onHostRestarted(); display(j, true);
         connect(host.get(), &AsrHostClient::hostLog, this, [this](const QString &level, QString text) {
             // Our host already aggregates hot events. Preserve its transitions; bound other
             // engine/stderr chatter to one sample per five seconds, with a dropped count.
@@ -249,6 +259,7 @@ struct RunnerState : QObject {
         connect(host.get(), &AsrHostClient::heartbeat, this, [this](qint64 seq, int) { if (active) active->watchdog.onHeartbeat(seq); });
         connect(host.get(), &AsrHostClient::busy, this, [this](qint64 b, qint64 e, qint64 n) {
             if (!active) return; active->busyAt = clock.nowMs(); active->busyBegin = b; active->busyEnd = e;
+            active->inFlight = true; active->busySamples = n;
             // WP-B2: the poison key is the segment start. A partial busy ends at the committed
             // watermark, which differs on every restart, so [b, e) never repeats while the segment
             // is open. samples stays real, so the decode timeout is unchanged.
@@ -260,11 +271,11 @@ struct RunnerState : QObject {
                 active->diagnosticPartialUpto = p.upto16k; recordProgress(p.job);
             }
             active->partialDecodeMs += std::max<qint64>(0, clock.nowMs() - active->busyAt);
-            active->watchdog.onIdle(); p.id = active->segmentId(p.begin16k); active->merger.onPartial(p); display(*active);
+            active->watchdog.onIdle(); active->inFlight = false; p.id = active->segmentId(p.begin16k); active->merger.onPartial(p); display(*active);
         });
         connect(host.get(), &AsrHostClient::finalReady, this, [this](FinalSegment f) {
             if (!active || f.job != active->id) return; auto &j = *active;
-            j.watchdog.onIdle();
+            j.watchdog.onIdle(); j.inFlight = false;
             if (f.end16k > f.begin16k) {
                 const auto now = clock.nowMs();
                 const double r = (f.decodeMs + j.partialDecodeMs) / ((f.end16k - f.begin16k) / 16.0);
@@ -362,10 +373,16 @@ struct RunnerState : QObject {
     void tick() {
         if (!active) return; auto &j = *active;
         if (host && host->isRunning() && !expectedExit) {
+            // B2b: a dropped partial (B1) leaves its busy unanswered, and the host sends nothing more
+            // until it has new input. busy carries no kind, so while the host has no input beyond
+            // the in-flight busy, restart its decode clock; it runs in full once input arrives.
+            if (j.inFlight && waitsForInput(j)) j.watchdog.onBusy(j.busyBegin, j.busyBegin, j.busySamples);
             const auto verdict = j.watchdog.poll(clock.nowMs());
             if (verdict != HostWatchdog::Verdict::Ok) {
                 if (verdict == HostWatchdog::Verdict::KillLoadTimeout) { fail(j, int(ErrorCode::EngineLoadFailed), "ASR load timed out"); return; }
                 exitOverride = int(verdict == HostWatchdog::Verdict::KillDecodeTimeout ? ErrorCode::HostDecodeTimeout : ErrorCode::HostHeartbeatLost);
+                finishLog(j.id, "watchdog kill") << "code=" << exitOverride << "b16k=" << j.busyBegin << "e16k=" << j.busyEnd
+                                                 << "committed=" << j.committed;
                 host->kill();
             }
         }
