@@ -6,6 +6,26 @@ target_link_libraries(autotest_ui_selection_tests PRIVATE Qt6::Core)
 add_test(NAME autotest_ui_selection COMMAND autotest_ui_selection_tests)
 set_tests_properties(autotest_ui_selection PROPERTIES TIMEOUT 10 LABELS "ci;autotest")
 
+find_package(Qt6 REQUIRED COMPONENTS Test)
+add_executable(autotest_stream_diag_tests autotest_stream_diag_tests.cpp)
+set_target_properties(autotest_stream_diag_tests PROPERTIES AUTOMOC ON)
+target_compile_features(autotest_stream_diag_tests PRIVATE cxx_std_17)
+target_include_directories(autotest_stream_diag_tests PRIVATE ../..)
+target_link_libraries(autotest_stream_diag_tests PRIVATE Qt6::Core Qt6::Test)
+if(MSVC)
+    target_compile_options(autotest_stream_diag_tests PRIVATE /W4 /utf-8)
+endif()
+foreach(case IN ITEMS metrics splitting time_boundaries final_matching json_and_log environment_and_ui optional_export)
+    add_test(NAME autotest_stream_${case} COMMAND autotest_stream_diag_tests ${case})
+    set_tests_properties(autotest_stream_${case} PROPERTIES TIMEOUT 10 LABELS "ci;autotest")
+endforeach()
+
+find_package(Python3 QUIET COMPONENTS Interpreter)
+if(Python3_Interpreter_FOUND)
+    add_test(NAME autotest_stream_to_cer COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_stream_to_cer.py")
+    set_tests_properties(autotest_stream_to_cer PROPERTIES TIMEOUT 15 LABELS "ci;autotest")
+endif()
+
 if(SUBREC_BUILD_NEW_UI)
     # The existing ExternalProject builds the isolated UI harness as part of all.
     # Forward this test separately so the parent's -L ci selection includes it.

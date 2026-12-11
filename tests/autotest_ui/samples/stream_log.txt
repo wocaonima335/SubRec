@@ -1,0 +1,6 @@
+[AutoTest] record_seconds_subtitle_live
+[SubDiag:stream] fault job=1 reason=example
+2026-12-11 [info] [SubDiag:stream] streamN=12 streamLagMax=0.25 streamRevisions=1 streamFallbackReason="" streamKills=0
+2026-12-11 [info] [SubDiag:streamUtt] {"clip":"autotest","category":"zh","utt":1,"begin_ms":250,"end_ms":1800,"disp":"今天我们看设置","final":"今天我们来看设置"}
+2026-12-11 [info] [SubDiag:streamUtt] {"clip":"autotest","category":"zh","utt":2,"begin_ms":2000,"end_ms":3000,"disp":"打开\"字幕\"\n","final":"打开字幕"}
+[AutoTest] record_seconds_subtitle_live result= PASS exit code 0

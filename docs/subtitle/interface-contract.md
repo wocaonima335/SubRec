@@ -288,6 +288,8 @@ T17 已实现以上规则：tokens 必须完整、逐字节对应 text，token �
 
 T19 测试衔接：`tests/subtitle_service/service_tests.cpp` 的 `stream_stub_forwarding` 仍含 T14「不改变显示」断言 `f.splits.size() == 0`；T17 后脚本中两条有效流式文本会产生 2 次显示更新，该断言失败。T17 修改范围不含该目录，保留原测试，待 T19 按新的流式显示行为更新；`streamRevisions == 1` 的诊断断言仍通过，T18 可沿用计数口径。
 
+T18 衔接已完成：仅将上述显示断言更新为 2 次，并核对合并后的文本依次为 `today`、`to day`；其余断言保持不变。
+
 ## 9. A9：诊断字段（`subtitle/service/subtitle_diagnostics.h`）
 
 ```cpp
@@ -319,6 +321,27 @@ struct ServiceDiagnostics {                 // GUI 线程的普通值快照（se
   `streamRevisions`、`streamFallbackReason`、`streamKills`。
 - 单测：`subtitle_d_service_stream_stub_forwarding`（runner 计数 / 镜像）。
 
+T18 已实现（`capture/autotest_stream_diag.h`、`autotest_subtitle.h`）：`record_seconds_subtitle_live` 在 done/timeout 等收尾路径只读采样，追加固定字段日志；`streamLagMax` 的值取 `streamLagMaxSec`，单位秒，回退原因用 JSON 字符串转义，空串表示无回退。既有 `[SubDiag:autotest]` 字段、PASS/FAIL、退出码、30 s 收尾超时及新旧 UI 选择不变。
+
+```text
+[SubDiag:stream] streamN=12 streamLagMax=0.25 streamRevisions=1 streamFallbackReason="" streamKills=0
+[SubDiag:streamUtt] {"clip":"autotest","category":"zh","utt":1,"begin_ms":250,"end_ms":1800,"disp":"今天我们看设置","final":"今天我们来看设置"}
+```
+
+- 逐句记录 `currentLineChanged` / `currentLine`：相同文本和前缀扩展延续；非前缀替换（含缩短）结束旧句并开新句；清空只结束旧句，下次非空另开句。`utt` 从 1 递增，`disp` 保留结束前最后一次非空文本，收尾关闭未结束句。
+- 时间为 GUI 首次观察到录制 `Running` 后的单调毫秒，收尾不重置；`begin_ms` 是首次非空显示时刻，`end_ms` 是清空、替换或收尾时刻，区间为 `[begin_ms,end_ms)`。优先由录制状态通知建立零点，现有 100 ms 轮询兜底；调度延迟会带来零点误差。它是**显示观察句**，不是 host utt：公开属性不暴露 endpoint/音频句时间，非前缀修订和 final 上屏替换也会切句，无法精确还原 endpoint 前草稿。
+- 最终 SRT 的成片毫秒直接对齐上述录制毫秒（偏移 0，不猜测/扣除推理延迟）；把严格重叠、非空、正长度的 cues 按起始时间排序，以单个空格拼成 `final`。仅边界相接、零长度显示区间、不重叠或尚未 done 时为 `null`；日志额外标 `final_note="no_overlapping_final_srt_cue"`。这是尽力匹配，显示滞后可能导致漏配或跨音频句匹配，应结合人工 `ref` 审核。
+- 可选 `SUBREC_AUTOTEST_STREAM_JSONL=<path>` 在收尾写 UTF-8 JSONL，每行仅含上述 7 个字段，不混入 summary。未设置/空路径不写文件；`SUBREC_AUTOTEST_CLIP` 缺省/空白为 `autotest`，`SUBREC_AUTOTEST_CATEGORY` 缺省/非法为 `zh`（支持 `zh/mix/en`）。写失败只记 `[SubDiag:streamExport]`，不改变判定。
+- 转换脚本零依赖，接受上述日志或 JSONL，5 项诊断写 stderr、评测数据写 stdout 或 `-o`。无 `final` 的行必须用 `--ref-file` 补参照，否则明确报错（cer_eval 不接受 final/ref 同时为 null），不静默丢句。参照文件是 `{"clip":"autotest","utt":1,"ref":"校对稿"}` 形式的 JSONL，按覆盖后的 clip/utt 匹配。
+
+```sh
+python3 tools/subtitle_eval/autotest_stream_to_cer.py tests/autotest_ui/samples/stream_log.txt -o /tmp/stream-cer.jsonl
+# 实录可用 --clip zh01 --category zh --ref-file /tmp/ref.jsonl；JSONL 输入也走同一入口。
+python3 /path/to/cer_eval.py /tmp/stream-cer.jsonl --json /tmp/stream-report.json --csv /tmp/stream-report.csv
+```
+
+单测：`autotest_stream_{metrics,splitting,time_boundaries,final_matching,json_and_log,environment_and_ui,optional_export,to_cer}`（ci），以及既有 `autotest_ui_selection`。
+
 ## 10. T14 在 runner 中的桩接线（`subtitle_job_runner.cpp`，T19 替换）
 
 ```
@@ -339,7 +362,7 @@ T14 **没有**做的（属 T19）：`ready` 里按 `hostFeatures()` 决定是否
 |---|---|---|---|---|
 | T16 C2 宿主流式线程 | C / Codex | A1、A2、A3、A4（读 `request.stream`） | hello 带 `features:["stream"]`（§4）；`loaded` 三态（§4）；`stream` 字段、必需项、累计 `text`、1 s 保活、200 ms 节流、`fault` 只发一次（`ipc-protocol.md` §4.1）；`setLevel` 分流（O15 §4.2） | `load` 不带 `stream` 时与基线逐条一致；`proto_stream_*` 不得回归 |
 | T17 H `onStream` | H / Codex | A8 | §8 第 1–6 条；签名不变 | R2 用例仍通过 + 3 个共存用例；`subtitle_h_stream_*` 按新行为更新 |
-| T18 AutoTest 诊断 | G / Codex | A9 | §9；只读 `serviceDiagnostics()` | 不影响 `SUBREC_AUTOTEST_UI=new` |
+| T18 AutoTest 诊断（已实现） | G / Codex | A9 | §9；只读 `serviceDiagnostics()`；5 项摘要 + 逐句日志/可选 JSONL + 零依赖转换脚本 | 可供 CER_disp 评测；ci 单测覆盖；不影响 `SUBREC_AUTOTEST_UI=new` |
 | T19 D runner / client | D / ZCode | A1–A4、A7、A9（生产者） | §3 带 `stream` 的条件；§5 `streamLagSec` 定义域；§7；§9 字符串分离；§10 待办 | `features` 缺失 → 基线；d-5、d-6 用例 |
 | T20 W 降级 | W / ZCode | A5、A6 | §6 第 1–6 条（`tickImpl` 已实现 L0→L1，T20 做 runner 侧迟滞） | 振荡用例：10 min 内 L0↔L1 ≤ 2 次，第 2 次后停 L1；`subtitle_w_stream_lag_*` 不得回归 |
 | T21 E/F 模型与设置 | E、F / Codex | A4 `StreamRequest` | §3：结构体默认值只是兜底，`engineRequestFor` 填实际值；许可 / stale → 不带 `stream` | 缺文件 / 大小不符 / 许可未接受 → 不带 `stream` |

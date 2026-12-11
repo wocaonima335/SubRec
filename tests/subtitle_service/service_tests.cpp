@@ -419,7 +419,11 @@ private slots:
         QCOMPARE(diagnostics->streamRevisions.load(), uint64_t(1));
         QCOMPARE(log.count("[SubDiag:stream] fault"), 1);
         QCOMPARE(detail::runnerStreamFallbackReason(&f.runner, 1), std::string("fault"));
-        QCOMPARE(f.splits.size(), 0); QCOMPARE(f.failed.size(), 0); QCOMPARE(f.factory.launches, 1);
+        // T17 有意把 T14 的“不改显示”改为真实上屏；T19 仍过滤异 Job 与 fault 后的消息。
+        QCOMPARE(f.splits.size(), 2);
+        QCOMPARE(f.splits[0][1].toString() + f.splits[0][2].toString(), QString("today"));
+        QCOMPARE(f.splits[1][1].toString() + f.splits[1][2].toString(), QString("to day"));
+        QCOMPARE(f.failed.size(), 0); QCOMPARE(f.factory.launches, 1);
         QCOMPARE(diagnostics->streamKills.load(), uint64_t(0)); QCOMPARE(diagnostics->streamLagMaxSec.load(), 0.0);
     }
     void stream_features_missing_baseline() {
