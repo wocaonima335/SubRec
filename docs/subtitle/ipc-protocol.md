@@ -77,6 +77,18 @@
 - 语义：`text` 为本句累计全文（不是增量）；`utt` 在一次 `open` 内从 0 递增，宿主重启后从 0 重来；`endpoint=true` 表示本句结束。文本不变时宿主至少每 1 s 发一条保活（推进 `upto16k`）；发送节流 200 ms。流式通道不发 `busy`，不参与看门狗段超时。
 - `fault`：流式线程在进程内失败时发一次（仍带当前 `utt`/`b16k`/`upto16k`），之后不再发 `stream`；宿主自行回到基线 partial，主进程置本 Job `streamDisabled`（T19）。
 - 兼容：旧主进程按「不认识的 type」记日志后忽略（`decode` → `NotSupported`）。`role=refine` 实例不接受（`acceptedByRole`）。
+- T16 宿主：hello 声明 `features:["stream"]`；未请求 stream 时 loaded 不含新字段。请求成功时只有 `streamLoadMs`（可为 0）；回退时只有非空 `streamFallbackReason`。宿主回退值如下（优先检查 kind，再创建引擎、加载；完整错误码映射见 `interface-contract.md` §4）：
+
+  | 值 | 触发条件 |
+  |---|---|
+  | `kind` | 未知或空 kind |
+  | `engine` | 未知 engineId、后端未编译、fake 未开 hooks、运行时/符号不可用 |
+  | `missing` | 模型未安装/过期、tokens.txt 或模型组件缺失 |
+  | `oom` | 可捕获的 bad_alloc 或加载返回 OutOfMemory / GpuOutOfMemory |
+  | `load` | 其余配置、模型加载、工厂错误或异常 |
+
+- T16 的 `fault` 使用 `engine` / `reader` / `oom`，同一次 load 后只发一次，不自动重开故障通道。暂停/间隔为 0 时先收尾有文本的句子再停发；SSM 在 streamActive 时一直关闭 partial，fault 后恢复最后一次 setLevel 的间隔。定稿 done 不等待卡住的流式推理，结束宿主时取消并 join；真实 ORT 永久卡住仍需 T19 终止宿主。
+- fake 注入沿用 hooks=1 下的 `--fake` / `load.fakeOptions`，带 stream 时按 `stream*` 前缀分发；新增 `streamThrow=N`（第 N 句抛异常）与 `streamLoadFail=CODE`（105 模拟 bad_alloc）。不扩展冻结协议结构。
 - 示例：
 
 ```

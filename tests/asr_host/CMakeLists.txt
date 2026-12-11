@@ -23,6 +23,7 @@ add_executable(asr_host_tests
     test_stream.cpp
     test_fake_host.cpp
     test_host_live.cpp
+    test_host_stream.cpp
     test_segment_budget.cpp
     test_utf8_paths.cpp
 )
@@ -35,7 +36,18 @@ add_executable(asr_stream_test_child stream_test_child.cpp)
 target_link_libraries(asr_stream_test_child PRIVATE subrec_asr_core)
 add_dependencies(asr_host_tests asr_stream_test_child)
 
+# T16 基线运行时快照（625eb7e）；仅用于无 stream 的进程级差分验证。
+add_executable(asr_host_baseline
+    legacy/host_runtime_625eb7e.cpp
+    "${SUBREC_ASR_REPO_ROOT}/tools/asr_host/src/main.cpp")
+target_link_libraries(asr_host_baseline PRIVATE subrec_asr_core)
+if(WIN32 AND NOT MSVC AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_link_options(asr_host_baseline PRIVATE -municode)
+endif()
+add_dependencies(asr_host_tests asr_host_baseline)
+
 target_compile_definitions(asr_host_tests PRIVATE
+    SUBREC_ASR_BASELINE_EXE="$<TARGET_FILE:asr_host_baseline>"
     SUBREC_ASR_STREAM_CHILD="$<TARGET_FILE:asr_stream_test_child>"
     SUBREC_ASR_TEST_EXE="$<TARGET_FILE:asr_host_tests>"
     SUBREC_ASR_EXE="$<TARGET_FILE:subrec-asr>"
@@ -44,6 +56,26 @@ add_dependencies(asr_host_tests subrec-asr subrec-asr-fakehost)
 
 # 每个用例一个 ctest 条目（超时：崩溃/挂起类必须设置，其余 60 s 兜底）
 set(ASR_HOST_TEST_CASES
+    host_stream_hello_features
+    host_stream_load_ok
+    host_stream_load_fallback_kind
+    host_stream_load_fallback_engine
+    host_stream_load_fallback_missing
+    host_stream_load_fallback_load
+    host_stream_load_fallback_oom
+    host_stream_live_false_no_thread
+    host_stream_d1_setlevel
+    host_stream_d4_keepalive
+    host_stream_f7_fault
+    host_stream_hang_hb_continues
+    host_stream_start_committed_minus_2s
+    host_stream_utt_monotonic_text_cumulative
+    host_stream_throttle
+    host_stream_pause_finish_reopen
+    host_stream_crash_at
+    host_stream_backlog_jump
+    host_stream_cancel_before_live_open
+    host_stream_load_without_stream_baseline
     stream_fake_utt_monotonic
     stream_fake_text_cumulative
     stream_throttle_200ms
@@ -161,6 +193,12 @@ foreach(case IN LISTS ASR_HOST_TEST_CASES ASR_HOST_NEEDS_MODEL_CASES)
     add_test(NAME ${case} COMMAND asr_host_tests ${case})
     set_tests_properties(${case} PROPERTIES TIMEOUT 60)
 endforeach()
+
+# T15 的嵌套回放会再跑 live 用例；其旧 spool 文件名只有毫秒时钟和进程内计数。
+# 隔离工作目录，避免与并行的同名直接用例碰撞；不改变用例断言或超时。
+file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/baseline-replay")
+set_tests_properties(stream_load_without_stream_baseline PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/baseline-replay")
 
 # 需要真实模型文件的用例（仅启用 sherpa 时登记）。
 # 这类用例同时打 device 标签：subrec_configure_tests 不给带 device 的用例追加 ci，

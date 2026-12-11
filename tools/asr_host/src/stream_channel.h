@@ -33,6 +33,7 @@ public:
     subtitle::Status step(const StreamChannelInput &, std::vector<StreamEvent> &events);
     void requestCancel() noexcept; // 可在 IO 线程调用；解除 fake 挂起，不再发事件。
     int64_t position16k() const { return m_pos; }
+    int64_t begin16k() const { return m_begin; } // 故障消息仍携带当前句的起点。
     int64_t utterance() const { return m_utt; }
     bool done() const { return m_done; }
 private:

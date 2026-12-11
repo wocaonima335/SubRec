@@ -8,6 +8,8 @@ struct FakeStreamOptions {
     int streamCrashAt = -1; // 从 0 开始的句号；-1 关闭。
     int streamHang = -1;
     int streamRevise = 0; // 从 1 开始的结果次数；0 关闭，每句重新计数。
+    int streamThrow = -1; // 指定句的进程内异常，模拟 F7。
+    int streamLoadFail = 0; // 加载返回错误码；105 模拟可捕获的 OOM。
     uint32_t seed = 0;
 };
 subtitle::Status parseFakeStreamOptions(const std::string &, FakeStreamOptions &);

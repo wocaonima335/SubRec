@@ -111,12 +111,13 @@ subtitle::Status StreamChannel::step(const StreamChannelInput &in, std::vector<S
             begin(m_pos);
             return {};
         }
-        auto r = m_engine.result();
-        const auto elapsed = m_clock() - m_lastEmit;
-        // 封口不受 200 ms 节流限制；普通变化与静音保活使用同一个发送时钟。
-        if ((r.text != m_lastText && elapsed >= 200) || elapsed >= 1000)
-            emit(std::move(r), false, events);
     }
+    // 已读完的结果也要在定时唤醒时发送，不能等下一批 append 才解除节流。
+    auto r = m_engine.result();
+    const auto elapsed = m_clock() - m_lastEmit;
+    // 封口不受 200 ms 节流限制；普通变化与静音保活使用同一个发送时钟。
+    if ((r.text != m_lastText && elapsed >= 200) || elapsed >= 1000)
+        emit(std::move(r), false, events);
     return {};
 }
 

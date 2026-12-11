@@ -17,7 +17,7 @@ std::unique_ptr<IStreamEngine> fake(std::string options = {}, int maxMs = 20000)
     Status st;
     auto engine = createStreamEngine("fake", "", &st);
     CHECK(engine && st.ok());
-    StreamRequest request;
+    asrhost::StreamRequest request;
     request.engineId = "fake";
     request.fakeOptions = std::move(options);
     request.endpoint.rule3MaxMs = maxMs;
@@ -103,7 +103,7 @@ TEST(stream_throttle_200ms)
     Rig silent;
     silent.amplitude = 0;
     // 将静音端点设远，独立验证 1 s 保活而非端点消息。
-    StreamRequest request;
+    asrhost::StreamRequest request;
     request.endpoint.rule1SilenceMs = 10000;
     CHECK(silent.engine->load(request, nullptr).ok());
     silent.engine->begin(0);
@@ -296,5 +296,10 @@ TEST(stream_load_without_stream_baseline)
     CHECK(child.spawn(SUBREC_ASR_TEST_EXE, {"live_endpoint_final_and_done", "live_partial_stream_and_seq",
                                           "live_set_level_disables_partial"}));
     const auto exit = child.waitForExit(45000);
+    // 嵌套用例失败时保留原始诊断，不改变原有断言与超时。
+    if (exit.timedOut || exit.signaled || exit.code != 0) {
+        std::string line;
+        while (child.readLine(line, 20)) std::printf("  [nested] %s\n", line.c_str());
+    }
     CHECK(!exit.timedOut && !exit.signaled && exit.code == 0);
 }

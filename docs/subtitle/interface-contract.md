@@ -173,8 +173,27 @@ using Message = std::variant</* 既有 22 个备选，顺序不变 */ ..., Log, 
 | 是 | 加载失败或不支持（未知 `kind`、模型缺失等） | `streamLoadMs` 缺省，`streamFallbackReason` 非空 | 置 `streamDisabled`，基线（F6） |
 | 是，但宿主是旧版 | 旧宿主忽略 `stream` | 两者缺省 | 不应发生：主进程只对 `features` 含 `"stream"` 的宿主带 `stream`；若发生，按基线处理 |
 
-`streamFallbackReason` 取值为英文短标识，T16 定稿时在本表补充；建议：`load`（模型加载失败）、`kind`（不支持的 kind）、
-`missing`（模型文件缺失）、`oom`。主进程侧的诊断原因（A9）另有 `license`、`stale`、`fault`、`kill`（见 §9）。
+`streamFallbackReason` 宿主侧已由 T16 定稿（2026-12-11），只使用下列五个英文短标识。先检查 `kind`，再创建引擎、加载模型；多项同时不满足时按此顺序返回。定稿引擎加载成功后，任何流式回退都仍回 `loaded`，不回整个 Job 的 `error`。
+
+| 值 | 触发条件 |
+|---|---|
+| `kind` | `kind` 不是 `zipformer2-ctc` / `transducer` / `paraformer`（包括空字符串） |
+| `engine` | 未知 `engineId`；构建未包含请求的后端；fake 未启用 `SUBREC_ASR_TEST_HOOKS=1`；工厂/加载返回 EngineUnknown、NotSupported、EngineRuntimeMissing 或 EngineSymbolMissing |
+| `missing` | 加载返回 ModelNotInstalled / ModelInstalledStale，如 sherpa 的目录、tokens.txt 或模型组件缺失 |
+| `oom` | 可捕获的 `std::bad_alloc`，或加载返回 OutOfMemory / GpuOutOfMemory；进程级 OOM 退出仍由主进程处理 |
+| `load` | 其余配置、工厂或加载错误/异常（如端点参数非法、模型歧义/损坏、识别器创建失败） |
+
+主进程侧的诊断原因（A9）另有 `license`、`stale`、`fault`、`kill`（见 §9），由 T19 衔接。
+
+T16 宿主实现补充：
+
+- 本宿主 hello 始终声明 `features:["stream"]`，这是无 stream 请求时相对旧宿主的唯一协议字段差异。未请求流式时 loaded 两个新字段均不出现，也不创建流式线程。
+- `open.live=true` 且流式 load 成功时确定 `streamActive`。独立工作线程以 ≤20 ms 的可唤醒等待驱动 `StreamChannel`，独立 spool reader；ORT 固定一个线程。起点 `max(resumeFrom16k, committed−32000)`，积压超过 48000 样本跳到 `committed−8000`。
+- `streamActive` 时 SSM partial 始终为 0；另存最近的 `partialIntervalMs`，正值开启流式，0 或 pause 暂停。已有文本先发 endpoint，再停止流式事件；恢复时新开一句。finishing 收尾，已暂停通道不追赶暂停期间音频。
+- 流式故障只发一次 `fault`（`engine` / `reader` / `oom`），随后 streamActive=false，SSM 恢复最近间隔；同一次 load 内再次 open 也不复活故障通道。显式新 load 可重新准备引擎；Job 级禁止重启由 T19 的 streamDisabled 保证。
+- 流式不发 busy，不参与定稿 progress/RTF；定稿 done 仍只表示 final 已全部发完，不等待卡住的流式推理。quit / EOF / cancel / 替换 open 或 load 均取消并 join 流式线程；再次 open 会重载已取消的流式引擎。fake 挂起可由 requestCancel 解除；真实 ORT 单次调用不可抢占，永久卡住需 T19 按原设计终止宿主。
+- 测试钩子复用 `--fake` / `load.fakeOptions`（后者非空时覆盖前者）。带 stream 时宿主把 `stream*` 键交给流式 fake，其余键留给既有 fake；无 stream 时沿用原解析。仅 hooks=1 的 fake 工厂接受注入，真实后端忽略 fake 选项。新增 `streamThrow=N` 在第 N 句（从 0 起）抛进程内异常；`streamLoadFail=CODE` 模拟加载返回错误码，105 抛 bad_alloc；其余 streamRtf/streamCrashAt/streamHang/streamRevise 保持 T15 语义。
+- 进程级基线测试使用固定 625eb7e 的宿主运行时对比。每条原始输出经旧协议编解码器核验，hello 只允许 features 差异；跨进程业务序列只归一化 loadMs/decodeMs，hb 与诊断日志的时钟/RSS/调度不参与序列比较。
 
 `setLevel` 不追加字段；`partialIntervalMs` 在宿主 `streamActive` 时兼作流式开关（O15 §4.2 d-1，宿主内部语义，T16 实现）。
 
@@ -323,7 +342,7 @@ T14 **没有**做的（属 T19）：`ready` 里按 `hostFeatures()` 决定是否
 
 ## 12. 待定事项（不阻塞 T14 合入）
 
-1. `streamFallbackReason` 的取值集合由 T16（宿主侧）与 T19（主进程侧）定稿后补进 §4 / §9。
+1. `streamFallbackReason` 宿主侧已由 T16 定稿为 `kind` / `engine` / `missing` / `oom` / `load`，取值表与触发条件见 §4；主进程侧诊断原因由 T19 在 §9 衔接。
 2. probation 内「streamLag > 3 s 持续 5 s」没有阈值字段（§6 第 6 条），T20 决定用 `.cpp` 常量还是另提追加。
 3. `recording_health.h` 两个类的 `private:` 是否补「归实现方，可自由调整」标注（T03 §2.7 选项 1 提到，T14 未改，待用户决定）。
 4. O15 §6.5 第 2 步「提供方 / 使用方逐项签字」未见记录，以用户批准为准（§1.1）。

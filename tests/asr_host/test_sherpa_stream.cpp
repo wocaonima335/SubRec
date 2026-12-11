@@ -58,7 +58,7 @@ SherpaStreamApi recordingApi()
 
 TEST(stream_sherpa_config_mapping)
 {
-    StreamRequest r;
+    asrhost::StreamRequest r;
     r.threads = 8;
     r.endpoint = {1800, 100, 15000};
     SherpaStreamFiles files{"model", "encoder", "decoder", "joiner", "tokens"};
@@ -109,7 +109,7 @@ TEST(stream_sherpa_missing_model)
     auto engine = createStreamEngine("sherpa-onnx", "", &st);
     CHECK(engine && st.ok());
     Files files;
-    StreamRequest r;
+    asrhost::StreamRequest r;
     r.modelDir = files.dir;
     for (const auto *kind : {"zipformer2-ctc", "transducer", "paraformer"}) {
         r.kind = kind;
@@ -148,7 +148,7 @@ TEST(stream_paraformer_is_final)
     ApiState recording;
     state = &recording;
     SherpaStreamEngine engine(recordingApi());
-    StreamRequest request;
+    asrhost::StreamRequest request;
     request.modelDir = files.dir;
     request.kind = "paraformer";
     CHECK(engine.load(request, nullptr).ok());

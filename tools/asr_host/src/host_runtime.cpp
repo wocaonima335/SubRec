@@ -6,6 +6,7 @@
 // - 解码：SpoolTailReader 尾随 spool → 能量 VAD → SegmentStateMachine → IAsrEngine；
 //   每次解码前发 busy，final 后发 progress；静音（无开段、无待出 final）时按 ≥1 s 限频发
 //   静音水位 progress；finish 全部 final 发完 → done。
+// - 流式：独立 reader#2 → StreamChannel → IStreamEngine，仅发 stream；故障回落基线 partial。
 // - 父看门：ParentWatch（独立实现文件）。
 //
 // 命令路由：append 只推进 committed（原子）；splice/setLevel/pause/resume/finish/cancel 入共享队列，
@@ -17,6 +18,7 @@
 #include "engine_fake.h"
 #include "fake_hooks.h"
 #include "host_options.h"
+#include "stream_channel.h"
 
 #include "subtitle/host/asr_protocol.h"
 #include "subtitle/subtitle_error.h"
@@ -31,6 +33,7 @@
 #include <memory>
 #include <mutex>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <utility>
@@ -84,6 +87,36 @@ int currentRssMb()
 #endif
 }
 
+// 复用 --fake / load.fakeOptions；只在请求流式时按 stream 前缀拆分，旧路径原样保留。
+std::pair<std::string, std::string> splitStreamOptions(const std::string &options)
+{
+    std::pair<std::string, std::string> out;
+    std::istringstream input(options);
+    std::string item;
+    while (std::getline(input, item, ',')) {
+        auto &dest = item.compare(0, 6, "stream") == 0 ? out.second : out.first;
+        if (!dest.empty()) dest += ',';
+        dest += item;
+    }
+    return out;
+}
+
+const char *streamLoadReason(subtitle::ErrorCode code)
+{
+    using subtitle::ErrorCode;
+    switch (code) {
+    case ErrorCode::EngineUnknown:
+    case ErrorCode::NotSupported:
+    case ErrorCode::EngineRuntimeMissing:
+    case ErrorCode::EngineSymbolMissing: return "engine";
+    case ErrorCode::ModelNotInstalled:
+    case ErrorCode::ModelInstalledStale: return "missing";
+    case ErrorCode::OutOfMemory:
+    case ErrorCode::GpuOutOfMemory: return "oom";
+    default: return "load";
+    }
+}
+
 // 假引擎可能携带 illegalInstr（启动即退出）；--fake 与 load.fakeOptions 两处入口都检查。
 bool fakeOptionsRequestIllegalInstr(const HostOptions &opt)
 {
@@ -105,6 +138,8 @@ private:
         subtitle::JobId id = 0;
         bool live = true;
         int64_t resumeFrom16k = 0;
+        int64_t committed16k = 0;
+        std::string streamLoadFault;
         std::string spoolPath;
     };
 
@@ -123,6 +158,11 @@ private:
         bool finishing = false;
         int64_t finishTotal = 0;
         bool stop = false;
+        // 流式控制面与 SSM 队列分离，不能由任一消费者抢走另一通道的命令。
+        bool streamActive = false, streamFailed = false, streamFaultPending = false;
+        int lastPartialIntervalMs = 0;
+        uint64_t streamRevision = 0;
+        std::vector<int64_t> streamSplices;
     };
 
     void handleLoad(const subtitle::proto::Load &ld);
@@ -134,6 +174,8 @@ private:
     void startDecodeRefine(subtitle::proto::Refine rf);
     void stopDecodeThread();
     void decodeLoopLive(JobInfo job);
+    void streamLoopLive(JobInfo job);
+    std::string loadStreamEngine();
     void decodeLoopRefine(subtitle::proto::Refine rf);
     void sendError(subtitle::JobId job, subtitle::Status st);
     template <typename... T> void diag(subtitle::JobId job, const T &...fields) {
@@ -151,6 +193,11 @@ private:
     bool m_ioProtocolError = false;
 
     std::unique_ptr<IAsrEngine> m_engine;
+    // 引擎只在流式线程使用；IO 仅在 join 后替换，并可随时 requestCancel。
+    std::unique_ptr<IStreamEngine> m_streamEngine;
+    std::optional<StreamRequest> m_streamRequest;
+    std::thread m_streamThread;
+    bool m_streamNeedsReload = false;
     std::unique_ptr<IVad> m_vad;
     subtitle::LiveConfig m_live;
     std::string m_diagConfig;
@@ -183,6 +230,16 @@ void HostRuntime::handleLoad(const subtitle::proto::Load &ld)
 
     const std::string engineId = ld.request.engineId.empty() ? m_opt.engine : ld.request.engineId;
     std::string fakeOpts = ld.fakeOptions.empty() ? m_opt.fakeOptions : ld.fakeOptions;
+    std::string streamOpts;
+    if (ld.request.stream) {
+        auto split = splitStreamOptions(fakeOpts);
+        fakeOpts = std::move(split.first);
+        streamOpts = std::move(split.second);
+    }
+    m_streamEngine.reset();
+    m_streamRequest.reset();
+    m_streamNeedsReload = false;
+    { std::lock_guard<std::mutex> lock(m_sh.mu); m_sh.streamFailed = false; }
     if (!fakeOpts.empty() && engineId == "fake" && fakeEngineAllowed()) {
         FakeEngineOptions fo;
         subtitle::Status st;
@@ -237,9 +294,49 @@ void HostRuntime::handleLoad(const subtitle::proto::Load &ld)
            << " vad.minSilenceMs=" << ld.request.vad.minSilenceMs << " vad.speechPadMs=" << ld.request.vad.speechPadMs
            << " vad.maxSegmentMs=" << ld.request.vad.maxSegmentMs;
     m_diagConfig = config.str();
+    subtitle::proto::Loaded loaded{backend.empty() ? std::string("cpu") : backend, loadMs, ""};
+    if (ld.request.stream) {
+        const auto start = nowMs();
+        try {
+            const auto &source = *ld.request.stream;
+            StreamRequest request;
+            request.engineId = source.engineId;
+            request.modelId = source.modelId;
+            request.modelDir = source.modelDir;
+            request.kind = source.kind;
+            request.threads = 1;
+            request.endpoint = {source.endpoint.rule1SilenceMs, source.endpoint.rule2SilenceMs,
+                                source.endpoint.rule3MaxMs};
+            request.fakeOptions = std::move(streamOpts);
+            m_streamRequest = std::move(request);
+            loaded.streamFallbackReason = loadStreamEngine();
+        } catch (const std::bad_alloc &) { loaded.streamFallbackReason = "oom"; }
+          catch (...) { loaded.streamFallbackReason = "load"; }
+        if (loaded.streamFallbackReason.empty()) loaded.streamLoadMs = nowMs() - start;
+        else m_streamEngine.reset();
+    }
     setState(kStateIdle);
-    m_io.write(subtitle::proto::Loaded{backend.empty() ? std::string("cpu") : backend, loadMs, ""});
+    m_io.write(loaded);
 }
+
+std::string HostRuntime::loadStreamEngine()
+try
+{
+    const auto &request = *m_streamRequest;
+    if (request.kind != "zipformer2-ctc" && request.kind != "transducer" && request.kind != "paraformer")
+        return "kind";
+    subtitle::Status st;
+    auto engine = createStreamEngine(request.engineId, request.fakeOptions, &st);
+    if (!engine) return streamLoadReason(st.code);
+    std::string backend;
+    st = engine->load(request, &backend);
+    if (!st.ok()) return streamLoadReason(st.code);
+    m_streamEngine = std::move(engine);
+    m_streamNeedsReload = false;
+    return {};
+}
+catch (const std::bad_alloc &) { return "oom"; }
+catch (...) { return "load"; }
 
 void HostRuntime::handleOpen(const subtitle::proto::Open &op)
 {
@@ -263,9 +360,20 @@ void HostRuntime::handleOpen(const subtitle::proto::Open &op)
     job.live = op.live;
     job.resumeFrom16k = std::max<int64_t>(0, op.resumeFrom16k);
     job.spoolPath = op.spoolPath;
+    job.committed16k = op.committed16k;
     m_decodeMsTotal.store(0.0, std::memory_order_relaxed);
     m_jobActive.store(true, std::memory_order_relaxed);
     setState(kStateDecoding);
+    {
+        std::lock_guard<std::mutex> lock(m_sh.mu);
+        m_sh.streamActive = m_streamEngine && !m_sh.streamFailed && op.live;
+        m_sh.lastPartialIntervalMs = m_live.partialIntervalMs;
+    }
+    if (m_sh.streamActive && m_streamNeedsReload)
+        job.streamLoadFault = loadStreamEngine();
+    // 先确定 streamActive 再启动 SSM；重开时先重载已取消的流式引擎，再交工作线程使用。
+    if (m_sh.streamActive)
+        m_streamThread = std::thread([this, job] { streamLoopLive(job); });
     startDecodeLive(job);
 }
 
@@ -345,16 +453,115 @@ void HostRuntime::stopDecodeThread()
     m_sh.cv.notify_all();
     if (m_engine)
         m_engine->requestCancel();
+    if (m_streamEngine && m_streamThread.joinable())
+        m_streamEngine->requestCancel();
+    if (m_streamThread.joinable()) {
+        m_streamThread.join();
+        m_streamNeedsReload = true;
+    }
     if (m_decodeThread.joinable())
         m_decodeThread.join();
     std::lock_guard<std::mutex> lock(m_sh.mu);
     m_sh.cmds.clear();
+    m_sh.streamActive = false;
+    m_sh.streamFaultPending = false;
+    m_sh.streamSplices.clear();
+    m_sh.streamRevision = 0;
     m_sh.paused = false;
     m_sh.pauseRevision = 0;
     m_sh.cancelled = false;
     m_sh.finishing = false;
     m_sh.finishTotal = 0;
     m_sh.stop = false;
+}
+
+// 第二个解码线程：只持有 reader#2 和自己的 StreamChannel；锁内仅取控制快照/发消息，
+// 文件读取、推理及取消后的 join 均不持有控制锁。hb 与定稿不等待流式推理。
+void HostRuntime::streamLoopLive(JobInfo job)
+{
+    auto closeReader = [](SpoolTailReader *reader) { reader->close(); delete reader; };
+    std::unique_ptr<SpoolTailReader, decltype(closeReader)> reader(nullptr, closeReader);
+    std::unique_ptr<StreamChannel> channel;
+    const char *fault = "engine";
+    try {
+        if (!job.streamLoadFault.empty()) throw std::runtime_error("stream reload failed");
+        reader.reset(new SpoolTailReader);
+        auto st = reader->open(job.spoolPath);
+        if (!st.ok()) { fault = "reader"; throw std::runtime_error("stream reader open failed"); }
+        channel = std::make_unique<StreamChannel>(*m_streamEngine,
+            [&](int64_t begin, int64_t end, std::vector<float> &pcm) {
+                return reader->read(begin, end, pcm);
+            }, job.resumeFrom16k, job.committed16k);
+        uint64_t revision = 0;
+        std::vector<int64_t> splices;
+        for (;;) {
+            StreamChannelInput input;
+            {
+                std::unique_lock<std::mutex> lock(m_sh.mu);
+                m_sh.cv.wait_for(lock, std::chrono::milliseconds(20), [&] {
+                    return m_sh.stop || m_sh.cancelled || m_sh.finishing
+                        || revision != m_sh.streamRevision;
+                });
+                if (m_sh.stop || m_sh.cancelled) return;
+                revision = m_sh.streamRevision;
+                input.committed16k = m_reader->committed();
+                input.splices.swap(m_sh.streamSplices);
+                input.enabled = !m_sh.paused && m_sh.lastPartialIntervalMs > 0;
+                input.finishing = m_sh.finishing;
+                input.total16k = m_sh.finishTotal;
+            }
+            // 未到达的 splice 必须保留到下一次快照，不能因分批 append 丢失。
+            splices.insert(splices.end(), input.splices.begin(), input.splices.end());
+            input.splices = splices;
+            reader->setCommitted(input.committed16k);
+            std::vector<StreamEvent> events;
+            st = channel->step(input, events);
+            if (!st.ok()) { fault = "reader"; throw std::runtime_error("stream step failed"); }
+            splices.erase(std::remove_if(splices.begin(), splices.end(), [&](int64_t at) {
+                return at < channel->position16k();
+            }), splices.end());
+            {
+                std::lock_guard<std::mutex> lock(m_sh.mu);
+                if (m_sh.stop || m_sh.cancelled) return;
+                for (auto &event : events) {
+                    // 命令在推理期间到达：不再发送普通更新，下一轮由驱动器收尾。
+                    if ((m_sh.lastPartialIntervalMs <= 0 || m_sh.paused) && !event.endpoint) continue;
+                    subtitle::StreamUpdate update;
+                    update.job = job.id;
+                    update.utt = event.utt;
+                    update.begin16k = event.b16k;
+                    update.upto16k = event.upto16k;
+                    update.text = std::move(event.text);
+                    update.tokens = std::move(event.tokens);
+                    update.endpoint = event.endpoint;
+                    update.decodeMs = event.decodeMs;
+                    m_io.write(subtitle::proto::StreamMsg{std::move(update)});
+                }
+            }
+            // 关闭的通道已在 step 中收尾；finish 不要求它追赶暂停期间的音频。
+            if (channel->done() || (input.finishing && !input.enabled)) return;
+        }
+    } catch (const std::bad_alloc &) { fault = "oom"; }
+      catch (...) {} // 流式异常不得跨线程终止宿主，也不向定稿通道发 error。
+    {
+        std::lock_guard<std::mutex> lock(m_sh.mu);
+        if (m_sh.stop || m_sh.cancelled) return;
+        // 先送唯一 fault，再允许 SSM 恢复 partial；同一次 load 不自动复活流式。
+        subtitle::StreamUpdate update;
+        update.job = job.id;
+        update.utt = channel ? channel->utterance() : 0;
+        update.begin16k = channel ? channel->begin16k()
+                                 : std::max(job.resumeFrom16k, job.committed16k - 32000);
+        update.upto16k = channel ? channel->position16k() : update.begin16k;
+        update.fault = fault;
+        m_io.write(subtitle::proto::StreamMsg{std::move(update)});
+        m_sh.streamActive = false;
+        m_sh.streamFailed = true;
+        m_sh.streamFaultPending = true;
+        diag(job.id, "[SubDiag:stream] fault=", fault,
+             " fallbackPartialIntervalMs=", m_sh.lastPartialIntervalMs);
+    }
+    m_sh.cv.notify_all();
 }
 
 void HostRuntime::decodeLoopLive(JobInfo job)
@@ -370,6 +577,10 @@ void HostRuntime::decodeLoopLive(JobInfo job)
     diag(job.id, "start ", m_diagConfig);
     SegmentStateMachine ssm;
     ssm.configure(m_live, job.resumeFrom16k, job.resumeFrom16k);
+    {
+        std::lock_guard<std::mutex> lock(m_sh.mu);
+        if (m_sh.streamActive) ssm.setPartialIntervalMs(0);
+    }
     fakeInjectionSegBase().store(job.resumeFrom16k, std::memory_order_relaxed);
     m_vad->reset(job.resumeFrom16k);
 
@@ -417,12 +628,16 @@ void HostRuntime::decodeLoopLive(JobInfo job)
                 pendingSplices.push_back(cmd.a);
                 diag(job.id, "control queued splice at16k=", cmd.a);
             } else {
-                ssm.setPartialIntervalMs(static_cast<int>(cmd.a));
+                ssm.setPartialIntervalMs(m_sh.streamActive ? 0 : static_cast<int>(cmd.a));
                 diag(job.id, "control applied setLevel partialIntervalMs=", cmd.a,
                      " threadsUnchanged=", m_loadedThreads);
             }
         }
         m_sh.cmds.clear();
+        if (m_sh.streamFaultPending) {
+            ssm.setPartialIntervalMs(m_sh.lastPartialIntervalMs);
+            m_sh.streamFaultPending = false;
+        }
         if (pauseRevision != m_sh.pauseRevision) {
             diag(job.id, "control observed pause/resume paused=", m_sh.paused,
                  " revision=", m_sh.pauseRevision, " requestsSinceObserved=", m_sh.pauseRevision - pauseRevision);
@@ -436,7 +651,7 @@ void HostRuntime::decodeLoopLive(JobInfo job)
         {
             std::unique_lock<std::mutex> lock(m_sh.mu);
             m_sh.cv.wait_for(lock, std::chrono::milliseconds(20), [this] {
-                return m_sh.stop || m_sh.cancelled || m_sh.finishing || !m_sh.cmds.empty();
+                return m_sh.stop || m_sh.cancelled || m_sh.finishing || !m_sh.cmds.empty() || m_sh.streamFaultPending;
             });
             if (m_sh.stop || m_sh.cancelled) {
                 diag(job.id, "control applied stop=", m_sh.stop, " cancel=", m_sh.cancelled);
@@ -448,7 +663,7 @@ void HostRuntime::decodeLoopLive(JobInfo job)
                 setState(kStatePaused);
                 m_sh.cv.wait(lock, [this] {
                     return m_sh.stop || m_sh.cancelled || m_sh.finishing || !m_sh.paused
-                        || !m_sh.cmds.empty();
+                        || !m_sh.cmds.empty() || m_sh.streamFaultPending;
                 });
                 diag(job.id, "pause wait exit paused=", m_sh.paused, " finish=", m_sh.finishing,
                      " stop=", m_sh.stop, " cancel=", m_sh.cancelled);
@@ -738,6 +953,7 @@ int HostRuntime::run()
     reply.role.clear();
     reply.version = SUBREC_ASR_VERSION;
     reply.backends = {"cpu"};
+    reply.features = {"stream"};
     m_io.write(reply);
     startHeartbeat();
 
@@ -772,23 +988,31 @@ int HostRuntime::run()
         } else if (const auto *ap = std::get_if<subtitle::proto::Append>(&m)) {
             if (m_jobActive.load(std::memory_order_relaxed) && m_reader)
                 m_reader->setCommitted(ap->committed16k);
+            { std::lock_guard<std::mutex> lock(m_sh.mu); ++m_sh.streamRevision; }
+            m_sh.cv.notify_all();
         } else if (const auto *sp = std::get_if<subtitle::proto::Splice>(&m)) {
             std::lock_guard<std::mutex> lock(m_sh.mu);
             m_sh.cmds.push_back({Shared::Cmd::Splice, sp->at16k});
+            if (m_sh.streamActive) m_sh.streamSplices.push_back(sp->at16k);
+            ++m_sh.streamRevision;
             m_sh.cv.notify_all();
         } else if (const auto *sl = std::get_if<subtitle::proto::SetLevel>(&m)) {
             std::lock_guard<std::mutex> lock(m_sh.mu);
             m_sh.cmds.push_back({Shared::Cmd::SetPartial, sl->partialIntervalMs});
+            m_sh.lastPartialIntervalMs = sl->partialIntervalMs;
+            ++m_sh.streamRevision;
             m_sh.cv.notify_all();
         } else if (std::holds_alternative<subtitle::proto::Pause>(m)) {
             std::lock_guard<std::mutex> lock(m_sh.mu);
             m_sh.paused = true;
             ++m_sh.pauseRevision;
+            ++m_sh.streamRevision;
             m_sh.cv.notify_all();
         } else if (std::holds_alternative<subtitle::proto::Resume>(m)) {
             std::lock_guard<std::mutex> lock(m_sh.mu);
             m_sh.paused = false;
             ++m_sh.pauseRevision;
+            ++m_sh.streamRevision;
             m_sh.cv.notify_all();
         } else if (const auto *fin = std::get_if<subtitle::proto::Finish>(&m)) {
             std::lock_guard<std::mutex> lock(m_sh.mu);
@@ -805,6 +1029,12 @@ int HostRuntime::run()
             m_sh.cv.notify_all();
             if (m_engine)
                 m_engine->requestCancel();
+            if (m_streamEngine && m_streamThread.joinable())
+                m_streamEngine->requestCancel();
+            if (m_streamThread.joinable()) {
+                m_streamThread.join();
+                m_streamNeedsReload = true;
+            }
         } else if (const auto *rf = std::get_if<subtitle::proto::Refine>(&m)) {
             handleRefine(*rf);
         } else if (std::holds_alternative<subtitle::proto::Quit>(m)) {

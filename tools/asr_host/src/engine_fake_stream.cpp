@@ -28,6 +28,9 @@ public:
         auto st = parseFakeStreamOptions(request.fakeOptions.empty() ? m_factoryOptions
                                                                    : request.fakeOptions, m_options);
         if (!st.ok()) return st;
+        if (m_options.streamLoadFail == 105) throw std::bad_alloc();
+        if (m_options.streamLoadFail)
+            return Status::error(static_cast<ErrorCode>(m_options.streamLoadFail), "fake stream load failure");
         if (request.endpoint.rule1SilenceMs <= 0 || request.endpoint.rule2SilenceMs < 0
             || request.endpoint.rule3MaxMs <= 0)
             return Status::error(ErrorCode::InvalidArgument, "invalid stream endpoint rules");
@@ -110,6 +113,8 @@ private:
     {
         std::unique_lock<std::mutex> lock(m_mutex);
         if (m_cancelled) return true;
+        if (m_options.streamThrow >= 0 && m_utt == m_options.streamThrow)
+            throw std::runtime_error("fake stream exception");
         if (m_options.streamCrashAt >= 0 && m_utt == m_options.streamCrashAt) {
             std::fprintf(stderr, "subrec-asr: fake streamCrashAt=%lld\n", static_cast<long long>(m_utt));
             std::fflush(stderr);
@@ -161,6 +166,8 @@ subtitle::Status parseFakeStreamOptions(const std::string &text, FakeStreamOptio
                 } else {
                     if (n < -1 || n > std::numeric_limits<int>::max()) return invalid();
                     if (key == "streamCrashAt") options.streamCrashAt = static_cast<int>(n);
+                    else if (key == "streamThrow") options.streamThrow = static_cast<int>(n);
+                    else if (key == "streamLoadFail" && n >= 0) options.streamLoadFail = static_cast<int>(n);
                     else if (key == "streamHang") options.streamHang = static_cast<int>(n);
                     else if (key == "streamRevise" && n >= 0) options.streamRevise = static_cast<int>(n);
                     else return invalid();
