@@ -28,6 +28,46 @@ std::vector<Cue> outputCues(const SubtitleDocument &doc, bool provisional)
     if (!provisional) cues.erase(std::remove_if(cues.begin(), cues.end(), [](const Cue &c) { return c.provisional; }), cues.end());
     resolveOverlaps(cues); return cues;
 }
+bool codePointBoundary(const std::string &text, size_t at)
+{
+    return at == text.size() || (static_cast<unsigned char>(text[at]) & 0xc0) != 0x80;
+}
+ConfirmedPrefix streamPrefix(const StreamUpdate &u, int guardMs)
+{
+    ConfirmedPrefix result; result.job = u.job; result.id = -1;
+    size_t offset = 0;
+    int64_t previousEndMs = 0;
+    bool aligned = !u.tokens.empty();
+    // 必须逐字节对应全文，且每个 token 都落在码点边界；异常时间戳同样退化。
+    for (const auto &word : u.tokens) {
+        if (word.text.empty() || u.text.compare(offset, word.text.size(), word.text) != 0 ||
+            word.beginMs < 0 || word.endMs < word.beginMs || word.endMs < previousEndMs ||
+            word.endMs > std::numeric_limits<int64_t>::max() / kAsrSamplesPerMs) {
+            aligned = false; break;
+        }
+        offset += word.text.size();
+        if (!codePointBoundary(u.text, offset)) { aligned = false; break; }
+        previousEndMs = word.endMs;
+    }
+    aligned = aligned && offset == u.text.size();
+    size_t confirmedBytes = 0;
+    if (aligned) {
+        const auto cutoffMs = asrSamplesToMs(u.upto16k) - std::max(0, guardMs);
+        for (const auto &word : u.tokens) {
+            if (word.endMs > cutoffMs) break;
+            result.confirmed.push_back(word);
+            confirmedBytes += word.text.size();
+            result.confirmedUpto16k = word.endMs * kAsrSamplesPerMs;
+        }
+    } else if (!u.text.empty()) {
+        // 无可靠 token 映射时仅末码点浅色，不伪造确认词时间戳，也不处理标点。
+        confirmedBytes = u.text.size() - 1;
+        while (confirmedBytes && !codePointBoundary(u.text, confirmedBytes)) --confirmedBytes;
+    }
+    result.confirmedText = u.text.substr(0, confirmedBytes);
+    result.tentativeText = u.text.substr(confirmedBytes);
+    return result;
+}
 }
 SubtitleDocument::SubtitleDocument() = default;
 std::vector<int64_t> SubtitleDocument::boundariesMs() const
@@ -234,7 +274,14 @@ void SubtitleMerger::onFinal(const FinalSegment &f)
     m_finalPending = true;
     // Compared by id only: a newer sentence's display is kept (even after it expired); the same or an older one yields to this final.
     // L1 has no partials to refresh m_display, so "== f.id" alone froze the line after one final.
-    if (!m_display || m_display->id <= f.id) {
+    // 上述 R2 比较只适用于 SenseVoice；流式句仅按同 Job 的非空半开区间判断。
+    // 显示句仅在下一 utt 有文字时更新，故这里既覆盖 endpoint 后，也覆盖尚未被取代的活动句。
+    const bool streamDisplay = m_display && m_display->id == -1;
+    const bool streamTakeover = streamDisplay && m_streamSentence && !m_streamSentence->finalized &&
+        m_streamSentence->job == f.job && m_streamSentence->begin16k < m_streamSentence->upto16k &&
+        f.begin16k < m_streamSentence->upto16k && m_streamSentence->begin16k < f.end16k;
+    if (streamDisplay ? streamTakeover : (!m_display || m_display->id <= f.id)) {
+        if (streamTakeover) m_streamSentence->finalized = true;
         m_display.reset();
         if (!fixed.text.empty()) {
             ConfirmedPrefix display; display.job = f.job; display.id = f.id;
@@ -264,6 +311,8 @@ void SubtitleMerger::onLevelChanged(DegradeLevel level)
 {
     m_level = level;
     if (level >= DegradeLevel::L1FinalOnly) {
+        m_streamSentence.reset();
+        if (m_display && m_display->id == -1) { m_display.reset(); m_displayUntilMs = 0; }
         m_agreement.freeze();
         if (m_display) { m_display->frozen = true; m_display->tentativeText.clear(); }
     }
@@ -358,17 +407,27 @@ void SubtitleMerger::onHostRestarted()
     m_doc.dropProvisional(m_agreement.state().id);
     m_agreement.reset(-1); m_display.reset(); m_displayUntilMs = 0;
     m_stream.reset();   // utt restarts from 0 in a new host process
+    m_streamSentence.reset();
 }
 void SubtitleMerger::onStream(const StreamUpdate &u)
 {
     // T14 stub: record only. Display rules (solid/tentative, final takeover, clearing on
     // L1+/splice/restart) belong to package H (T17); current() is deliberately unchanged.
     // A revision is a same-utt text that does not extend the previous one (O15 §5.5).
+    // T17 已替换上述桩语义：保留原计数口径，显示与文档/LocalAgreement 独立。
     if (!u.fault.empty()) return;
     if (m_stream && m_stream->job == u.job && m_stream->utt == u.utt &&
         u.text.compare(0, m_stream->text.size(), m_stream->text) != 0)
         ++m_streamRevisions;
     m_stream = u;
+    if (m_level >= DegradeLevel::L1FinalOnly) return;
+    const bool sameSentence = m_streamSentence && m_streamSentence->job == u.job && m_streamSentence->utt == u.utt;
+    if (m_streamSentence && m_streamSentence->job == u.job &&
+        (u.utt < m_streamSentence->utt || (sameSentence && m_streamSentence->finalized))) return;
+    if (u.text.empty() && !sameSentence) return;
+    m_streamSentence = StreamSentence{u.job, u.utt, u.begin16k, u.upto16k, false};
+    m_display = streamPrefix(u, m_live.confirmGuardMs);
+    m_displayUntilMs = 0;
 }
 uint64_t SubtitleMerger::streamRevisions() const { return m_streamRevisions; }
 } // namespace subtitle

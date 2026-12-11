@@ -123,6 +123,13 @@ private:                                            // 私有成员归实现方 
     int64_t m_lastFlushMs = 0;
     std::optional<StreamUpdate> m_stream;           // 最近一条流式更新（T14 桩）
     uint64_t m_streamRevisions = 0;
+    // T17：显示句独立于最近更新，下一句空保活不能挤走上一句；接管后只保留身份防止草稿复活。
+    struct StreamSentence {
+        JobId job = 0;
+        int64_t utt = 0, begin16k = 0, upto16k = 0;
+        bool finalized = false;
+    };
+    std::optional<StreamSentence> m_streamSentence;
 };
 
 } // namespace subtitle

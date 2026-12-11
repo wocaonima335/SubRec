@@ -268,7 +268,7 @@ void onStream(const StreamUpdate &);   // 不经过 LocalAgreement
 uint64_t streamRevisions() const;      // 本 Job 内流式句被非前缀改写的次数
 ```
 
-T14 桩（当前行为，`subtitle_merger.cpp`）：
+T14 桩（历史行为，已由 T17 替换，`subtitle_merger.cpp`）：
 - 只记录最近一条更新（私有 `m_stream`），**不改 `current()`、不碰 `SubtitleDocument`**；`fault` 非空的更新忽略。
 - 修订计数：同一 `job` 同一 `utt`，新 `text` 不以旧 `text` 为前缀（改写或变短）→ `+1`；相同文本（保活）或前缀扩展不计；
   新 `utt` 不计。`onHostRestarted()`（`onSplice()` 经它）清空记录，因为新进程的 `utt` 从 0 重来。
@@ -283,6 +283,10 @@ T17 必须实现的显示规则（O15 §5.5，签名不变）：
 5. `onSplice` / `onHostRestarted` / `onLevelChanged(L1 及以上)` 清空流式显示（既有方法「清除当前句显示」语义的扩展，签名不变）。
 6. 流式模式下 `LocalAgreement` 与 `writeConfirmedToPart` 不参与。R2 既有用例 `subtitle_h_display_*` 必须仍通过；
    新增「流式句 + 重叠 final 替换」「下一句已开始时旧 final 不抢回」「不重叠的 final 不抢流式显示」三例。
+
+T17 已实现以上规则：tokens 必须完整、逐字节对应 text，token 边界须为 UTF-8 码点边界，时间戳须合法且结束时间不递减；否则与无 tokens 一样退化为仅最后一个码点浅色，保留原文、不处理标点，退化路径不伪造 `confirmed` / `confirmedUpto16k`。显示句身份与区间独立于最近保活保存，下一 utt 空文本不挤走上一句；final 只按同 Job 的非空半开区间重叠接管当前显示句（包括尚未 endpoint 的活动句），接管后同 utt 的迟到草稿不再显示。L1+ 忽略流式显示更新，修订统计仍沿用 T14 口径。原 `display_unchanged` 函数及断言以 `t14_display_unchanged_superseded` 保留、不再登记，由 `subtitle_h_stream_display_updates` 验证新行为；`subtitle_h_stream_revisions` 断言不变。
+
+T19 测试衔接：`tests/subtitle_service/service_tests.cpp` 的 `stream_stub_forwarding` 仍含 T14「不改变显示」断言 `f.splits.size() == 0`；T17 后脚本中两条有效流式文本会产生 2 次显示更新，该断言失败。T17 修改范围不含该目录，保留原测试，待 T19 按新的流式显示行为更新；`streamRevisions == 1` 的诊断断言仍通过，T18 可沿用计数口径。
 
 ## 9. A9：诊断字段（`subtitle/service/subtitle_diagnostics.h`）
 

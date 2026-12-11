@@ -31,7 +31,10 @@ endforeach()
 # T14 (A8): SubtitleMerger::onStream stub (records only; display rules arrive with T17).
 add_executable(subtitle_h_stream_tests h_stream.cpp)
 target_link_libraries(subtitle_h_stream_tests PRIVATE subtitle_live)
-foreach(case IN ITEMS revisions display_unchanged)
+# T17：保留 T14 桩测试函数但不再登记；显示规则、共存与文档隔离进入 ci。
+foreach(case IN ITEMS revisions display_updates token_guard no_tokens_utf8 token_mismatch revision_replaces
+        endpoint_retained overlap_final_takes_over old_final_no_reclaim nonoverlap_final_keeps_stream
+        final_discards_draft clear_boundaries clear_levels fault_ignored isolated_from_document)
     add_test(NAME subtitle_h_stream_${case} COMMAND subtitle_h_stream_tests ${case})
     set_tests_properties(subtitle_h_stream_${case} PROPERTIES TIMEOUT 30 LABELS "subtitle;live;H")
 endforeach()
