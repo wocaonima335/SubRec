@@ -159,6 +159,48 @@ private slots:
         QVERIFY(c.hostFeatures().isEmpty());
         c.stop(200); QTRY_VERIFY(!c.isRunning());
     }
+    void loaded_stream_fields() {
+        AsrHostClient c(FAKEHOST_EXE);
+        QVariant reasonAtLoaded, loadMsAtLoaded;
+        connect(&c, &AsrHostClient::loaded, this, [&] {
+            reasonAtLoaded = c.property("subrecStreamFallbackReason");
+            loadMsAtLoaded = c.property("subrecStreamLoadMs");
+        });
+        QSignalSpy ready(&c, &AsrHostClient::ready), loaded(&c, &AsrHostClient::loaded);
+
+        c.setExtraArguments({"--script=" + script(
+            "expect hello\nreply-hello\nexpect load\n"
+            "send {\"type\":\"loaded\",\"backend\":\"cpu\",\"loadMs\":10,\"streamFallbackReason\":\"kind\"}\n")});
+        c.start(false); QTRY_COMPARE(ready.size(), 1); c.load({}); QTRY_COMPARE(loaded.size(), 1);
+        QCOMPARE(reasonAtLoaded.toString(), QString("kind"));
+        QVERIFY(!loadMsAtLoaded.isValid());
+        QCOMPARE(c.property("subrecStreamFallbackReason").toString(), QString("kind"));
+        QVERIFY(!c.property("subrecStreamLoadMs").isValid());
+        c.stop(200); QTRY_VERIFY(!c.isRunning());
+
+        c.setExtraArguments({"--script=" + script(
+            "expect hello\nreply-hello\nexpect load\n"
+            "send {\"type\":\"loaded\",\"backend\":\"cpu\",\"loadMs\":10,\"streamLoadMs\":5}\n")});
+        c.start(false);
+        QVERIFY(!c.property("subrecStreamFallbackReason").isValid());
+        QVERIFY(!c.property("subrecStreamLoadMs").isValid());
+        QTRY_COMPARE(ready.size(), 2); c.load({}); QTRY_COMPARE(loaded.size(), 2);
+        QCOMPARE(reasonAtLoaded.toString(), QString{});
+        QVERIFY(loadMsAtLoaded.isValid());
+        QCOMPARE(loadMsAtLoaded.toLongLong(), qint64(5));
+        QCOMPARE(c.property("subrecStreamLoadMs").toLongLong(), qint64(5));
+        c.stop(200); QTRY_VERIFY(!c.isRunning());
+
+        c.setExtraArguments({"--script=" + script(
+            "expect hello\nreply-hello\nexpect load\n"
+            "send {\"type\":\"loaded\",\"backend\":\"cpu\",\"loadMs\":10,\"streamLoadMs\":0}\n")});
+        c.start(false);
+        QVERIFY(!c.property("subrecStreamLoadMs").isValid());
+        QTRY_COMPARE(ready.size(), 3); c.load({}); QTRY_COMPARE(loaded.size(), 3);
+        QVERIFY(loadMsAtLoaded.isValid());
+        QCOMPARE(loadMsAtLoaded.toLongLong(), qint64(0));
+        c.stop(200); QTRY_VERIFY(!c.isRunning());
+    }
 #ifdef Q_OS_WIN
     void job_object_parent_death() {
         auto p = script("expect hello\nreply-hello\nhang\n"); auto pidFile = dir.filePath("pid");

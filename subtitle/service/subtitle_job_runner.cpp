@@ -29,6 +29,7 @@
 #include <cmath>
 #include <deque>
 #include <map>
+#include <mutex>
 #ifdef Q_OS_WIN
 #include <windows.h>
 #endif
@@ -95,6 +96,9 @@ struct Job {
     JobId id; QString video, spool; EngineRequest request; bool live;
     bool paused = false;
     bool finishing = false, writeSrt = true, terminal = false, unavailable = false, restored = false, deferredRetry = false, afterRetry = false;
+    bool streamDisabled = false;
+    std::string streamFallbackReason;
+    bool streamKilled = false;
     qint64 committed = 0, total = 0, resume = 0, busyBegin = 0, busyEnd = 0, done = 0;
     qint64 failedBusyEnd = 0;              // WP-B2：上一次退出时在途区间的终点（毒段跳过终点取两次较远者）
     bool inFlight = false; qint64 busySamples = 0;   // B2b：最近一次 busy 尚无 partial/final 回应，及其样本数
@@ -142,6 +146,11 @@ struct RunnerState : QObject {
     Job *active = nullptr;
     bool opened = false, closing = false, expectedExit = false;
     int exitOverride = 0;
+    uint64_t hostGen = 0;
+    bool streamRequested = false, streamActive = false;
+    qint64 streamUpto = 0, streamGraceUntilMs = 0;
+    mutable std::mutex streamReasonMutex;
+    std::map<uint64_t, std::string> streamReasons;
     QString confirmed, tentative;
     QElapsedTimer hostLogWindow;
     quint64 suppressedHostLogs = 0;
@@ -155,6 +164,18 @@ struct RunnerState : QObject {
         diagnostic->streamLagMaxSec.store(0, std::memory_order_relaxed);
         diagnostic->streamRevisions.store(0, std::memory_order_relaxed);
         diagnostic->streamKills.store(0, std::memory_order_relaxed);
+    }
+    void setReason(Job &j, const std::string &r) {
+        if (r.empty() || !j.streamFallbackReason.empty()) return;
+        j.streamFallbackReason = r;
+        qInfo() << "[SubDiag:stream] fallback utcMs=" << QDateTime::currentMSecsSinceEpoch()
+                << "job=" << j.id << "reason=" << QString::fromStdString(r);
+        std::lock_guard<std::mutex> lock(streamReasonMutex);
+        streamReasons[j.id] = r;
+    }
+    void resetStreamOrigin(const Job &j) {
+        streamUpto = std::max<qint64>(streamUpto, j.committed - 32000);
+        streamGraceUntilMs = clock.nowMs() + testDuration(3000);
     }
 #ifdef Q_OS_WIN
     uint64_t cpuIdle = 0, cpuKernel = 0, cpuUser = 0, procCpu = 0;
@@ -185,7 +206,7 @@ struct RunnerState : QObject {
         emit q->currentSplitChanged(j.id, c, t); emit q->currentLineChanged(j.id, c + t);
     }
     void detachHost() {
-        retry.stop(); opened = false;
+        retry.stop(); opened = false; streamRequested = false; streamActive = false;
         if (!host) return;
         host->disconnect(this); host->kill();
         // Defer deletion when called from a host signal. Its QProcess is reaped in its destructor.
@@ -201,15 +222,19 @@ struct RunnerState : QObject {
         if (&j == active) { detachHost(); active = nullptr; next(); }
     }
     void level(Job &j, DegradeLevel l, const std::string &reason, std::optional<DegradeLevel> from = {}) {
+        const auto prev = from.value_or(j.degrade.level());
         const auto &s = j.lastSample, &w = j.windowStartSample;
         qInfo() << "[SubDiag:finish] level utcMs=" << QDateTime::currentMSecsSinceEpoch()
-                << "job=" << j.id << "from=" << int(from.value_or(j.degrade.level())) << "to=" << int(l)
+                << "job=" << j.id << "from=" << int(prev) << "to=" << int(l)
                 << "reason=" << QString::fromStdString(reason) << "committed=" << j.committed << "done=" << j.done
                 << "lagSec=" << s.lagSec << "rtf=" << s.rtfEwma << "sysCpu=" << s.sysCpu
                 << "hostCpuCores=" << s.hostCpuCores
                 << "drops10s~=" << qint64(s.health.videoTickDrops - w.health.videoTickDrops)
                 << "frames10s~=" << qint64(s.health.videoFrames - w.health.videoFrames);
         j.degrade.forceLevel(l, reason); j.merger.onLevelChanged(l);
+        if (&j == active && prev == DegradeLevel::L1FinalOnly && l == DegradeLevel::L0Live) {
+            resetStreamOrigin(j);
+        }
         if (&j == active && host && opened) {
             if (l == DegradeLevel::L3Deferred && !j.finishing) host->pauseJob(j.id);
             else {
@@ -236,6 +261,8 @@ struct RunnerState : QObject {
         if (!active || active->terminal || (closing && !active->finishing)) return;
         auto &j = *active;
         detachHost(); expectedExit = false; exitOverride = 0;
+        ++hostGen; streamRequested = false; streamActive = false;
+        const auto gen = hostGen;
         host = factory->create("live");
         if (!host) { fail(j, int(ErrorCode::HostStartFailed), "Factory returned no host"); return; }
         j.watchdog.onProcessStarted(); j.inFlight = false; j.merger.onHostRestarted(); display(j, true);
@@ -252,15 +279,41 @@ struct RunnerState : QObject {
         });
         connect(host.get(), &AsrHostClient::ready, this, [this](const QStringList &) {
             if (!active) return;
-            active->watchdog.onLoadStarted(); auto req = active->request;
-            if (!active->finishing && active->live) { req.backend = Backend::Cpu; req.threads = std::clamp(config.threadsWhileRecording, 1, QThread::idealThreadCount() > 4 ? 2 : 1); }
+            auto &j = *active;
+            j.watchdog.onLoadStarted(); auto req = j.request;
+            if (!j.finishing && j.live) { req.backend = Backend::Cpu; req.threads = std::clamp(config.threadsWhileRecording, 1, QThread::idealThreadCount() > 4 ? 2 : 1); }
+            if (req.stream) {
+                const bool hasFeature = host->hostFeatures().contains(QStringLiteral("stream"));
+                const bool isZh = req.language == "zh";
+                if (!hasFeature || j.streamDisabled || !j.live || j.finishing || !isZh) {
+                    if (!j.streamDisabled && j.live && !j.finishing) {
+                        if (!hasFeature) setReason(j, "features");
+                        else if (!isZh) setReason(j, "language");
+                    }
+                    req.stream.reset();
+                }
+            }
+            streamRequested = req.stream.has_value();
             host->load(req, config);
         });
         connect(host.get(), &AsrHostClient::loaded, this, [this](const QString &backend, const QString &) {
             if (!active) return; auto &j = *active;
             j.watchdog.onLoaded(); j.watchdog.setBackend(proto::parseBackend(backend.toStdString()).value_or(Backend::Cpu));
+            if (streamRequested) {
+                const auto reason = host->property("subrecStreamFallbackReason").toString().toStdString();
+                if (!reason.empty()) {
+                    j.streamDisabled = true;
+                    setReason(j, reason);
+                    streamActive = false;
+                } else {
+                    streamActive = true;
+                }
+            } else {
+                streamActive = false;
+            }
             j.decodeTotal = 0; j.decodedEnd = resume(j);
             host->open(j.id, j.spool, resume(j), j.committed, j.live && !j.finishing); opened = true;
+            resetStreamOrigin(j);
             for (auto at : j.doc.hardBoundaries16k()) if (at > resume(j)) host->splice(j.id, at);
             level(j, j.degrade.level(), j.degrade.reason());
             if (j.finishing) finishCommand(j);
@@ -287,7 +340,7 @@ struct RunnerState : QObject {
             j.watchdog.onIdle(); j.inFlight = false;
             if (f.end16k > f.begin16k) {
                 const auto now = clock.nowMs();
-                const double r = (f.decodeMs + j.partialDecodeMs) / ((f.end16k - f.begin16k) / 16.0);
+                const double r = (streamActive ? double(f.decodeMs) : (f.decodeMs + j.partialDecodeMs)) / ((f.end16k - f.begin16k) / 16.0);
                 const double weight = j.rtfAt ? 1 - std::exp(-double(now - j.rtfAt) / 30000.0) : 1;
                 j.rtf += weight * (r - j.rtf); j.rtfAt = now; j.partialDecodeMs = 0;
             }
@@ -297,14 +350,29 @@ struct RunnerState : QObject {
             auto st = j.merger.flushPart(srtPartPath(j.srt), {});
             if (!st.ok()) fail(j, int(st.code), QString::fromStdString(st.message));
         });
-        // T14 stub (A7/A8): record and forward only. Process generation, streamDisabled,
-        // streamLagSec and fault fallback belong to package D (T19); display rules to H (T17).
-        connect(host.get(), &AsrHostClient::streamReady, this, [this](const StreamUpdate &u) {
-            if (!active || u.job != active->id) return; auto &j = *active;
-            if (!u.fault.empty())
+        connect(host.get(), &AsrHostClient::streamReady, this, [this, gen, staleLogged = false](const StreamUpdate &u) mutable {
+            if (gen != hostGen) {
+                if (!staleLogged) {
+                    staleLogged = true;
+                    qInfo() << "[SubDiag:stream] stale-gen utcMs=" << QDateTime::currentMSecsSinceEpoch()
+                            << "job=" << u.job << "gen=" << gen << "currentGen=" << hostGen;
+                }
+                return;
+            }
+            if (!active || u.job != active->id) return;
+            auto &j = *active;
+            if (j.streamDisabled || !streamActive) return;
+            if (!u.fault.empty()) {
+                j.streamDisabled = true;
+                streamActive = false;
+                setReason(j, "fault");
+                j.partialDecodeMs = 0;
                 qInfo() << "[SubDiag:stream] fault utcMs=" << QDateTime::currentMSecsSinceEpoch() << "job=" << j.id
                         << "utt=" << u.utt << "fault=" << QString::fromStdString(u.fault).left(256);
+                return;
+            }
             diagnostic->streamN.fetch_add(1, std::memory_order_relaxed);
+            streamUpto = std::max<qint64>(streamUpto, u.upto16k);
             j.merger.onStream(u);
             diagnostic->streamRevisions.store(j.merger.streamRevisions(), std::memory_order_relaxed);
             display(j);
@@ -328,9 +396,18 @@ struct RunnerState : QObject {
         });
         connect(host.get(), &AsrHostClient::exited, this, [this](int raw, bool crashed) {
             opened = false;
+            const bool wasActive = streamActive;
+            streamActive = false; streamRequested = false;
             if (!active || expectedExit || active->terminal) return;
             auto &j = *active; int code = exitOverride ? exitOverride : normalizedExit(raw); exitOverride = 0;
             if (unavailableCode(code)) { fail(j, code == proto::kExitCpuUnsupported ? int(ErrorCode::HostCpuUnsupported) : code, "ASR component unavailable"); return; }
+            if (code == proto::kExitOutOfMemory && wasActive) {
+                j.streamDisabled = true;
+                setReason(j, "oom");
+            } else if (wasActive) {
+                j.streamDisabled = true;
+                setReason(j, "crash");
+            }
             const auto plan = j.watchdog.onExit(code, crashed, resume(j));
             // poison implies the previous exit also failed in flight on the same segment start;
             // skip to the farther of the two in-flight ends (plan.skipTo16k is that start here).
@@ -388,18 +465,21 @@ struct RunnerState : QObject {
         while (!queued.empty()) {
             auto j = find(queued.front()); queued.pop_front();
             if (!j || j->terminal) continue;
-            resetStreamDiagnostics();
+            resetStreamDiagnostics(); streamUpto = 0; streamGraceUntilMs = 0;
             active = j; launch(); return;
         }
     }
     void tick() {
         if (!active) return; auto &j = *active;
+        auto verdict = HostWatchdog::Verdict::Ok;
+        bool watchdogChecked = false;
         if (host && host->isRunning() && !expectedExit) {
             // B2b: a dropped partial (B1) leaves its busy unanswered, and the host sends nothing more
             // until it has new input. busy carries no kind, so while the host has no input beyond
             // the in-flight busy, restart its decode clock; it runs in full once input arrives.
             if (j.inFlight && waitsForInput(j)) j.watchdog.onBusy(j.busyBegin, j.busyBegin, j.busySamples);
-            const auto verdict = j.watchdog.poll(clock.nowMs());
+            verdict = j.watchdog.poll(clock.nowMs());
+            watchdogChecked = true;
             if (verdict != HostWatchdog::Verdict::Ok) {
                 if (verdict == HostWatchdog::Verdict::KillLoadTimeout) { fail(j, int(ErrorCode::EngineLoadFailed), "ASR load timed out"); return; }
                 exitOverride = int(verdict == HostWatchdog::Verdict::KillDecodeTimeout ? ErrorCode::HostDecodeTimeout : ErrorCode::HostHeartbeatLost);
@@ -410,6 +490,14 @@ struct RunnerState : QObject {
         }
         if (!j.finishing) {
             LoadSample s; s.nowMs = clock.nowMs(); s.lagSec = std::max<qint64>(0, j.committed - j.done) / 16000.0; s.rtfEwma = j.rtf; s.health = health;
+            std::optional<double> streamLag;
+            if (streamActive && !j.streamDisabled && j.degrade.level() == DegradeLevel::L0Live
+                && !j.paused && !j.finishing && opened && s.nowMs >= streamGraceUntilMs) {
+                streamLag = std::max<qint64>(0, j.committed - streamUpto) / 16000.0;
+                double prev = diagnostic->streamLagMaxSec.load(std::memory_order_relaxed);
+                while (*streamLag > prev && !diagnostic->streamLagMaxSec.compare_exchange_weak(prev, *streamLag, std::memory_order_relaxed)) {}
+            }
+            s.streamLagSec = streamLag;
 #ifdef Q_OS_WIN
             auto u64 = [](FILETIME f) { return (uint64_t(f.dwHighDateTime) << 32) | f.dwLowDateTime; };
             FILETIME idle{}, kernel{}, user{};
@@ -459,6 +547,18 @@ struct RunnerState : QObject {
             // the host is open and two successive health snapshots both show new frames,
             // which leaves capture-start timestamp artifacts outside every rec window.
             LoadSample fed = s;
+            fed.streamLagSec = streamLag;
+            if (streamLag && *streamLag > 10.0 && watchdogChecked && verdict == HostWatchdog::Verdict::Ok && !j.streamKilled) {
+                j.streamKilled = true;
+                j.streamDisabled = true;
+                setReason(j, "kill");
+                diagnostic->streamKills.fetch_add(1, std::memory_order_relaxed);
+                qInfo() << "[SubDiag:stream] kill utcMs=" << QDateTime::currentMSecsSinceEpoch()
+                        << "job=" << j.id << "streamLagSec=" << *streamLag
+                        << "committed=" << j.committed << "streamUpto=" << streamUpto;
+                launch();
+                return;
+            }
             if (!opened) fed.hostCpuCores = 0;
             if (j.recBase && (health.videoFrames < j.recBase->videoFrames || health.videoTickDrops < j.recBase->videoTickDrops)) {
                 j.recBase.reset();   // New capture session: establish a fresh baseline.
@@ -520,10 +620,23 @@ void SubtitleJobRunner::submit(quint64 id, QString video, QString spool, EngineR
     if (s->closing || s->find(id)) { emit jobFailed(id, int(ErrorCode::InvalidArgument), "Duplicate job or service shut down"); return; }
     auto j = std::make_unique<Job>(id, video, spool, request, cues, live, s->config, s->clock);
     if (s->active) { s->active->merger.onHostRestarted(); s->display(*s->active, true); s->queued.push_back(s->active->id); s->detachHost(); }
+    { std::lock_guard<std::mutex> lock(s->streamReasonMutex); s->streamReasons.erase(id); }
+    s->resetStreamDiagnostics(); s->streamUpto = 0; s->streamGraceUntilMs = 0;
     s->active = j.get(); s->jobs.emplace(id, std::move(j));
     s->report(*s->active); if (live) s->launch(); else s->level(*s->active, DegradeLevel::L3Deferred, "after");
 }
-void SubtitleJobRunner::notifyCommitted(quint64 id, qint64 n) { auto s = state(this); if (auto j = s->find(id); j && !j->terminal) { if (n > j->committed) j->paused = false; j->committed = std::max(j->committed, n); if (j == s->active && s->opened) s->host->append(id, j->committed); } }
+void SubtitleJobRunner::notifyCommitted(quint64 id, qint64 n) {
+    auto s = state(this);
+    if (auto j = s->find(id); j && !j->terminal) {
+        const bool resumed = j->paused && n > j->committed;
+        j->committed = std::max(j->committed, n);
+        if (resumed) {
+            j->paused = false;
+            if (j == s->active) s->resetStreamOrigin(*j);
+        }
+        if (j == s->active && s->opened) s->host->append(id, j->committed);
+    }
+}
 void SubtitleJobRunner::notifySplice(quint64 id, qint64 n) { auto s = state(this); if (auto j = s->find(id); j && !j->terminal) { j->paused = true; j->merger.onSplice(n); s->display(*j, true); if (j == s->active && s->opened) s->host->splice(id, n); } }
 void SubtitleJobRunner::finishJob(quint64 id, qint64 total, bool writeSrt) {
     FinishTrace trace(id, "finishJob");
@@ -587,4 +700,15 @@ void SubtitleJobRunner::shutdown(int timeoutMs) {
 std::shared_ptr<const subtitle::RunnerProgressDiagnostics> subtitle::runnerProgressDiagnostics(const SubtitleJobRunner *runner)
 {
     return state(runner)->diagnostic;
+}
+
+namespace subtitle::detail {
+std::string runnerStreamFallbackReason(const SubtitleJobRunner *runner, uint64_t job)
+{
+    if (!runner) return {};
+    auto s = state(runner);
+    std::lock_guard<std::mutex> lock(s->streamReasonMutex);
+    auto it = s->streamReasons.find(job);
+    return it == s->streamReasons.end() ? std::string{} : it->second;
+}
 }

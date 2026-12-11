@@ -25,6 +25,10 @@
 #include <QElapsedTimer>
 #include <map>
 
+namespace subtitle::detail {
+std::string runnerStreamFallbackReason(const SubtitleJobRunner *runner, uint64_t job);
+}
+
 namespace {
 using namespace subtitle;
 inline QDebug finishLog(quint64 job, const char *event)
@@ -211,6 +215,7 @@ struct ServiceState : QObject {
     QTimer lineTimer;
     JobId current = 0;
     std::map<JobId, QString> videos;
+    std::map<JobId, std::string> serviceStreamReason;
     bool available = false, closing = false, recording = false;
     QString mode = "off", state = "off", lastSrt, error, video, confirmed, tentative, pendingConfirmed, pendingTentative, reason;
     double progress = 0, lag = 0; int level = 0;
@@ -258,6 +263,13 @@ std::shared_ptr<AudioTap> SubtitleService::beginRecording(const std::filesystem:
             }
         }
         auto tap = std::make_shared<AudioTap>(); const auto id = ++s->current;
+        if (request.stream && s->engineRequestProvider
+            && !s->engineRequestProvider(QString::fromStdString(request.stream->modelId))) {
+            request.stream.reset();
+            s->serviceStreamReason[id] = "stale";
+            qInfo() << "[SubDiag:stream] fallback utcMs=" << QDateTime::currentMSecsSinceEpoch()
+                    << "job=" << id << "reason=stale";
+        }
         s->video = QString::fromStdString(path.u8string()); s->videos[id] = s->video;
         s->recording = true; s->state = "live"; s->level = s->mode == "after" ? 3 : 0;
         s->diagnostic = std::make_shared<IngestDiagnostics>();
@@ -323,7 +335,12 @@ void SubtitleService::cancelRefine() {} // M2
 void SubtitleService::cancelCurrent() { auto s = stateOf(this); if (s->closing) return; auto r = s->runner; auto id = s->current; QMetaObject::invokeMethod(r, [r, id] { r->cancelJob(id); }, Qt::QueuedConnection); }
 void SubtitleService::restoreLive() { auto s = stateOf(this); if (s->closing) return; auto r = s->runner; auto id = s->current; QMetaObject::invokeMethod(r, [r, id] { r->restoreLive(id); }, Qt::QueuedConnection); }
 void SubtitleService::shutdown(int timeoutMs) {
-    auto s = stateOf(this); if (s->closing) return; s->closing = true; s->recording = false;
+    auto s = stateOf(this); if (s->closing) return;
+    if (s->current && s->serviceStreamReason[s->current].empty()) {
+        auto r = detail::runnerStreamFallbackReason(s->runner, s->current);
+        if (!r.empty()) s->serviceStreamReason[s->current] = std::move(r);
+    }
+    s->closing = true; s->recording = false;
     auto w = s->worker; auto t = &s->thread;
     QMetaObject::invokeMethod(s->runner, [w, t, timeoutMs] { w->shutdown(std::max(0, timeoutMs)); t->quit(); }, Qt::QueuedConnection);
 }
@@ -338,11 +355,15 @@ subtitle::ServiceDiagnostics subtitle::serviceDiagnostics(const SubtitleService 
     if (s->runnerDiagnostic->job.load(std::memory_order_acquire) == s->current) {
         const auto &r = *s->runnerDiagnostic;
         result.lastProgressUtcMs = r.lastProgressUtcMs.load(std::memory_order_relaxed);
-        // T14 (A9): numeric stream metrics; streamFallbackReason has no producer until T19/T21.
         result.streamN = r.streamN.load(std::memory_order_relaxed);
         result.streamLagMaxSec = r.streamLagMaxSec.load(std::memory_order_relaxed);
         result.streamRevisions = r.streamRevisions.load(std::memory_order_relaxed);
         result.streamKills = r.streamKills.load(std::memory_order_relaxed);
+    }
+    if (auto it = s->serviceStreamReason.find(s->current); it != s->serviceStreamReason.end() && !it->second.empty()) {
+        result.streamFallbackReason = it->second;
+    } else if (!s->closing && s->current != 0) {
+        result.streamFallbackReason = detail::runnerStreamFallbackReason(s->runner, s->current);
     }
     return result;
 }

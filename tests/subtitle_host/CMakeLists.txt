@@ -12,6 +12,7 @@ target_compile_definitions(subtitle_d_host_tests PRIVATE
 add_dependencies(subtitle_d_host_tests subrec-asr subrec-asr-fakehost)
 set(cases version_mismatch overlong_line non_json unknown_type crash_restart_plan exit_classification quit_kill_hang hooks_enabled hooks_disabled commands_append)
 list(APPEND cases stream_ready features_old_host)   # T14 (A1/A3/A7)
+list(APPEND cases loaded_stream_fields)             # T19 (A2)
 if(WIN32)
     list(APPEND cases job_object_parent_death)
 endif()

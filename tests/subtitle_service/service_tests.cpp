@@ -18,8 +18,10 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonArray>
+#include <cstdlib>
 #include <functional>
 #include <iostream>
+#include <thread>
 #if SUBREC_TAP_HAS_FFMPEG
 extern "C" {
 #include <libavutil/frame.h>
@@ -27,6 +29,9 @@ extern "C" {
 }
 #endif
 using namespace subtitle;
+namespace subtitle::detail {
+std::string runnerStreamFallbackReason(const SubtitleJobRunner *runner, uint64_t job);
+}
 namespace {
 std::filesystem::path pathOf(QString s) { return std::filesystem::u8path(s.toUtf8().toStdString()); }
 QByteArray read(QString p) { QFile f(p); if (!f.open(QIODevice::ReadOnly)) return {}; return f.readAll(); }
@@ -60,7 +65,9 @@ int captureRequests(const QString &path) {
         auto message = proto::decode(line, &error);
         if (!message) return 3;
         if (std::holds_alternative<proto::Hello>(*message)) {
-            proto::Hello hello; hello.version = "request-capture"; hello.backends = {"cpu"}; send(hello);
+            proto::Hello hello; hello.version = "request-capture"; hello.backends = {"cpu"};
+            if (qEnvironmentVariableIsSet("SUBREC_D_CAPTURE_STREAM_FEATURE")) hello.features = {"stream"};
+            send(hello);
         } else if (std::holds_alternative<proto::Load>(*message)) {
             QSaveFile file(path);
             if (!file.open(QIODevice::WriteOnly) || file.write(line.data(), qint64(line.size())) != qint64(line.size()) || !file.commit()) return 4;
@@ -71,15 +78,72 @@ int captureRequests(const QString &path) {
     }
     return 0;
 }
+int replayWithCapture(const QString &scriptPath, const QString &loadPath) {
+    QProcess child;
+    child.setProcessChannelMode(QProcess::ForwardedChannels);
+    child.start(FAKEHOST_EXE, {"--script=" + scriptPath});
+    if (!child.waitForStarted()) return 2;
+    QObject::connect(&child, &QProcess::finished, qApp, [&](int code, QProcess::ExitStatus status) {
+        if (status == QProcess::CrashExit) std::abort();
+        std::_Exit(code);
+    });
+    std::thread reader([&] {
+        std::string line;
+        while (std::getline(std::cin, line)) {
+            if (!loadPath.isEmpty() && line.find("\"type\":\"load\"") != std::string::npos) {
+                QSaveFile f(loadPath);
+                if (f.open(QIODevice::WriteOnly)) {
+                    f.write(line.data(), qint64(line.size()));
+                    f.commit();
+                }
+            }
+            QByteArray bytes(line.data(), qsizetype(line.size()));
+            bytes.append('\n');
+            QMetaObject::invokeMethod(&child, [&child, bytes] {
+                if (child.state() == QProcess::Running) child.write(bytes);
+            }, Qt::QueuedConnection);
+        }
+        QMetaObject::invokeMethod(&child, [&child] {
+            if (child.state() == QProcess::Running) child.closeWriteChannel();
+        }, Qt::QueuedConnection);
+    });
+    reader.detach();
+    return qApp->exec();
+}
+EngineRequest makeStreamRequest(const std::string &language = "zh") {
+    EngineRequest request;
+    request.engineId = "fake";
+    request.language = language;
+    request.vad.minSpeechMs = 64;
+    request.vad.minSilenceMs = 64;
+    request.vad.speechPadMs = 0;
+    StreamRequest stream;
+    stream.engineId = "sherpa-onnx";
+    stream.modelId = "stream-test";
+    stream.kind = "zipformer2-ctc";
+    request.stream = stream;
+    return request;
+}
 struct Factory : AsrHostClientFactory {
     int launches = 0;
     std::function<QString(int)> options = [](int) { return QString("rtf=0.1"); };
     QString script;
+    std::function<QString(int)> scriptForLaunch;
+    QString loadCaptureDir;
     std::vector<std::pair<qint64, qint64>> lastBusy;   // per launch: the last busy [b16k, e16k) the host sent
+    QString loadPath(int launch) const { return loadCaptureDir + QString("/load-%1.json").arg(launch); }
     std::unique_ptr<AsrHostClient> create(const QString &role) override {
-        auto c = std::make_unique<AsrHostClient>(script.isEmpty() ? ASR_EXE : FAKEHOST_EXE);
-        c->setRole(role);
-        c->setExtraArguments(script.isEmpty() ? QStringList{"--engine=fake", "--fake=" + options(launches)} : QStringList{"--script=" + script});
+        const QString launchScript = scriptForLaunch ? scriptForLaunch(launches) : script;
+        std::unique_ptr<AsrHostClient> c;
+        if (!launchScript.isEmpty() && !loadCaptureDir.isEmpty()) {
+            c = std::make_unique<AsrHostClient>(QCoreApplication::applicationFilePath());
+            c->setRole(role);
+            c->setExtraArguments({"--replay-script=" + launchScript, "--record-load=" + loadPath(launches)});
+        } else {
+            c = std::make_unique<AsrHostClient>(launchScript.isEmpty() ? ASR_EXE : FAKEHOST_EXE);
+            c->setRole(role);
+            c->setExtraArguments(launchScript.isEmpty() ? QStringList{"--engine=fake", "--fake=" + options(launches)} : QStringList{"--script=" + launchScript});
+        }
         lastBusy.resize(launches + 1, {-1, -1});
         QObject::connect(c.get(), &AsrHostClient::busy, c.get(), [this, launch = launches](qint64 b, qint64 e, qint64) { lastBusy[launch] = {b, e}; });
         ++launches; return c;
@@ -140,7 +204,13 @@ class ServiceTests : public QObject {
         qputenv("SUBREC_TEST_ASR_SETTINGS", settingsPath.toUtf8()); qputenv("SUBREC_TEST_ASR_EXE", ASR_EXE); qputenv("SUBREC_TEST_ASR_FAKE", fake.toUtf8());
     }
     QString replay(QByteArray body) {
-        auto p = settingsDir.filePath("replay"); QFile f(p); if (!f.open(QIODevice::WriteOnly)) qFatal("script"); f.write(body); f.close(); return p;
+        return replayNamed("replay", body);
+    }
+    QString replayNamed(QString name, QByteArray body) {
+        auto p = settingsDir.filePath(name); QFile f(p); if (!f.open(QIODevice::WriteOnly)) qFatal("script"); f.write(body); f.close(); return p;
+    }
+    QJsonObject capturedLoadRequest(const QString &path) {
+        return QJsonDocument::fromJson(read(path)).object()["request"].toObject();
     }
     void verifyIntervals(Fixture &f, int count, bool poison = false) {
         auto doc = QJsonDocument::fromJson(read(f.dir.filePath("record.subrec.json"))).object();
@@ -173,7 +243,7 @@ class ServiceTests : public QObject {
 private slots:
     void init() {
         qRegisterSubtitleMetaTypes(); qputenv("SUBREC_AUTOTEST_SCENARIO", "subtitle-d"); qputenv("SUBREC_TEST_ASR_TIME_SCALE", "0.02");
-        qunsetenv("SUBREC_D_FAULT_ATTEMPTS"); qunsetenv("SUBREC_D_REPLAY_SCRIPT"); qunsetenv("SUBREC_TEST_ASR_EXE"); qunsetenv("SUBREC_TEST_ASR_FAKE"); qunsetenv("SUBREC_TEST_ASR_SETTINGS");
+        qunsetenv("SUBREC_D_FAULT_ATTEMPTS"); qunsetenv("SUBREC_D_REPLAY_SCRIPT"); qunsetenv("SUBREC_D_CAPTURE_STREAM_FEATURE"); qunsetenv("SUBREC_TEST_ASR_EXE"); qunsetenv("SUBREC_TEST_ASR_FAKE"); qunsetenv("SUBREC_TEST_ASR_SETTINGS");
     }
     void realtime_finalize() {
         Fixture f; QElapsedTimer elapsed; elapsed.start(); f.submit();
@@ -329,22 +399,287 @@ private slots:
         f.runner.onPauseSplice(1); QCOMPARE(f.splits.last()[1].toString(), QString{}); QCOMPARE(f.splits.last()[2].toString(), QString{});
     }
     void stream_stub_forwarding() {
-        // T14 stub: the runner forwards stream messages of the active job to SubtitleMerger::onStream
-        // and records A9 counters; it neither changes the display nor reacts to fault yet (T17/T19).
+        // Runner forwards active-job stream messages to SubtitleMerger::onStream and records A9 counters;
+        // fault disables streaming and ignores subsequent stream updates.
         LogCapture log; Fixture f;
         f.factory.script = replay("expect hello\nsend {\"type\":\"hello\",\"protocol\":2,\"backends\":[\"cpu\"],\"features\":[\"stream\"]}\n"
             "expect load\nsend {\"type\":\"loaded\",\"backend\":\"cpu\",\"loadMs\":0,\"streamLoadMs\":0}\nexpect open\n"
             "send {\"type\":\"stream\",\"jobId\":1,\"utt\":0,\"b16k\":0,\"upto16k\":8000,\"text\":\"today\"}\n"
             "send {\"type\":\"stream\",\"jobId\":9,\"utt\":0,\"b16k\":0,\"upto16k\":8000,\"text\":\"other job\"}\n"
             "send {\"type\":\"stream\",\"jobId\":1,\"utt\":0,\"b16k\":0,\"upto16k\":16000,\"text\":\"to day\"}\n"
-            "send {\"type\":\"stream\",\"jobId\":1,\"utt\":0,\"b16k\":0,\"upto16k\":16000,\"fault\":\"engine exception\"}\n");
+            "send {\"type\":\"stream\",\"jobId\":1,\"utt\":0,\"b16k\":0,\"upto16k\":16000,\"fault\":\"engine exception\"}\n"
+            "send {\"type\":\"stream\",\"jobId\":1,\"utt\":1,\"b16k\":16000,\"upto16k\":24000,\"text\":\"after fault\"}\n"
+            "send {\"type\":\"progress\",\"jobId\":1,\"done16k\":24000,\"decodeMsTotal\":10}\n");
         const auto diagnostics = runnerProgressDiagnostics(&f.runner);
-        f.submit();
-        QTRY_COMPARE(diagnostics->streamN.load(), uint64_t(3));
+        LiveConfig config; config.partialIntervalMs = 0; f.runner.setLiveConfig(config);
+        f.runner.submit(1, f.video, f.wav, makeStreamRequest(), {}, true);
+        f.runner.notifyCommitted(1, f.total);
+        QTRY_COMPARE(diagnostics->job.load(), uint64_t(1));
+        QCOMPARE(diagnostics->streamN.load(), uint64_t(2));
         QCOMPARE(diagnostics->streamRevisions.load(), uint64_t(1));
-        QTRY_COMPARE(log.count("[SubDiag:stream] fault"), 1);
+        QCOMPARE(log.count("[SubDiag:stream] fault"), 1);
+        QCOMPARE(detail::runnerStreamFallbackReason(&f.runner, 1), std::string("fault"));
         QCOMPARE(f.splits.size(), 0); QCOMPARE(f.failed.size(), 0); QCOMPARE(f.factory.launches, 1);
         QCOMPARE(diagnostics->streamKills.load(), uint64_t(0)); QCOMPARE(diagnostics->streamLagMaxSec.load(), 0.0);
+    }
+    void stream_features_missing_baseline() {
+        Fixture f;
+        f.factory.loadCaptureDir = f.dir.path();
+        f.factory.script = replayNamed("stream-features-missing",
+            "expect hello\nreply-hello\n"
+            "expect load\nsend {\"type\":\"loaded\",\"backend\":\"cpu\",\"loadMs\":0}\nexpect open\n");
+        LiveConfig config; config.partialIntervalMs = 0; f.runner.setLiveConfig(config);
+        f.runner.submit(1, f.video, f.wav, makeStreamRequest(), {}, true);
+        f.runner.notifyCommitted(1, f.total);
+        QTRY_VERIFY_WITH_TIMEOUT(!f.levels.isEmpty() && !read(f.factory.loadPath(0)).isEmpty(), 5000);
+        const auto request = capturedLoadRequest(f.factory.loadPath(0));
+        QVERIFY(!request.isEmpty());
+        QVERIFY(!request.contains("stream"));
+        QCOMPARE(f.failed.size(), 0);
+        QCOMPARE(f.factory.launches, 1);
+        QCOMPARE(detail::runnerStreamFallbackReason(&f.runner, 1), std::string("features"));
+    }
+    void stream_load_with_feature() {
+        Fixture f;
+        f.factory.loadCaptureDir = f.dir.path();
+        f.factory.script = replayNamed("stream-load-feature",
+            "expect hello\nsend {\"type\":\"hello\",\"protocol\":2,\"backends\":[\"cpu\"],\"features\":[\"stream\"]}\n"
+            "expect load\nsend {\"type\":\"loaded\",\"backend\":\"cpu\",\"loadMs\":0,\"streamLoadMs\":4}\nexpect open\n"
+            "send {\"type\":\"stream\",\"jobId\":1,\"utt\":0,\"b16k\":0,\"upto16k\":8000,\"text\":\"hello\"}\n"
+            "send {\"type\":\"stream\",\"jobId\":1,\"utt\":0,\"b16k\":0,\"upto16k\":16000,\"text\":\"hello world\"}\n");
+        const auto diagnostics = runnerProgressDiagnostics(&f.runner);
+        LiveConfig config; config.partialIntervalMs = 0; f.runner.setLiveConfig(config);
+        f.runner.submit(1, f.video, f.wav, makeStreamRequest(), {}, true);
+        f.runner.notifyCommitted(1, f.total);
+        QTRY_COMPARE_WITH_TIMEOUT(diagnostics->streamN.load(), uint64_t(2), 5000);
+        const auto request = capturedLoadRequest(f.factory.loadPath(0));
+        QVERIFY(request.contains("stream"));
+        const auto streamObj = request["stream"].toObject();
+        QCOMPARE(streamObj["engineId"].toString(), QString("sherpa-onnx"));
+        QCOMPARE(streamObj["modelId"].toString(), QString("stream-test"));
+        QCOMPARE(streamObj["kind"].toString(), QString("zipformer2-ctc"));
+        QCOMPARE(f.failed.size(), 0);
+        QCOMPARE(detail::runnerStreamFallbackReason(&f.runner, 1), std::string{});
+    }
+    void stream_loaded_fallback_reason() {
+        Fixture f;
+        f.factory.script = replayNamed("stream-loaded-fallback",
+            "expect hello\nsend {\"type\":\"hello\",\"protocol\":2,\"backends\":[\"cpu\"],\"features\":[\"stream\"]}\n"
+            "expect load\nsend {\"type\":\"loaded\",\"backend\":\"cpu\",\"loadMs\":0,\"streamFallbackReason\":\"load\"}\nexpect open\n"
+            "send {\"type\":\"stream\",\"jobId\":1,\"utt\":0,\"b16k\":0,\"upto16k\":8000,\"text\":\"ignored\"}\n"
+            "send {\"type\":\"progress\",\"jobId\":1,\"done16k\":8000,\"decodeMsTotal\":10}\n");
+        const auto diagnostics = runnerProgressDiagnostics(&f.runner);
+        LiveConfig config; config.partialIntervalMs = 0; f.runner.setLiveConfig(config);
+        f.runner.submit(1, f.video, f.wav, makeStreamRequest(), {}, true);
+        f.runner.notifyCommitted(1, f.total);
+        QTRY_COMPARE_WITH_TIMEOUT(diagnostics->job.load(), uint64_t(1), 5000);
+        QCOMPARE(diagnostics->streamN.load(), uint64_t(0));
+        QCOMPARE(detail::runnerStreamFallbackReason(&f.runner, 1), std::string("load"));
+        QCOMPARE(f.failed.size(), 0);
+        QCOMPARE(f.factory.launches, 1);
+    }
+    void stream_fault_disables() {
+        LogCapture log; Fixture f;
+        f.factory.script = replayNamed("stream-fault-disables",
+            "expect hello\nsend {\"type\":\"hello\",\"protocol\":2,\"backends\":[\"cpu\"],\"features\":[\"stream\"]}\n"
+            "expect load\nsend {\"type\":\"loaded\",\"backend\":\"cpu\",\"loadMs\":0,\"streamLoadMs\":0}\nexpect open\n"
+            "send {\"type\":\"stream\",\"jobId\":1,\"utt\":0,\"b16k\":0,\"upto16k\":8000,\"text\":\"first\"}\n"
+            "send {\"type\":\"stream\",\"jobId\":1,\"utt\":0,\"b16k\":0,\"upto16k\":8000,\"fault\":\"decoder failure\"}\n"
+            "send {\"type\":\"stream\",\"jobId\":1,\"utt\":1,\"b16k\":8000,\"upto16k\":16000,\"text\":\"ignored\"}\n"
+            "send {\"type\":\"progress\",\"jobId\":1,\"done16k\":16000,\"decodeMsTotal\":10}\n");
+        const auto diagnostics = runnerProgressDiagnostics(&f.runner);
+        LiveConfig config; config.partialIntervalMs = 0; f.runner.setLiveConfig(config);
+        f.runner.submit(1, f.video, f.wav, makeStreamRequest(), {}, true);
+        f.runner.notifyCommitted(1, f.total);
+        QTRY_COMPARE_WITH_TIMEOUT(diagnostics->job.load(), uint64_t(1), 5000);
+        QCOMPARE(diagnostics->streamN.load(), uint64_t(1));
+        QCOMPARE(log.count("[SubDiag:stream] fault"), 1);
+        QCOMPARE(detail::runnerStreamFallbackReason(&f.runner, 1), std::string("fault"));
+        QCOMPARE(f.failed.size(), 0);
+        QCOMPARE(f.factory.launches, 1);
+    }
+    void stream_d5_stuck_restart() {
+        LogCapture log; Fixture f;
+        f.factory.loadCaptureDir = f.dir.path();
+        const auto s0 = replayNamed("stream-d5-0",
+            "expect hello\nsend {\"type\":\"hello\",\"protocol\":2,\"backends\":[\"cpu\"],\"features\":[\"stream\"]}\n"
+            "hb 50\nexpect load\nsend {\"type\":\"loaded\",\"backend\":\"cpu\",\"loadMs\":0,\"streamLoadMs\":0}\nexpect open\n"
+            "send {\"type\":\"busy\",\"jobId\":1,\"kind\":\"final\",\"b16k\":0,\"e16k\":16000}\n"
+            "send {\"type\":\"stream\",\"jobId\":1,\"utt\":0,\"b16k\":0,\"upto16k\":16000,\"text\":\"stuck\"}\n"
+            "send {\"type\":\"progress\",\"jobId\":1,\"done16k\":200000,\"decodeMsTotal\":10}\n");
+        const auto s1 = replayNamed("stream-d5-1",
+            "expect hello\nsend {\"type\":\"hello\",\"protocol\":2,\"backends\":[\"cpu\"],\"features\":[\"stream\"]}\n"
+            "hb 50\nexpect load\nsend {\"type\":\"loaded\",\"backend\":\"cpu\",\"loadMs\":0}\nexpect open\n"
+            "send {\"type\":\"busy\",\"jobId\":1,\"kind\":\"final\",\"b16k\":0,\"e16k\":16000}\n"
+            "expect append\ncrash\n");
+        const auto s2 = replayNamed("stream-d5-2",
+            "expect hello\nsend {\"type\":\"hello\",\"protocol\":2,\"backends\":[\"cpu\"],\"features\":[\"stream\"]}\n"
+            "hb 50\nexpect load\nsend {\"type\":\"loaded\",\"backend\":\"cpu\",\"loadMs\":0}\nexpect open\n");
+        f.factory.scriptForLaunch = [=](int launch) { return launch == 0 ? s0 : launch == 1 ? s1 : s2; };
+        const auto diagnostics = runnerProgressDiagnostics(&f.runner);
+        LiveConfig config; config.partialIntervalMs = 0; f.runner.setLiveConfig(config);
+        f.runner.submit(1, f.video, f.wav, makeStreamRequest(), {}, true);
+        f.runner.notifyCommitted(1, 16000);
+        QTRY_COMPARE_WITH_TIMEOUT(diagnostics->streamN.load(), uint64_t(1), 5000);
+        // Push committed > 10 s (184000 samples = 11.5 s) past streamUpto while hb continues.
+        f.runner.notifyCommitted(1, 200000);
+        QTRY_VERIFY_WITH_TIMEOUT(f.factory.launches == 2 && !read(f.factory.loadPath(1)).isEmpty()
+                                 && f.factory.lastBusy.size() >= 2 && f.factory.lastBusy[1].first == 0, 5000);
+        QCOMPARE(f.factory.launches, 2);
+        QVERIFY(capturedLoadRequest(f.factory.loadPath(0)).contains("stream"));
+        QVERIFY(!capturedLoadRequest(f.factory.loadPath(1)).contains("stream"));
+        QCOMPARE(diagnostics->streamKills.load(), uint64_t(1));
+        QVERIFY(diagnostics->streamLagMaxSec.load() > 10.0);
+        QCOMPARE(f.restarts.size(), 0);
+        QVERIFY(!f.hasError(611));
+        QCOMPARE(detail::runnerStreamFallbackReason(&f.runner, 1), std::string("kill"));
+        QCOMPARE(log.count("[SubDiag:stream] kill"), 1);
+
+        // Now trigger a real crash on the same [0, 16000) interval in the second host:
+        // because the stuck-kill did not call watchdog.onExit, this single real crash must not poison.
+        f.runner.notifyCommitted(1, 200100);
+        QTRY_VERIFY_WITH_TIMEOUT(f.factory.launches == 3 && !read(f.factory.loadPath(2)).isEmpty(), 5000);
+        QCOMPARE(f.restarts.size(), 1);
+        QCOMPARE(f.restarts[0][0].toInt(), 1);
+        QVERIFY(!f.hasError(611));
+        QCOMPARE(diagnostics->streamKills.load(), uint64_t(1));
+        QVERIFY(!capturedLoadRequest(f.factory.loadPath(2)).contains("stream"));
+        QCOMPARE(detail::runnerStreamFallbackReason(&f.runner, 1), std::string("kill"));
+    }
+    void stream_d6_oom() {
+        Fixture f;
+        f.factory.loadCaptureDir = f.dir.path();
+        const auto s0 = replayNamed("stream-d6-oom-0",
+            "expect hello\nsend {\"type\":\"hello\",\"protocol\":2,\"backends\":[\"cpu\"],\"features\":[\"stream\"]}\n"
+            "expect load\nsend {\"type\":\"loaded\",\"backend\":\"cpu\",\"loadMs\":0,\"streamLoadMs\":0}\nexpect open\n"
+            "send {\"type\":\"stream\",\"jobId\":1,\"utt\":0,\"b16k\":0,\"upto16k\":8000,\"text\":\"hi\"}\n"
+            "exit 137\n");
+        const auto s1 = replayNamed("stream-d6-oom-1",
+            "expect hello\nsend {\"type\":\"hello\",\"protocol\":2,\"backends\":[\"cpu\"],\"features\":[\"stream\"]}\n"
+            "expect load\nsend {\"type\":\"loaded\",\"backend\":\"cpu\",\"loadMs\":0}\nexpect open\n");
+        f.factory.scriptForLaunch = [=](int launch) { return launch == 0 ? s0 : s1; };
+        LiveConfig config; config.partialIntervalMs = 0; f.runner.setLiveConfig(config);
+        f.runner.submit(1, f.video, f.wav, makeStreamRequest(), {}, true);
+        f.runner.notifyCommitted(1, f.total);
+        QTRY_VERIFY_WITH_TIMEOUT(f.factory.launches == 2 && !read(f.factory.loadPath(1)).isEmpty(), 5000);
+        QVERIFY(capturedLoadRequest(f.factory.loadPath(0)).contains("stream"));
+        QVERIFY(!capturedLoadRequest(f.factory.loadPath(1)).contains("stream"));
+        bool level1Oom = false;
+        for (const auto &args : f.levels)
+            if (args[1].toInt() == 1 && args[2].toString() == "oom") level1Oom = true;
+        QVERIFY(level1Oom);
+        QCOMPARE(detail::runnerStreamFallbackReason(&f.runner, 1), std::string("oom"));
+        QCOMPARE(f.restarts.size(), 1);
+        QCOMPARE(f.failed.size(), 0);
+    }
+    void stream_d6_reload_keeps_disabled() {
+        Fixture f;
+        f.factory.loadCaptureDir = f.dir.path();
+        const auto s0 = replayNamed("stream-d6-reload-0",
+            "expect hello\nsend {\"type\":\"hello\",\"protocol\":2,\"backends\":[\"cpu\"],\"features\":[\"stream\"]}\n"
+            "expect load\nsend {\"type\":\"loaded\",\"backend\":\"cpu\",\"loadMs\":0,\"streamFallbackReason\":\"load\"}\nexpect open\n");
+        const auto s1 = replayNamed("stream-d6-reload-1",
+            "expect hello\nsend {\"type\":\"hello\",\"protocol\":2,\"backends\":[\"cpu\"],\"features\":[\"stream\"]}\n"
+            "expect load\nsend {\"type\":\"loaded\",\"backend\":\"cpu\",\"loadMs\":0}\nexpect open\n");
+        f.factory.scriptForLaunch = [=](int launch) { return launch == 0 ? s0 : s1; };
+        LiveConfig config; config.partialIntervalMs = 0; config.maxSegmentMs = 10000;
+        f.runner.setLiveConfig(config);
+        f.runner.submit(1, f.video, f.wav, makeStreamRequest(), {}, true);
+        f.runner.notifyCommitted(1, f.total);
+        QTRY_VERIFY_WITH_TIMEOUT(!f.levels.isEmpty() && !read(f.factory.loadPath(0)).isEmpty(), 5000);
+        QVERIFY(capturedLoadRequest(f.factory.loadPath(0)).contains("stream"));
+        QCOMPARE(detail::runnerStreamFallbackReason(&f.runner, 1), std::string("load"));
+
+        config.maxSegmentMs = 8000;
+        f.runner.setLiveConfig(config);
+        QTRY_VERIFY_WITH_TIMEOUT(f.factory.launches == 2 && !read(f.factory.loadPath(1)).isEmpty(), 5000);
+        QVERIFY(!capturedLoadRequest(f.factory.loadPath(1)).contains("stream"));
+        QCOMPARE(detail::runnerStreamFallbackReason(&f.runner, 1), std::string("load"));
+        QCOMPARE(f.failed.size(), 0);
+    }
+    void stream_d6_stale_provider() {
+        serviceSettings();
+        const auto capturePath = settingsDir.filePath("stale-provider.load.json");
+        {
+            QSettings cfg(settingsPath, QSettings::IniFormat);
+            cfg.setValue("asr/mode", "live");
+            cfg.setValue("asr/engineId", "sherpa-onnx");
+            cfg.setValue("asr/modelId", "main-model");
+            cfg.setValue("asr/language", "zh");
+            cfg.sync();
+        }
+        ScopedEnvironment capture("SUBREC_D_CAPTURE_REQUEST", capturePath.toUtf8());
+        ScopedEnvironment feature("SUBREC_D_CAPTURE_STREAM_FEATURE", "1");
+        ScopedEnvironment executable("SUBREC_TEST_ASR_EXE", QCoreApplication::applicationFilePath().toUtf8());
+        QStringList requestedIds;
+        SubtitleService service;
+        service.setEngineRequestProvider([&](const QString &id) -> std::optional<EngineRequest> {
+            requestedIds << id;
+            if (id == "main-model") return makeStreamRequest("zh");
+            return std::nullopt;
+        });
+        auto tap = service.beginRecording(pathOf(settingsDir.filePath("stale.mp4"))); QVERIFY(tap);
+        QTRY_VERIFY_WITH_TIMEOUT(!read(capturePath).isEmpty(), 5000);
+        QCOMPARE(requestedIds, (QStringList{"main-model", "stream-test"}));
+        const auto request = capturedLoadRequest(capturePath);
+        QVERIFY(!request.isEmpty());
+        QVERIFY(!request.contains("stream"));
+        QCOMPARE(service.state(), QString("live"));
+        QCOMPARE(service.lastError(), QString{});
+        QCOMPARE(serviceDiagnostics(&service).streamFallbackReason, std::string("stale"));
+        service.endRecording(false);
+        QTRY_COMPARE_WITH_TIMEOUT(service.state(), QString("idle"), 5000);
+        service.shutdown(100);
+    }
+    void stream_lag_no_value_when_paused_or_l1() {
+        // Part 1: streamLagMaxSec stays 0 during grace and while paused (and after resume grace).
+        {
+            ScopedEnvironment scale("SUBREC_TEST_ASR_TIME_SCALE", "0.2"); // poll 200 ms, grace 600 ms
+            Fixture f;
+            f.factory.script = replayNamed("stream-lag-pause",
+                "expect hello\nsend {\"type\":\"hello\",\"protocol\":2,\"backends\":[\"cpu\"],\"features\":[\"stream\"]}\n"
+                "hb 50\nexpect load\nsend {\"type\":\"loaded\",\"backend\":\"cpu\",\"loadMs\":0,\"streamLoadMs\":0}\nexpect open\n"
+                "send {\"type\":\"stream\",\"jobId\":1,\"utt\":0,\"b16k\":0,\"upto16k\":16000,\"text\":\"ok\"}\n"
+                "send {\"type\":\"progress\",\"jobId\":1,\"done16k\":200000,\"decodeMsTotal\":10}\n");
+            const auto diagnostics = runnerProgressDiagnostics(&f.runner);
+            LiveConfig config; config.partialIntervalMs = 0; f.runner.setLiveConfig(config);
+            f.runner.submit(1, f.video, f.wav, makeStreamRequest(), {}, true);
+            f.runner.notifyCommitted(1, 16000);
+            QTRY_COMPARE_WITH_TIMEOUT(diagnostics->streamN.load(), uint64_t(1), 5000);
+            // 5 s ahead of streamUpto, still inside 600 ms grace period.
+            f.runner.notifyCommitted(1, 96000);
+            QTest::qWait(250);
+            QCOMPARE(diagnostics->streamLagMaxSec.load(), 0.0);
+            // Pause before grace expires; wait past grace while paused.
+            f.runner.notifySplice(1, 96000);
+            QTest::qWait(500);
+            QCOMPARE(diagnostics->streamLagMaxSec.load(), 0.0);
+            // Resume resets origin and grace period.
+            f.runner.notifyCommitted(1, 100000);
+            QTest::qWait(250);
+            QCOMPARE(diagnostics->streamLagMaxSec.load(), 0.0);
+        }
+        // Part 2: streamLagMaxSec stays 0 at L1 even with large committed-streamUpto gap.
+        {
+            Fixture f; // init() scale 0.02: poll 20 ms, grace 60 ms, l0l1RtfHoldMs 200 ms
+            f.factory.script = replayNamed("stream-lag-l1",
+                "expect hello\nsend {\"type\":\"hello\",\"protocol\":2,\"backends\":[\"cpu\"],\"features\":[\"stream\"]}\n"
+                "hb 50\nexpect load\nsend {\"type\":\"loaded\",\"backend\":\"cpu\",\"loadMs\":0,\"streamLoadMs\":0}\nexpect open\n"
+                "send {\"type\":\"stream\",\"jobId\":1,\"utt\":0,\"b16k\":0,\"upto16k\":16000,\"text\":\"ok\"}\n"
+                "send {\"type\":\"final\",\"jobId\":1,\"id\":0,\"b16k\":0,\"e16k\":16000,\"text\":\"hi\",\"decodeMs\":700}\n");
+            const auto diagnostics = runnerProgressDiagnostics(&f.runner);
+            LiveConfig config; config.partialIntervalMs = 0; f.runner.setLiveConfig(config);
+            f.runner.submit(1, f.video, f.wav, makeStreamRequest(), {}, true);
+            f.runner.notifyCommitted(1, 16000);
+            QTRY_VERIFY_WITH_TIMEOUT(f.hasLevel(1), 5000);
+            QCOMPARE(diagnostics->streamLagMaxSec.load(), 0.0);
+            // Now at L1 while stream is still active/not disabled: large gap must not record streamLag.
+            f.runner.notifyCommitted(1, 160000);
+            QTest::qWait(200);
+            QCOMPARE(diagnostics->streamLagMaxSec.load(), 0.0);
+            QCOMPARE(diagnostics->streamKills.load(), uint64_t(0));
+            QCOMPARE(detail::runnerStreamFallbackReason(&f.runner, 1), std::string{});
+        }
     }
     void live_config() {
         Fixture f(1, 10240); LiveConfig config; config.maxSegmentMs = 320; config.revisableCues = 0; f.submit(true, config); f.finish();
@@ -648,6 +983,12 @@ private slots:
 int main(int argc, char **argv) {
     QCoreApplication app(argc, argv);
     if (app.arguments().filter("--role=").size()) {
+        QString replayScript, recordLoad;
+        for (const auto &arg : app.arguments()) {
+            if (arg.startsWith("--replay-script=")) replayScript = arg.mid(16);
+            else if (arg.startsWith("--record-load=")) recordLoad = arg.mid(14);
+        }
+        if (!replayScript.isEmpty()) return replayWithCapture(replayScript, recordLoad);
         const auto capturePath = QString::fromUtf8(qgetenv("SUBREC_D_CAPTURE_REQUEST"));
         if (!capturePath.isEmpty()) return captureRequests(capturePath);
         // Test-only relay: forwards stdin/stdout to C's unchanged scripted host.

@@ -17,6 +17,7 @@
 #include <QProcessEnvironment>
 #include <QThread>
 #include <QTimer>
+#include <QVariant>
 #include <algorithm>
 #include <map>
 #ifdef Q_OS_WIN
@@ -175,7 +176,11 @@ struct ClientState : QObject {
                     }
                 } else if (!greeted && !std::holds_alternative<proto::Error>(*msg) && !std::holds_alternative<proto::Log>(*msg)) {
                     bad(ErrorCode::HostProtocolError, "Message before hello"); break;
-                } else if (auto v = std::get_if<proto::Loaded>(&*msg)) emit q->loaded(QString::fromStdString(v->backend), QString::fromStdString(v->fallbackReason));
+                } else if (auto v = std::get_if<proto::Loaded>(&*msg)) {
+                    q->setProperty("subrecStreamFallbackReason", QString::fromStdString(v->streamFallbackReason));
+                    q->setProperty("subrecStreamLoadMs", v->streamLoadMs ? QVariant(qint64(*v->streamLoadMs)) : QVariant());
+                    emit q->loaded(QString::fromStdString(v->backend), QString::fromStdString(v->fallbackReason));
+                }
                 else if (auto v = std::get_if<proto::PartialMsg>(&*msg)) emit q->partialReady(v->seg);
                 else if (auto v = std::get_if<proto::FinalMsg>(&*msg)) emit q->finalReady(v->seg);
                 else if (auto v = std::get_if<proto::Heartbeat>(&*msg)) emit q->heartbeat(v->seq, v->rssMB);
@@ -207,6 +212,8 @@ void AsrHostClient::start(bool lowPriority) {
     auto s = state(this);
     if (isRunning()) return;
     s->input.clear(); s->invalid = s->greeted = false; s->features.clear();
+    setProperty("subrecStreamFallbackReason", QVariant());
+    setProperty("subrecStreamLoadMs", QVariant());
     s->protocolWindow.start(); s->messageCounts.clear(); s->diagnosticPid = 0; s->appendJob = s->finishJob = 0;
     s->appendWatermark = s->finishWatermark = -1; s->lastWrite = s->peakQueued = 0;
     s->writeAnomalies = 0; s->queueHigh = s->writeShort = s->sendSkipped = false;
