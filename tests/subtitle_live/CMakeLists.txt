@@ -63,6 +63,15 @@ foreach(case IN ITEMS absent_matches_legacy threshold_hold no_value_resets prior
     add_test(NAME subtitle_w_stream_lag_${case} COMMAND subtitle_w_stream_lag_tests ${case})
     set_tests_properties(subtitle_w_stream_lag_${case} PROPERTIES TIMEOUT 10 LABELS "subtitle;live;W")
 endforeach()
+# T20 (W): streamLag hysteresis (120 s recovery, 30 s probation with 5 s hold, L1 lock at count >= 2).
+add_executable(subtitle_w_stream_hysteresis_tests w_stream_hysteresis.cpp)
+target_link_libraries(subtitle_w_stream_hysteresis_tests PRIVATE subtitle_live)
+foreach(case IN ITEMS first_degrade recover_needs_120s probation_5s probation_expires
+        second_degrade_locks_l1 other_reason_not_counted nullopt_no_timing
+        force_level_keeps_count instances_isolated oscillation_10min)
+    add_test(NAME subtitle_w_stream_hysteresis_${case} COMMAND subtitle_w_stream_hysteresis_tests ${case})
+    set_tests_properties(subtitle_w_stream_hysteresis_${case} PROPERTIES TIMEOUT 10 LABELS "subtitle;live;W")
+endforeach()
 
 add_executable(subtitle_rec_health_tests w_rec_health.cpp)
 add_executable(subtitle_rec_replay_tests w_rec_replay.cpp)
