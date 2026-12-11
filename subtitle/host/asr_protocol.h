@@ -62,6 +62,8 @@ struct Hello {                     // 双向同名：主→子带 protocol/role�
     std::vector<std::string> backends;   // 子→主：如 {"cpu"}、{"cpu","vulkan"}
     struct Gpu { std::string name; int vramMB = 0; std::string api; };
     std::vector<Gpu> gpus;         // 子→主（M2）
+    // ---- T14 追加（A1）----
+    std::vector<std::string> features;   // 子→主：宿主能力，如 {"stream"}；空 = 旧宿主 / 无扩展能力（不编码）
 };
 
 struct Load {
@@ -102,7 +104,10 @@ struct Refine {                    // M2，仅 role=refine 接受
 
 // ================= 子进程 → 主进程 =================
 
-struct Loaded { std::string backend; int64_t loadMs = 0; std::string fallbackReason; };
+struct Loaded { std::string backend; int64_t loadMs = 0; std::string fallbackReason;
+                // ---- T14 追加（A2）：两者都缺省 = 未请求流式或旧宿主 ----
+                std::optional<int64_t> streamLoadMs;   // 有值 = 流式模型加载成功及其耗时（0 也是有效值）
+                std::string streamFallbackReason; };   // 非空 = 请求了流式但不可用（定稿照常），值为原因短标识
 struct Heartbeat { int64_t seq = 0; std::string state; int rssMB = 0; };   // state: idle|loading|decoding|paused
 struct Busy { JobId jobId = 0; std::string kind; int64_t b16k = 0, e16k = 0; };  // kind: partial|final|refine
 struct PartialMsg { PartialSegment seg; };                                // 字段见 ipc-protocol.md
@@ -112,10 +117,13 @@ struct Done { JobId jobId = 0; };
 struct Cancelled { JobId jobId = 0; };
 struct Error { JobId jobId = 0; int code = 0; std::string message; };     // jobId = 0：宿主级错误
 struct Log { std::string level; std::string text; };
+// ---- T14 追加（A3）：type "stream"，流式显示通道（字段见 ipc-protocol.md §4 与 §4.1）----
+struct StreamMsg { StreamUpdate seg; };                                   // fault 随 seg.fault 透传
 
 using Message = std::variant<Hello, Load, Open, Append, Splice, SetLevel, Pause, Resume, Finish, Cancel, Quit,
                              Refine, Loaded, Heartbeat, Busy, PartialMsg, FinalMsg, Progress, Done, Cancelled,
-                             Error, Log>;
+                             Error, Log,
+                             StreamMsg>;   // T14 追加（A3）：只在末尾追加，已有备选的顺序与 index 不变
 
 // JSON 中 "type" 字段的取值（与 Message 的备选类型一一对应）。
 const char *typeName(const Message &) noexcept;

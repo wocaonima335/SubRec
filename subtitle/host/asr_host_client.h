@@ -63,6 +63,11 @@ public:
     void setPriority(bool belowNormal);              // SetPriorityClass：录制中 BELOW_NORMAL，无录制 NORMAL
     bool assignJobObject(const subtitle::JobLimits &);   // 启动后立即调用；非 Windows 返回 false
 
+    // ---- T14 追加（A7）----
+    // 最近一次 hello 回复的 features（如 {"stream"}）；在发出 ready 之前填好，每次 start 清空。
+    // Runner 在 ready 回调里读取，只有含 "stream" 时才在 load.request 里带 stream（旧宿主 → 空）。
+    QStringList hostFeatures() const;
+
 signals:
     void ready(QStringList backends);
     void loaded(QString backend, QString fallbackReason);
@@ -74,6 +79,8 @@ signals:
     void failed(subtitle::JobId jobId, int errorCode, QString message);   // jobId=0 表示宿主级错误
     void hostLog(QString level, QString text);     // 子进程 log 消息
     void exited(int exitCode, bool crashed);       // 上版 crashed() 合并到这里
+    // ---- T14 追加（A7）----
+    void streamReady(subtitle::StreamUpdate);      // 子进程 stream 消息；fault 非空 = 流式线程失败（只发一次）
 
 private:
     QString m_exePath;

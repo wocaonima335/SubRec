@@ -15,6 +15,7 @@ Q_DECLARE_METATYPE(subtitle::EngineRequest)
 Q_DECLARE_METATYPE(subtitle::CueConfig)
 Q_DECLARE_METATYPE(subtitle::LiveConfig)
 Q_DECLARE_METATYPE(subtitle::DegradeLevel)
+Q_DECLARE_METATYPE(subtitle::StreamUpdate)      // T14 追加（G2 批准的附带追加，AsrHostClient::streamReady 载荷）
 
 namespace subtitle {
 
@@ -28,6 +29,7 @@ inline void qRegisterSubtitleMetaTypes()
     qRegisterMetaType<subtitle::CueConfig>();
     qRegisterMetaType<subtitle::LiveConfig>();
     qRegisterMetaType<subtitle::DegradeLevel>();
+    qRegisterMetaType<subtitle::StreamUpdate>();   // T14 追加
 }
 
 } // namespace subtitle

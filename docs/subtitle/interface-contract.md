@@ -1,0 +1,676 @@
+# AI 字幕：模块接口约定（原 `design-live-v2.md` §10，迁入仓库维护）
+
+状态：2026-12（T14 / WP-3.1）。本文取代仓库外 `design-live-v2.md` §10 成为 M0 接口约定的权威版本（用户批准迁入），
+此后凡 M0 头文件追加，都在同一变更里更新本文、`ipc-protocol.md` 与 `work-packages.md`。
+- 附录 A 是 `design-live-v2.md` §10 的迁入原文（2026-11-21 v2，正文未改动，仅标题降级），记录 M0 冻结时的接口草案；
+- §0–§12 是在它之上的增量：G2 追认的 rec 修复（1aef1cd）与 T14 落地的流式通道追加 A1–A9，供 T16–T21 对照实现。
+- 代码中的头文件是最终契约；本文与头文件不一致时以头文件为准，并应同时修正本文。
+
+引用约定：`O15` = 双通道设计稿 `O15-dual-channel-draft-v2.md`；`T03` = M0 追加申请正式稿 `T03-M0-header-append-draft.md`；
+`v3` = `SubRec-streaming-plan-schedule-v3.md`（均在仓库外，只作出处）。
+
+## 0. A1–A9 定稿决策表
+
+全部为**纯追加**：既有成员、签名、默认值、语义、`Message` 既有备选顺序、`kProtocolVersion = 2` 均未改动。
+新字段缺省时编码与 89902bd 逐字节一致（测试见 §2）。
+
+| # | 头文件 | 追加（定稿签名 / 字段） | 关键决策（T14 拍板） | 缺省 / 默认值 | 提供方 → 使用方 | 下游 |
+|---|---|---|---|---|---|---|
+| A1 | `subtitle/host/asr_protocol.h` `Hello` | `std::vector<std::string> features;` | 子→主；空时不编码 | 空 = 旧宿主 / 无扩展能力 | C → D | T16、T19 |
+| A2 | 同上 `Loaded` | `std::optional<int64_t> streamLoadMs;` `std::string streamFallbackReason;` | **streamLoadMs 用 `std::optional`**：区分「未请求流式」与「加载成功耗时 0 ms」；**streamFallbackReason 用 `std::string`**（空 = 无回退），与既有 `fallbackReason` 同型 | nullopt / 空；缺省不编码 | C → D | T16、T19 |
+| A3 | 同上，新 `StreamMsg`；`Message` | `struct StreamMsg { StreamUpdate seg; };` `Message` 末尾追加 `StreamMsg`（type `"stream"`） | 仿 `PartialMsg { PartialSegment seg; }`；**`fault` 放进 `StreamUpdate`**（见 A4），由 `seg.fault` 透传到 `streamReady`，不另设信号 | 必需 `jobId/utt/b16k/upto16k`；`fault` 空时不编码 | C → D | T16、T19 |
+| A4 | `subtitle/subtitle_types.h` | `struct StreamRequest`（含嵌套 `Endpoint`）；`struct StreamUpdate`；`EngineRequest::stream`（`std::optional<StreamRequest>`） | `StreamUpdate` 字段名沿用 O15（`job`、`begin16k`），**追加 `std::string fault`**；`StreamRequest` 定义在 `EngineRequest` 之前（`optional` 需完整类型） | `stream` nullopt = 不启用；`threads=1`；`endpoint` 2400/500/10000 ms | D/E → C | T16、T19、T21 |
+| A5 | 同上 `LoadSample` | `std::optional<double> streamLagSec;` | **选 `std::optional`，不用哨兵**：与 `<optional>` 对齐；0 是合法值、负数哨兵会被均值/最大值等数值计算误吃，optional 强制使用方显式判断；`RecordingHealthWindow` 的 `deque<LoadSample>` 不受影响 | nullopt =「无值」，不计时 | D（runner 填写）→ W（`DegradeController` 读取） | T19、T20 |
+| A6 | `subtitle/live/degrade_controller.h` `DegradeThresholds` | `double l0l1StreamLagSec = 3.0; int l0l1StreamLagHoldMs = 10000; int streamProbationMs = 30000; int streamRecoverHoldMs = 120000;` | **streamLag 迁移写在 `tickImpl`**，两个 `tick` 重载共用；无值时完全等于旧行为；probation / recoverHold 由 runner（T20）读取，`DegradeController` 不读 | 数值均为暂定（S1 / PC3 校准） | W → D | T20 |
+| A7 | `subtitle/host/asr_host_client.h` | 信号 `void streamReady(subtitle::StreamUpdate);` 方法 `QStringList hostFeatures() const;` | 存储放 `.cpp` 的 `ClientState`（头文件 `private:` 未标「归实现方」，不动）；`ready` 签名不变 | `hostFeatures()` 在发 `ready` 前填好，每次 `start` 清空 | D → D | T19 |
+| A8 | `subtitle/live/subtitle_merger.h` | `void onStream(const StreamUpdate &);` `uint64_t streamRevisions() const;` | 返回类型 `uint64_t`（与既有计数同型）；T14 为桩：只记录、计修订，不改显示 | 0 | H → D | T17 |
+| A9 | `subtitle/service/subtitle_diagnostics.h` | `RunnerProgressDiagnostics` 追加 4 个 `std::atomic`：`streamN`、`streamLagMaxSec`（`double`）、`streamRevisions`、`streamKills`；`ServiceDiagnostics` 追加同名 4 个普通值 + `std::string streamFallbackReason` | **字符串与原子镜像分离**：`streamFallbackReason` 只进普通值快照 `ServiceDiagnostics`，`RunnerProgressDiagnostics` 仍是纯 `std::atomic`、无锁；补 `#include <string>` | 0 / 空 | D → AutoTest | T18、T19 |
+
+附带追加（G2 批准）与追认：
+
+| # | 位置 | 内容 | 说明 |
+|---|---|---|---|
+| X1 | `subtitle/subtitle_types.h` | `#include <optional>` | A4、A5 需要 |
+| X2 | `subtitle/host/subtitle_metatypes.h` | `Q_DECLARE_METATYPE(subtitle::StreamUpdate)`；`qRegisterSubtitleMetaTypes()` 末尾追加 `qRegisterMetaType<subtitle::StreamUpdate>()` | `streamReady` 走 Queued 连接 / `QVariant` / `QSignalSpy` 时必需；按既有写法 |
+| G2 | `degrade_controller.h`、`subtitle_job_runner.h`、`subtitle_service.h`、新 `recording_health.h` | rec 误判修复 1aef1cd（本仓库 `c7f6484`）的追加 | 用户 G2 追认并入基线，见 §1.2 |
+| 注释 | `degrade_controller.h` 头注释 | 追加 streamLag 迁移规则与 1aef1cd 生产路径说明 | 只加注释行，原注释未改 |
+
+未采纳：备选 A10（`SetLevel::stream`）、A11（`HostWatchdog::onIntentionalRestart()`）按 v3 D3 不采纳，本次未追加。
+
+## 1. 审批记录与治理
+
+### 1.1 用户批准（原话）
+
+- 「批准 G0：同意 v3 计划，只做方案 C，定稿保持 SenseVoice，接受止损规则，只在本地合入」
+- 「预批冻结头文件追加字段申请 A1–A9」
+- 「批准 G2：追认 rec 修复（1aef1cd）对冻结头文件的追加并入基线」
+- 「批准 G2：一并批准 subtitle_types.h 补 <optional> 和 subtitle_metatypes.h 补 StreamUpdate 元类型声明」
+- 「批准把 design-live-v2.md §10 接口约定迁进仓库 docs/subtitle/ 维护」
+
+O15 §6.5 第 2 步建议的「提供方 / 使用方逐项签字」未见记录；以上用户批准作为本次合入依据（T03 §1.0 已提示）。
+
+### 1.2 rec 误判修复 1aef1cd：G2 追认并入基线
+
+1aef1cd（`ai-subtitle-rec-false-positive` 分支）在本仓库历史中的等价提交为 `c7f6484`（`git patch-id` 相同，T03 §2.0），
+已在 T14 基线 89902bd 之内。追认范围（全部纯追加，既有成员未改）：
+
+| 头文件 | 追加 | 契约要点 |
+|---|---|---|
+| `subtitle/live/degrade_controller.h` | 前置声明 `struct RecordingHealthDecision;`；公共重载 `tick(const LoadSample &, const RecordingHealthDecision &)`；私有 `tickImpl(const LoadSample &, const RecordingHealthDecision *)` | 原 `tick(const LoadSample &)` 契约不变（内部 `tickImpl(s, nullptr)`，rec 仍按原始计数判定）；新重载的 rec 判定取 `RecordingHealthDecision::unhealthy`。Runner 有录制证据时走新重载（生产路径） |
+| `subtitle/service/subtitle_job_runner.h` | `void onHealthSample(subtitle::RecorderHealth, const subtitle::RecordingEvidence &);`（普通 public，不是槽） | 原槽 `onHealthSample(RecorderHealth)` 不变；取成员函数地址会二义，现有代码无此用法 |
+| `subtitle/service/subtitle_service.h` | `void onRecorderHealth(const subtitle::RecorderHealth &, const subtitle::RecordingEvidence &);` | 原单参数版本不变；`main.cpp` 生产调用点已用新重载 |
+| `subtitle/live/recording_health.h`（新） | `RecordingSlot`、`RecordingSlotContext`、`RecordingLoss`、`RecordingEvidence`、`RecordingEvidenceCollector`、`RecordingHealthDecision`、`RecordingHealthWindow` | 不依赖 Qt/FFmpeg，进 `subtitle_header_check_pure`；被 `thread/ffvencoderthread.h`、`recorder/ffrecorder.h` 使用。两个类的 `private:` 未标「归实现方」，按 §4 规则仍属冻结面（是否补标注待用户决定，T14 未改该文件） |
+
+### 1.3 §10 迁移
+
+- 来源：`/workspace/claude-run/work/ai-subtitle-research/design-live-v2.md`（151543 字节，md5 `68c1b88b…`，不在任何 git 仓库）
+  第 554–892 行「## 10. 模块划分与接口约定」全文，收为本文附录 A（标题降两级，正文逐字相同）。§10 以外的章节仍留在仓库外。
+- 仓库内既有引用（头文件注释中的「design-live-v2.md §10.x」）不改：它们指的是附录 A 的对应小节。
+- 此后 `work-packages.md` §4「同步 `design-live-v2.md` §10」即指同步本文。
+
+### 1.4 变更规则（沿用 `work-packages.md` §4，不变）
+
+- M0 头文件只追加不修改；追加需双方同意（或用户批准），并在同一变更里同步本文、`ipc-protocol.md`、`work-packages.md`。
+- 协议字段追加须配 `tests/asr_host` 协议用例：新字段缺省时与旧消息逐字节一致；旧解码器忽略未知字段 / 未知 type。
+- 标「私有成员归实现方，可自由调整」的 `private:` 段不受约束（T14 在 `DegradeController`、`SubtitleMerger` 的这类私有段加了成员）。
+
+## 2. 兼容性约定与验证
+
+| 约定 | 实现 | 测试（ctest 名） |
+|---|---|---|
+| 新字段缺省时编码与旧消息逐字节一致 | `features` 空、`streamLoadMs` nullopt、`streamFallbackReason` 空、`request.stream` nullopt、`fault` 空时一律不编码；新字段一律追加在对象末尾 | `proto_stream_default_fields_byte_identical`（硬编码 89902bd 生成的期望字节）、`proto_stream_all_old_messages_byte_identical`（22 种既有消息经旧实现解码再编码逐字节相同） |
+| 旧解码器忽略新字段 | 旧实现本来就忽略未知键 | `proto_stream_legacy_decoder_ignores_new_fields`（旧实现解码新宿主的 `hello`/`loaded`、新主进程的 `load`） |
+| 旧解码器忽略新 type | 旧实现对 `stream` 返回 `NotSupported`，`AsrHostClient` 记日志后忽略 | `proto_stream_legacy_decoder_ignores_stream_type` |
+| 新解码器忽略未知字段、旧消息取缺省 | 新字段先按键查找，键缺失时不触碰 `Status` | `proto_stream_new_decoder_ignores_unknown_fields` |
+| 必需字段 / 类型错误 → `HostProtocolError` | 同既有规则 | `proto_stream_decode_errors` |
+| `Message` 既有备选顺序不变 | `StreamMsg` 追加在末尾（index 22） | `proto_stream_all_old_messages_byte_identical` |
+| `DegradeController` 在 `streamLagSec` 缺省时与旧实现逐 tick 一致（两个入口） | streamLag 条件无值时恒为假 | `subtitle_w_stream_lag_absent_matches_legacy` |
+
+「旧实现」= `tests/asr_host/legacy/asr_protocol_89902bd.*`、`tests/subtitle_live/legacy/degrade_controller_89902bd.*`：
+89902bd 原文，仅改命名空间，作测试夹具，不得修改、不得被产品代码引用。
+
+## 3. A4：`StreamRequest`、`StreamUpdate`、`EngineRequest::stream`（`subtitle/subtitle_types.h`）
+
+```cpp
+namespace subtitle {
+// 先于 EngineRequest 定义（std::optional 需要完整类型）
+struct StreamRequest {
+    std::string engineId;                   // "sherpa-onnx" | "fake"
+    std::string modelId;
+    std::filesystem::path modelDir;
+    std::string kind;                       // "zipformer2-ctc" | "transducer" | "paraformer"
+    int threads = 1;
+    struct Endpoint {                       // sherpa-onnx OnlineRecognizer 端点规则（毫秒）
+        int rule1SilenceMs = 2400;          // 尚无文字时的尾随静音
+        int rule2SilenceMs = 500;           // 已有文字后的尾随静音；初值 max(500, LiveConfig::endpointSilenceMs)
+        int rule3MaxMs = 10000;             // 单句最长；初值 LiveConfig::maxSegmentMs
+    };
+    Endpoint endpoint;
+};
+struct EngineRequest {
+    /* 既有 8 个字段不变 */
+    std::optional<StreamRequest> stream;    // 缺省 = 不启用流式通道
+};
+struct StreamUpdate {                       // proto::StreamMsg::seg；AsrHostClient::streamReady 的载荷
+    JobId job = 0;
+    int64_t utt = 0;
+    int64_t begin16k = 0, upto16k = 0;      // 本句起点 / 已识别到的位置（半开）
+    std::string text;                       // UTF-8，本句累计全文
+    std::vector<Word> tokens;               // 绝对毫秒；引擎不给时间戳时为空（prob 不传，= -1）
+    bool endpoint = false;                  // 本句结束；下一条 utt + 1
+    float decodeMs = 0.f;                   // 流式解码耗时（诊断用，不进 RTF）
+    std::string fault;                      // 非空 = 流式线程进程内失败（只发一次）
+};
+}
+```
+
+约定：
+- `StreamRequest` 的结构体默认值只是兜底；`ModelManager::engineRequestFor`（E，T21）与 QSettings 读取处（`asr/streamModelId`、
+  `asr/streamEndpointSilenceMs`）负责填写实际值（O15 §5.6 d-14）。`kind` 不在协议层校验，宿主不认识 → `loaded.streamFallbackReason`。
+- 主进程只在 `AsrHostClient::hostFeatures()` 含 `"stream"`、本 Job 未置 `streamDisabled`、语言为 `zh`、流式模型可用（许可已接受、未 stale）
+  时才设置 `EngineRequest::stream`；否则保持 nullopt（基线）。这些判断归 D / E（T19、T21），T14 未实现。
+- `StreamUpdate` 不进入 runner 的 `segmentIds`（不占 SegId），不进 SRT。`utt` 只在同一宿主进程内有意义；
+  主进程以自己维护的进程代数 `hostGen`（T19，runner 私有）+ `utt` 区分，旧进程残留的 `stream` 丢弃。
+- `StreamUpdate` 已登记元类型（X2），可走 Queued 连接；`AsrHostClient` 与 runner 同线程，现为直连。
+
+## 4. A1–A3：协议（`subtitle/host/asr_protocol.h`，protocol 仍为 2）
+
+```cpp
+namespace subtitle::proto {
+struct Hello  { /* 既有 6 个成员不变 */ std::vector<std::string> features; };            // A1
+struct Loaded { std::string backend; int64_t loadMs = 0; std::string fallbackReason;     // 既有
+                std::optional<int64_t> streamLoadMs; std::string streamFallbackReason; }; // A2
+struct StreamMsg { StreamUpdate seg; };                                                   // A3
+using Message = std::variant</* 既有 22 个备选，顺序不变 */ ..., Log, StreamMsg>;
+}
+```
+
+| 消息 | 方向 | 新字段 | 编码规则 | 解码规则 |
+|---|---|---|---|---|
+| `hello` | 子→主 | `features`: string[] | 非空才编码，追加在末尾 | 可选；非数组或元素非字符串 → 703 |
+| `load.request` | 主→子 | `stream`: object（见下） | `request.stream` 有值才编码，追加在 `initialPrompt` 之后 | 可选；非对象 → 703；`stream.engineId` 必需，其余缺省取默认值，未知键忽略 |
+| `loaded` | 子→主 | `streamLoadMs`: int；`streamFallbackReason`: string | 分别在有值 / 非空时编码 | 均可选；类型错误 → 703 |
+| `stream` | 子→主 | 新 type | 见 `ipc-protocol.md` §4.1；`tokens` 总是编码（可为 `[]`），`fault` 非空才编码 | 必需 `jobId`、`utt`、`b16k`、`upto16k`；`role=refine` 不接受 |
+
+示例（由当前编码器生成，逐字节）：
+
+```
+{"type":"hello","protocol":2,"version":"1.0.0","backends":["cpu"],"features":["stream"]}
+{"type":"load","request":{"engineId":"sherpa-onnx","modelId":"sense-voice","language":"zh","threads":1,"backend":"auto","vad":{"threshold":0.5,"minSpeechMs":250,"minSilenceMs":500,"speechPadMs":150,"maxSegmentMs":15000},"initialPrompt":"","stream":{"engineId":"sherpa-onnx","modelId":"streaming-zipformer-ctc-zh-int8","modelDir":"C:/Models/stream-ctc","kind":"zipformer2-ctc","threads":1,"endpoint":{"rule1SilenceMs":2400,"rule2SilenceMs":500,"rule3MaxMs":10000}}},"live":{"partialIntervalMs":1000,"maxSegmentMs":10000,"endpointSilenceMs":500,"appendThrottleMs":200,"partFlushIntervalMs":10000,"threadsWhileRecording":1,"agreementN":2,"confirmGuardMs":300,"writeConfirmedToPart":false,"provisionalMinSegmentMs":3000,"revisableCues":2}}
+{"type":"loaded","backend":"cpu","loadMs":2300,"streamLoadMs":850}
+{"type":"loaded","backend":"cpu","loadMs":2300,"streamFallbackReason":"load"}
+{"type":"stream","jobId":7,"utt":0,"b16k":32000,"upto16k":48000,"text":"今天","tokens":[{"t":"今","b":2010,"e":2200},{"t":"天","b":2200,"e":2400}],"endpoint":false,"decodeMs":3.5}
+{"type":"stream","jobId":7,"utt":0,"b16k":32000,"upto16k":64000,"text":"今天天气","tokens":[],"endpoint":true,"decodeMs":4}
+{"type":"stream","jobId":7,"utt":1,"b16k":64000,"upto16k":64000,"text":"","tokens":[],"endpoint":false,"decodeMs":0,"fault":"engine exception"}
+```
+
+`loaded` 新字段的三态（T16 产出、T19 消费）：
+
+| `load` 带 `stream`？ | 宿主结果 | `loaded` | 主进程处理 |
+|---|---|---|---|
+| 否 | — | 两者缺省 | 基线（F1–F5） |
+| 是 | 加载成功 | `streamLoadMs` 有值（可为 0），`streamFallbackReason` 空 | 流式启用 |
+| 是 | 加载失败或不支持（未知 `kind`、模型缺失等） | `streamLoadMs` 缺省，`streamFallbackReason` 非空 | 置 `streamDisabled`，基线（F6） |
+| 是，但宿主是旧版 | 旧宿主忽略 `stream` | 两者缺省 | 不应发生：主进程只对 `features` 含 `"stream"` 的宿主带 `stream`；若发生，按基线处理 |
+
+`streamFallbackReason` 取值为英文短标识，T16 定稿时在本表补充；建议：`load`（模型加载失败）、`kind`（不支持的 kind）、
+`missing`（模型文件缺失）、`oom`。主进程侧的诊断原因（A9）另有 `license`、`stale`、`fault`、`kill`（见 §9）。
+
+`setLevel` 不追加字段；`partialIntervalMs` 在宿主 `streamActive` 时兼作流式开关（O15 §4.2 d-1，宿主内部语义，T16 实现）。
+
+## 5. A5：`LoadSample::streamLagSec`（`subtitle/subtitle_types.h`）
+
+```cpp
+struct LoadSample { /* 既有 6 个字段不变 */ std::optional<double> streamLagSec; };
+```
+
+- 定义：`(committed16k − 最近一次 stream.upto16k) / 16000`，单位秒。
+- **有值的条件**（全部成立，O15 §5.2 d-4）：本 Job 未置 `streamDisabled`；宿主 `features` 含 `stream` 且 `loaded` 未带
+  `streamFallbackReason`；当前级别 L0；未暂停；不在 finishing；宿主已 `open`。任一不成立 → `nullopt`（不是 0，不累加）。
+- 起点与宽限：每次 `open`（含重启 / 重载）、`resume`、L1→L0 恢复时，「最近一次 upto16k」重置为 `max(当前值, committed − 2 s)`，
+  并有 3 s 宽限期（暂定），宽限期内给 `nullopt`。只接受当前 `hostGen` 的 `stream`。
+- 填写方：runner（T19）。T14 的 runner 从不填写，所以生产路径上始终是 `nullopt`，降级行为与基线完全相同。
+
+## 6. A6：`DegradeThresholds` 流式阈值与 `DegradeController` 约束（`subtitle/live/degrade_controller.h`）
+
+```cpp
+struct DegradeThresholds {
+    /* 既有阈值名称与数值不变 */
+    double l0l1StreamLagSec = 3.0;  int l0l1StreamLagHoldMs = 10000;   // DegradeController 读取
+    int streamProbationMs = 30000;          // 第 1 次 streamLag 降级恢复 L0 后的观察期（Runner 读取）
+    int streamRecoverHoldMs = 120000;       // 第 1 次 streamLag 降级后 L1→L0 需持续的时长（Runner 读取）
+};
+```
+
+`DegradeController` 的 streamLag 规则（T14 已实现于 `degrade_controller.cpp` 的 `tickImpl`）：
+
+1. **两个入口一致**：`tick(const LoadSample &)` 与 `tick(const LoadSample &, const RecordingHealthDecision &)` 都经 `tickImpl`，
+   streamLag 逻辑只此一处（1aef1cd 之后生产路径走带 decision 的重载，写在别处会被绕过）。
+2. **只在 L0 生效**：`streamLagSec` 有值且 `> l0l1StreamLagSec` 持续 `l0l1StreamLagHoldMs` → L1，reason `"streamLag"`。
+   L1 / L2 下忽略（不升 L2，也不阻止或延长既有的 L1→L0 恢复——那是 runner 的职责，见第 5 条）。
+3. **无值不计时**：`nullopt` 或 `≤` 阈值都会清零该计时（与既有 `sustained` 语义一致：条件中断即重来）；值恢复后从头计。
+4. **优先级**：同一 tick 中既有原因（`lag` / `rtf` / `sysCpu`）先判，`streamLag` 最后；rec → L3、L2 下 `lagL2` → L3 仍最先。
+   遵守 10 s 最小迁移间隔；任何迁移（含 `forceLevel`）都清零 streamLag 计时。
+5. **缺省时完全不变**：`streamLagSec` 恒为 `nullopt`（或从不超过阈值）时，两个入口的每次输出、`level()`、`reason()` 与 89902bd
+   逐 tick 相同（`subtitle_w_stream_lag_absent_matches_legacy`，5 个随机种子 × 2 种模式 × 2 个入口 × 12000 tick）。
+6. **runner 侧（T20，O15 §5.4 d-3）**：`streamLagDegrades` 计数（只计 reason 为 `streamLag` 的进入 L1）；第 1 次后 L1→L0 需额外
+   持续 `streamRecoverHoldMs`，恢复后 `streamProbationMs` 观察期内 streamLag `> 3 s` 持续 5 s（暂定，**该 5 s 没有对应阈值字段**，
+   T20 若要可调需另提 M0 追加或用 `.cpp` 常量）即回 L1 并计第 2 次；≥ 2 次停在 L1。阻止 / 延长恢复用既有 `forceLevel`
+   或「不把恢复结果交给 `level()`」实现，`DegradeController` 不读 `streamProbationMs` / `streamRecoverHoldMs`。
+7. reason 新增短标识 `streamLag`。头注释说「中文文案由 SubtitleService 映射」，但 89902bd 代码中未见映射表
+   （`degradeReason` 原样透出到 UI 提示）；若界面需要 `streamLag` 的文案，由 F / D 补。
+
+单测：`subtitle_w_stream_lag_{absent_matches_legacy, threshold_hold, no_value_resets, priority, min_interval, l0_only,
+rec_precedes, entries_equivalent}`，除 `entries_equivalent` 外每例都分别经两个入口运行。
+
+## 7. A7：`AsrHostClient`（`subtitle/host/asr_host_client.h`）
+
+```cpp
+class AsrHostClient : public QObject {
+public:
+    QStringList hostFeatures() const;              // 最近一次 hello 回复的 features
+signals:
+    void streamReady(subtitle::StreamUpdate);      // 子进程 stream 消息；fault 非空 = 流式线程失败（只发一次）
+};
+```
+
+- `hostFeatures()`：收到 hello 后、发出 `ready` **之前**填好，所以 runner 在 `ready` 回调里读到的是本进程的值；每次 `start()` 清空；
+  进程退出后保留到下一次 `start()`。旧宿主（无 `features`）→ 空列表。存储在 `.cpp` 的 `ClientState`。
+- `streamReady`：每条成功解码的 `stream` 消息发一次，`fault` 原样在 `StreamUpdate::fault` 里；hello 之前收到 → 与其他消息一样按
+  `HostProtocolError` 处理。客户端不过滤 `jobId`、不维护进程代数（由 runner 做）。`stream` 计入 `[SubDiag:client] summary`
+  的 `rx.stream` 计数，不逐条打日志（与 `partial` 同为高频类型）。
+- 线程：与既有信号相同（runner 线程，直连）。
+- 单测：`subtitle_d_host_stream_ready`、`subtitle_d_host_features_old_host`（fake 宿主脚本回放）。
+
+## 8. A8：`SubtitleMerger::onStream` / `streamRevisions()`（`subtitle/live/subtitle_merger.h`）
+
+```cpp
+void onStream(const StreamUpdate &);   // 不经过 LocalAgreement
+uint64_t streamRevisions() const;      // 本 Job 内流式句被非前缀改写的次数
+```
+
+T14 桩（当前行为，`subtitle_merger.cpp`）：
+- 只记录最近一条更新（私有 `m_stream`），**不改 `current()`、不碰 `SubtitleDocument`**；`fault` 非空的更新忽略。
+- 修订计数：同一 `job` 同一 `utt`，新 `text` 不以旧 `text` 为前缀（改写或变短）→ `+1`；相同文本（保活）或前缀扩展不计；
+  新 `utt` 不计。`onHostRestarted()`（`onSplice()` 经它）清空记录，因为新进程的 `utt` 从 0 重来。
+- 单测：`subtitle_h_stream_revisions`、`subtitle_h_stream_display_unchanged`。
+
+T17 必须实现的显示规则（O15 §5.5，签名不变）：
+1. 实色 / 浅色：`tokens` 中 `endMs ≤ upto16k / 16 − confirmGuardMs` 的部分实色，其余浅色；无 tokens 时只把最后 1 个字作浅色。
+2. 句内只追加；违反时直接用新文本替换并计 `streamRevisions`（计数口径与桩一致，可沿用）。
+3. 句尾：`endpoint = true` 后保留该句显示，直到下一句 `utt` 有文字，或与它时间重叠的 final 到达；final 接管后显示 3 s（R2 的 `m_displayUntilMs`）。
+4. `onStream` 写 `m_display` 时 `ConfirmedPrefix.id = -1`（哨兵）；`onFinal` 分两支：显示来自 SenseVoice（id ≥ 0）→ 原 R2 规则；
+   来自流式 → 仅当 final 区间与流式句区间重叠且该句已 `endpoint` 或被更新 `utt` 取代前才接管；下一句已有文字时旧 final 不抢回。
+5. `onSplice` / `onHostRestarted` / `onLevelChanged(L1 及以上)` 清空流式显示（既有方法「清除当前句显示」语义的扩展，签名不变）。
+6. 流式模式下 `LocalAgreement` 与 `writeConfirmedToPart` 不参与。R2 既有用例 `subtitle_h_display_*` 必须仍通过；
+   新增「流式句 + 重叠 final 替换」「下一句已开始时旧 final 不抢回」「不重叠的 final 不抢流式显示」三例。
+
+## 9. A9：诊断字段（`subtitle/service/subtitle_diagnostics.h`）
+
+```cpp
+struct RunnerProgressDiagnostics {          // 纯 std::atomic 镜像，任何线程可无锁读取
+    std::atomic<uint64_t> job{0};  std::atomic<int64_t> lastProgressUtcMs{0};   // 既有
+    std::atomic<uint64_t> streamN{0};           // runner 接受的 stream 消息数（当前 Job）
+    std::atomic<double>   streamLagMaxSec{0};   // streamLagSec 有值期间的最大值
+    std::atomic<uint64_t> streamRevisions{0};   // SubtitleMerger::streamRevisions() 的镜像
+    std::atomic<uint64_t> streamKills{0};       // 为关流式而主动重启宿主的次数（每 Job ≤ 1）
+};
+struct ServiceDiagnostics {                 // GUI 线程的普通值快照（serviceDiagnostics()）
+    int64_t committed16k, written16k, sampledUtcMs, lastProgressUtcMs;          // 既有
+    uint64_t streamN = 0; double streamLagMaxSec = 0; uint64_t streamRevisions = 0; uint64_t streamKills = 0;
+    std::string streamFallbackReason;           // 空 = 无回退
+};
+```
+
+| 字段 | 生产者 | T14 现状 | 待实现 |
+|---|---|---|---|
+| `streamN` | runner `streamReady` 回调（当前 Job 的消息） | 已计数 | T19 加 `hostGen` 过滤后保持同一口径 |
+| `streamRevisions` | runner 在每次 `onStream` 后镜像 merger 计数 | 已镜像 | — |
+| `streamLagMaxSec` | runner 计算 `streamLagSec` 时取最大 | 恒 0 | T19 |
+| `streamKills` | runner 流式卡死重启（F8） | 恒 0 | T19 |
+| `streamFallbackReason` | GUI 侧（F4 `license`、F5 `stale`）与 runner 侧（F6 `loaded.streamFallbackReason` 原值、F7 `fault`、F8 `kill`、F10 `oom`） | 无生产者，恒空 | T19 / T21：字符串跨线程时经 queued 信号或 service 状态对象传到 GUI 线程，**不得**放进 `RunnerProgressDiagnostics` |
+
+- 四个数值在 runner 激活新 Job 时（`next()`）清零；`serviceDiagnostics()` 只在 `RunnerProgressDiagnostics::job` 等于当前 Job 时
+  拷贝它们（与既有 `lastProgressUtcMs` 同一条件）。
+- AutoTest（T18）从 `serviceDiagnostics()` 读取并输出 `streamN`、`streamLagMaxSec`（v3 写作 streamLagMax，以本字段名为准）、
+  `streamRevisions`、`streamFallbackReason`、`streamKills`。
+- 单测：`subtitle_d_service_stream_stub_forwarding`（runner 计数 / 镜像）。
+
+## 10. T14 在 runner 中的桩接线（`subtitle_job_runner.cpp`，T19 替换）
+
+```
+AsrHostClient::streamReady(u)
+  └─ 非当前 Job → 丢弃
+     fault 非空 → 记一行 [SubDiag:stream] fault（不置 streamDisabled）
+     streamN += 1 → merger.onStream(u) → 镜像 streamRevisions → display(j)（桩不改显示，故无变化）
+```
+
+T14 **没有**做的（属 T19）：`ready` 里按 `hostFeatures()` 决定是否带 `request.stream`；`hostGen`；`streamDisabled`（Job 级，跨重启保留）；
+`streamLagSec` 计算与 `LoadSample` 填写；fault / `streamFallbackReason` / OOM / 崩溃时置 `streamDisabled`；流式卡死经 `launch()`
+重启且不计预算；流式启用时 RTF 只算定稿、回退时清零 `partialDecodeMs`。T14 也没有在 `tools/asr_host/src/` 新建任何流式引擎
+（`IStreamEngine` 由 T15 提供）。
+
+## 11. 下游任务对照（v3 WBS）
+
+| 任务 | 包 / 负责 | 使用的追加 | 必须遵守的约定（本文节号） | 验收要点 |
+|---|---|---|---|---|
+| T16 C2 宿主流式线程 | C / Codex | A1、A2、A3、A4（读 `request.stream`） | hello 带 `features:["stream"]`（§4）；`loaded` 三态（§4）；`stream` 字段、必需项、累计 `text`、1 s 保活、200 ms 节流、`fault` 只发一次（`ipc-protocol.md` §4.1）；`setLevel` 分流（O15 §4.2） | `load` 不带 `stream` 时与基线逐条一致；`proto_stream_*` 不得回归 |
+| T17 H `onStream` | H / Codex | A8 | §8 第 1–6 条；签名不变 | R2 用例仍通过 + 3 个共存用例；`subtitle_h_stream_*` 按新行为更新 |
+| T18 AutoTest 诊断 | G / Codex | A9 | §9；只读 `serviceDiagnostics()` | 不影响 `SUBREC_AUTOTEST_UI=new` |
+| T19 D runner / client | D / ZCode | A1–A4、A7、A9（生产者） | §3 带 `stream` 的条件；§5 `streamLagSec` 定义域；§7；§9 字符串分离；§10 待办 | `features` 缺失 → 基线；d-5、d-6 用例 |
+| T20 W 降级 | W / ZCode | A5、A6 | §6 第 1–6 条（`tickImpl` 已实现 L0→L1，T20 做 runner 侧迟滞） | 振荡用例：10 min 内 L0↔L1 ≤ 2 次，第 2 次后停 L1；`subtitle_w_stream_lag_*` 不得回归 |
+| T21 E/F 模型与设置 | E、F / Codex | A4 `StreamRequest` | §3：结构体默认值只是兜底，`engineRequestFor` 填实际值；许可 / stale → 不带 `stream` | 缺文件 / 大小不符 / 许可未接受 → 不带 `stream` |
+
+## 12. 待定事项（不阻塞 T14 合入）
+
+1. `streamFallbackReason` 的取值集合由 T16（宿主侧）与 T19（主进程侧）定稿后补进 §4 / §9。
+2. probation 内「streamLag > 3 s 持续 5 s」没有阈值字段（§6 第 6 条），T20 决定用 `.cpp` 常量还是另提追加。
+3. `recording_health.h` 两个类的 `private:` 是否补「归实现方，可自由调整」标注（T03 §2.7 选项 1 提到，T14 未改，待用户决定）。
+4. O15 §6.5 第 2 步「提供方 / 使用方逐项签字」未见记录，以用户批准为准（§1.1）。
+
+---
+
+## 附录 A：`design-live-v2.md` §10 迁入原文（2026-11-21 v2，第 554–892 行）
+
+> 以下为迁入时的原文，只把标题各降两级（`##` → `####`）以免与本文节号混淆，正文未改动。其中 §10.1 的结构体是设计草案，
+> 实际头文件补了零初值等（见 `subtitle_types.h` 头注释）；T14 及以后的追加不回写到本附录，以 §0–§12 与头文件为准。
+
+#### 10. 模块划分与接口约定（供 Codex / ZCode 并行开发）
+
+目录沿用上版 §11.1（`subtitle/{tap,audio,core,host,service,models}`、`tools/asr_host`、`packaging/asr`），新增 `subtitle/live/`（合并器、降级控制器、看门狗，纯 C++17 + 可注入时钟，便于测试）。以下只写签名。
+
+##### 10.1 共享类型（`subtitle/subtitle_types.h`，M0 冻结；在上版基础上增补）
+
+```cpp
+namespace subtitle {
+// ---- 上版已有：kTapSampleRate/kAsrSampleRate/kAsrSamplesPerMs、Mode、Word、Segment、Cue、
+//      CueConfig、VadConfig、Backend、EngineRequest、Status（见 design-verified.md §11.2）----
+
+using JobId = uint64_t;
+using SegId = int64_t;                      // 每个 Job 内单调递增；重启后从 resume 处继续编号
+
+struct LiveConfig {                         // 实时参数（§3.5、§6.3）
+    int partialIntervalMs = 1000;           // 0 = 关闭 partial
+    int maxSegmentMs = 10000;
+    int endpointSilenceMs = 500;
+    int appendThrottleMs = 200;
+    int partFlushIntervalMs = 10000;        // .srt.part 最长重写间隔
+    int threadsWhileRecording = 1;
+    // ---- 2026-11-21 新增（§3.6、§4.2、§4.3）----
+    int agreementN = 2;                     // LocalAgreement-n，允许 2..3
+    int confirmGuardMs = 300;               // 尾部时间护栏
+    bool writeConfirmedToPart = false;      // 确认文本是否作为临时 cue 写入 .srt.part（D25，默认关）
+    int provisionalMinSegmentMs = 3000;     // 开关打开时，句子至少持续这么久才写临时 cue
+    int revisableCues = 2;                  // 录制中句末规则可改写的最近 cue 数
+};
+
+struct PartialSegment {                     // 只用于显示，不进 SRT（临时 cue 除外，见 D25）
+    JobId job; SegId id;
+    int64_t begin16k, upto16k;              // 已识别到的位置（半开）
+    std::string text;                       // UTF-8
+    std::vector<Word> tokens;               // 2026-11-21 修订：替代 v1 的 stablePrefixChars；带 token 时间戳
+    uint32_t seq;                           // 本句内第几次 partial，用于检测漏收
+};
+
+struct ConfirmedPrefix {                    // 2026-11-21 新增：LocalAgreement 输出
+    JobId job; SegId id;
+    std::vector<Word> confirmed;            // 只增不减
+    std::string confirmedText, tentativeText;   // 显示用：实色 / 浅色
+    int64_t confirmedUpto16k;               // 最后一个确认 token 的结束样本
+    bool frozen;                            // L1 冻结
+};
+
+struct FinalSegment {                       // 幂等：(job, begin16k, end16k, pass) 唯一
+    JobId job; SegId id;
+    int64_t begin16k, end16k;
+    std::string text, language, emotion, event;   // sherpa C API 字段（fact-check §1-7）
+    std::vector<Word> words;                // token 时间戳，相对 begin16k 换算后为绝对 ms
+    bool forcedCut;                         // 由 maxSegment / splice 强制封口
+    float decodeMs;                         // 用于 RTF 统计
+    int pass = 1;                           // 2026-11-21 新增：1 = 实时 final，2 = 句级模型精修
+    std::string modelId;                    // 2026-11-21 新增：产生该结果的模型
+};
+
+struct RefineRouting {                      // 2026-11-21 新增（§4.3.3，D28）
+    bool skipMandarin = true;               // language=="zh" 且 ASCII 占比低于阈值时跳过
+    double asciiRatioThreshold = 0.30;
+    bool refineAll = false;                 // 用户选「全部句子都精修」
+    bool glossaryMissTriggers = true;       // 热词表命中但 pass-1 未输出（M2）
+};
+
+enum class SentenceState { InProgress, PartlyConfirmed, Pass1Final, Fixed, Refining, Refined,
+                           Dropped, Poisoned, UserEdited };   // §4.3.4
+
+enum class DegradeLevel : int { L0Live = 0, L1FinalOnly = 1, L2CatchUp = 2, L3Deferred = 3, L4Failed = 4 };
+
+struct RecorderHealth {                     // I9：录制侧只读快照
+    uint64_t videoTickDrops = 0;            // slotCollisions + laggedTicks
+    uint64_t videoFrames = 0;
+    uint64_t wasapiDroppedSamples = 0;
+};
+
+struct LoadSample {                         // DegradeController 的输入
+    int64_t nowMs; double lagSec; double rtfEwma; double sysCpu; double hostCpuCores;
+    RecorderHealth health;
+};
+
+// 事件总线（Runner 线程内部，及跨线程信号的载荷）
+enum class SubtitleEventKind { Partial, Final, Progress, LevelChanged, HostRestarting, HostRecovered,
+                               PoisonSkipped, JobDone, JobFailed,
+                               Confirmed, Fixed, Refined, RefineProgress, RefineInterrupted };  // 后 5 个 2026-11-21 新增
+}
+```
+
+##### 10.2 错误码（`subtitle/subtitle_error.h`，在上版 1xx–7xx 基础上只追加）
+
+| 码 | 名称 | 含义 | 处理 |
+|---|---|---|---|
+| 706 | `HostHeartbeatLost` | 5 s 无 hb | 重启 |
+| 707 | `HostDecodeTimeout` | 段级超时 | 重启；同区间第 2 次 → 毒段 |
+| 708 | `HostRestartExhausted` | 10 min 内重启 5 次 | L3 |
+| 709 | `HostOutOfMemory` | 子进程以 OOM 退出码退出 | L1 → L3 |
+| 710 | `HostCpuUnsupported` | `STATUS_ILLEGAL_INSTRUCTION` | 禁用本机字幕 |
+| 711 | `HostBlocked` | 启动失败（被安全软件拦截等） | unavailable |
+| 610 | `JobDeferred` | 进入 L3（不是错误，用于日志与状态） | — |
+| 611 | `JobPoisonSegment` | 跳过毒段 | 定稿后提示 |
+| 612 | `JobResumeFromPart` | 从 `.srt.part` 恢复 | — |
+| 322 | `GpuDeviceLost` | Vulkan 设备丢失（M2 精修） | 回退 CPU |
+| 613 | `RefineSkippedEdited` | 句子已被用户编辑，精修跳过（2026-11-21 新增） | 仅日志 |
+| 614 | `RefineInterrupted` | 精修被新录制/退出中断（2026-11-21 新增） | 记断点，稍后续跑 |
+| 615 | `RefineKeptPass1` | Whisper 结果为空或判为幻觉，保留初稿（2026-11-21 新增） | 仅日志 |
+| 712 | `RefineHostFailed` | 精修宿主实例启动/加载失败或重启耗尽（2026-11-21 新增） | 精修本次放弃，初稿保持可用 |
+
+##### 10.3 各模块接口草案
+
+**A 音频链（`subtitle/tap`、`subtitle/audio`）**——在上版基础上增补：
+
+```cpp
+class AudioTap {                                    // 上版签名不变，新增：
+public:
+    void markSplice() noexcept;                     // 暂停开始与恢复都调用（§8.2）
+    struct Block { int64_t pts48k; int samples; bool splice; const float *mono; };
+};
+class PcmSpool {                                    // 上版签名不变，新增：
+public:
+    void publish(int64_t committed16k) noexcept;    // 每 100 ms
+    int64_t committedSamples() const noexcept;      // 原子读，Runner 线程用
+    int64_t takeSplice() noexcept;                  // 返回并清除最近的 splice16k（无则 -1）
+};
+class IngestWorker {
+public:
+    IngestWorker(std::shared_ptr<AudioTap>, std::shared_ptr<PcmSpool>, IClock &);
+    Status start();   void requestStop();   bool join(std::chrono::milliseconds);
+    struct Stats { uint64_t blocks, gaps, gapSamples, splices; };  Stats stats() const;
+};
+```
+
+**B 字幕核心（`subtitle/core`）**——`buildCues` 增加硬边界：
+
+```cpp
+std::vector<Cue> buildCues(const FinalSegment &, const CueConfig &,
+                           const std::vector<int64_t> &hardBoundariesMs);   // splice 点
+// 其余（normalizeText、isLikelyHallucination、resolveOverlaps、formatSrt/Vtt/Ass、toJson、
+// writeFileAtomic）沿用上版 §11.3 B
+```
+
+**H 合并器（`subtitle/live/subtitle_merger.h`，新增，纯 C++17）**
+
+```cpp
+class SubtitleDocument {                            // 单 Job 的权威 cue 列表
+public:
+    bool acceptFinal(const FinalSegment &);         // 幂等；end16k <= resume 的重复返回 false；删除同 id 临时 cue
+    void addHardBoundary(int64_t at16k);
+    void markPoison(int64_t b16k, int64_t e16k);
+    int64_t resumePoint16k() const;                 // 最后一个 final 的 end16k
+    const std::vector<Cue> &cues() const;
+    std::vector<Segment> segmentsForSidecar() const;
+    uint64_t revision() const;                      // 每次变更 +1，用于节流写盘
+    // ---- 2026-11-21 新增 ----
+    void setProvisional(SegId, const ConfirmedPrefix &);    // 仅 writeConfirmedToPart 时调用
+    void dropProvisional(SegId);
+    std::vector<Cue *> revisableTail(int n);        // 可修订窗口（录制中 n = revisableCues，录完后全篇）
+    bool acceptRefined(const FinalSegment &pass2);  // 逐句替换；UserEdited / 非 Pass1Final|Fixed 状态返回 false
+    SentenceState state(SegId) const;
+    void markUserEdited(SegId);                     // M3 编辑器调用
+    double refineProgress() const;                  // 已处理 / 路由命中句数
+};
+class SubtitleMerger {
+public:
+    SubtitleMerger(SubtitleDocument &, CueConfig, SentenceFixer &, LocalAgreement &, IClock &);
+    void onPartial(const PartialSegment &);         // 喂给 LocalAgreement，更新 currentConfirmed/currentTentative
+    void onFinal(const FinalSegment &);             // pass-1：SentenceFixer → CueBuilder → Document
+    void onRefined(const FinalSegment &);           // pass-2：SentenceFixer（录完模式）→ acceptRefined
+    void onLevelChanged(DegradeLevel);              // L1 冻结确认、L2+ 清除显示
+    std::optional<ConfirmedPrefix> current() const; // 显示用，替代 v1 的 currentLine()
+    bool shouldFlushPart(int64_t nowMs) const;      // 新 final 或距上次 ≥ partFlushIntervalMs
+    Status flushPart(const std::filesystem::path &srtPart, const SrtOptions &);   // 2026-11-21：tmp + 改名
+    Status finalize(const std::filesystem::path &srt, const SrtOptions &);   // 初稿定稿：resolveOverlaps + 原子改名
+    Status finalizeRefined(const std::filesystem::path &srt, const SrtOptions &, bool userEditedFile);  // 精修稿
+    static Status resumeFromPart(const std::filesystem::path &srtPart, SubtitleDocument &);
+};
+
+// ---- 2026-11-21 新增：subtitle/live/local_agreement.h（纯 C++17）----
+class LocalAgreement {
+public:
+    LocalAgreement(int n, int guardMs);
+    void reset(SegId id);                           // 新段、splice、宿主重启、final 后
+    // 返回本次新增确认的 token（可能为空）；已确认部分只增不减
+    std::vector<Word> push(const PartialSegment &);
+    void freeze();                                  // L1：不再增长
+    const ConfirmedPrefix &state() const;
+    int mismatchAgainst(const FinalSegment &) const;   // 已确认文本与 final 对应前缀的编辑距离（L-Q1）
+    struct Stats { uint64_t pushes, confirmedTokens, regressions, mismatchChars, finalChars; };
+    Stats stats() const;
+};
+
+// ---- 2026-11-21 新增：subtitle/live/sentence_fixer.h（纯 C++17，句末 2pass 第一层）----
+struct FixerRules {
+    NormalizeOptions normalize;  HallucinationRules hallucination;
+    bool mergeShortCues = true;  int mergeGapMs = 300;
+    std::vector<GlossaryEntry> glossary;            // M2：热词词表（词形 + 拼音键 + 是否送 Whisper prompt）
+    bool eventTags = false;                         // M2：把 FinalSegment.event 映射为 [音乐]/[掌声]/[笑声]
+    ItnRules itnExtra;                              // M3：补充 ITN（默认空）
+};
+class SentenceFixer {
+public:
+    explicit SentenceFixer(FixerRules);
+    enum class Outcome { Kept, Dropped, MergedIntoPrevious };
+    // 在 final 写入 Document 前调用；可改写 doc.revisableTail() 内的 cue
+    Outcome apply(FinalSegment &io, SubtitleDocument &doc, bool recording);
+};
+
+// ---- 2026-11-21 新增：subtitle/service/refine_scheduler.h（Qt Core，Runner 线程，M2）----
+class RefineScheduler : public QObject { Q_OBJECT
+public:
+    RefineScheduler(AsrHostClientFactory &, RefineRouting, QObject *parent = nullptr);
+    void enqueue(subtitle::JobId, const SubtitleDocument &, const QString &spool);  // 初稿定稿后
+    static bool routes(const subtitle::FinalSegment &pass1, const subtitle::RefineRouting &);
+    void interrupt();                               // 新录制开始 / 退出：kill 精修实例，记断点
+    void resume();                                  // 录制结束后续跑（FIFO）
+signals:
+    void refined(subtitle::FinalSegment pass2);
+    void progress(subtitle::JobId, double ratio);
+    void finished(subtitle::JobId, int refinedCount, int keptCount);
+    void failed(subtitle::JobId, int code, QString message);
+};
+```
+
+**W 降级与看门狗（`subtitle/live/degrade_controller.h`、`host_watchdog.h`，新增，纯 C++17）**
+
+```cpp
+struct DegradeThresholds { /* §6.3 全部阈值、持续时间、最小间隔 */ };
+class DegradeController {
+public:
+    explicit DegradeController(DegradeThresholds);
+    // 每 1 s 调用；返回非空表示需要迁移
+    std::optional<std::pair<DegradeLevel, std::string /*reason*/>> tick(const LoadSample &);
+    void forceLevel(DegradeLevel, std::string reason);   // 崩溃耗尽、OOM、用户手动恢复
+    DegradeLevel level() const;
+};
+struct WatchdogConfig { int hbTimeoutMs = 5000; double decodeRtfLimit = 3.0; int minDecodeTimeoutMs = 10000;
+                        int loadTimeoutMs = 60000; int maxRestarts = 5; int restartWindowMs = 600000;
+                        int backoffBaseMs = 1000; int backoffMaxMs = 30000; };
+class HostWatchdog {
+public:
+    HostWatchdog(WatchdogConfig, IClock &);
+    void onHeartbeat(int64_t seq);  void onBusy(int64_t b16k, int64_t e16k, int64_t samples);
+    void onIdle();                  void onLoadStarted(); void onLoaded();
+    enum class Verdict { Ok, KillHung, KillDecodeTimeout, KillLoadTimeout };
+    Verdict poll(int64_t nowMs) const;
+    struct RestartPlan { bool allowed; int delayMs; bool poison; int64_t skipTo16k; bool forceCpu; };
+    RestartPlan onExit(int exitCode, bool crashed, int64_t resume16k);
+};
+struct IClock { virtual ~IClock() = default; virtual int64_t nowMs() const = 0; };   // 测试可注入
+```
+
+**C 宿主协议（`subtitle/host/asr_protocol.h`，纯头，两边共用；在上版基础上增补）**
+
+| 方向 | type | 字段 | 新增/变化 |
+|---|---|---|---|
+| 主→子 | `hello` | `protocol=2` | 版本升到 2 |
+| 主→子 | `load` | `EngineRequest` + `LiveConfig` | 加 LiveConfig |
+| 主→子 | `open` | `jobId, spoolPath, resumeFrom16k, committed16k, live` | 加 resume、live |
+| 主→子 | `append` | `jobId, committed16k` | 节流 200 ms |
+| 主→子 | `splice` | `jobId, at16k` | 暂停/恢复都发 |
+| 主→子 | `setLevel` | `jobId, level, threads, partialIntervalMs` | **新增**：降级指令（L1 关 partial；L2 线程数降为 1；L3 = `pause`） |
+| 主→子 | `pause` / `resume` | `jobId` | **新增**：L3 暂停解码 / 录完恢复 |
+| 主→子 | `finish` / `cancel` / `quit` | 同上版 | |
+| 子→主 | `hb` | `seq, state, rssMB` | **新增** |
+| 子→主 | `busy` | `jobId, kind, b16k, e16k` | **新增**（看门狗） |
+| 子→主 | `partial` | `PartialSegment` | **新增**；2026-11-21 修订：加 `tokens[{t, b, e}]` 与 `seq` |
+| 子→主 | `final` | `FinalSegment` | 替代上版 `segment`；2026-11-21 修订：加 `pass`、`modelId` |
+| 子→主 | `progress` / `done` / `error` / `log` | 同上版 | `progress` 加 `decodeMsTotal` 供 RTF |
+| 主→子 | `hello` 参数 `role` | `"live"` / `"refine"` | **2026-11-21 新增**：同一 exe 以两种角色启动；精修实例只接受 `load`/`refine`/`cancel`/`quit` |
+| 主→子 | `refine` | `jobId, spoolPath, segments[{id, b16k, e16k}], prompt` | **2026-11-21 新增（M2）**：逐句重识别，按给定边界，不跑 VAD；`prompt` = 热词表拼成的 Whisper `initial_prompt` |
+| 子→主 | `final`（pass=2） | `FinalSegment` | 精修结果逐句回报；空/幻觉由主进程判定后保留初稿 |
+
+协议版本保持 `protocol=2`：新增字段都是可选的，旧宿主不发 `tokens` 时 LocalAgreement 退化为按码点比较文本、不加时间护栏（兼容路径，只用于测试）。
+
+```cpp
+// subtitle/host/asr_host_client.h（Qt Core，Runner 线程）——在上版基础上增补：
+class AsrHostClient : public QObject { Q_OBJECT
+public:
+    void open(subtitle::JobId, const QString &spool, qint64 resumeFrom16k, qint64 committed16k, bool live);
+    void setLevel(subtitle::JobId, subtitle::DegradeLevel, int threads, int partialIntervalMs);
+    void pauseJob(subtitle::JobId);  void resumeJob(subtitle::JobId);
+    void setPriority(bool belowNormal);              // SetPriorityClass：录制中 BELOW_NORMAL，无录制 NORMAL
+    bool assignJobObject(const subtitle::JobLimits &);   // 启动后立即调用
+signals:
+    void partialReady(subtitle::PartialSegment);  void finalReady(subtitle::FinalSegment);
+    void heartbeat(qint64 seq, int rssMB);         void busy(qint64 b16k, qint64 e16k, qint64 samples);
+    void exited(int exitCode, bool crashed);       // 上版 crashed() 合并到这里
+};
+```
+
+**D 编排（`subtitle/service`）**——`SubtitleService` 在上版冻结属性之外**追加**（不改旧名）：
+
+```cpp
+    Q_PROPERTY(QString currentLine READ currentLine NOTIFY currentLineChanged)   // 当前句（节流 4 Hz）= confirmed + tentative
+    Q_PROPERTY(QString currentConfirmed READ currentConfirmed NOTIFY currentLineChanged)  // 2026-11-21：实色部分
+    Q_PROPERTY(QString currentTentative READ currentTentative NOTIFY currentLineChanged)  // 2026-11-21：浅色部分
+    Q_PROPERTY(int degradeLevel READ degradeLevel NOTIFY changed)                // 0..4
+    Q_PROPERTY(QString degradeReason READ degradeReason NOTIFY changed)          // 中文
+    Q_PROPERTY(QString refineState READ refineState NOTIFY refineChanged)        // 2026-11-21（M2）："" | "queued" | "running" | "interrupted" | "done" | "failed"
+    Q_PROPERTY(qreal refineProgress READ refineProgress NOTIFY refineChanged)    // 2026-11-21（M2）：0..1
+    Q_INVOKABLE void restoreLive();                                              // L3 → L2 手动恢复一次
+    Q_INVOKABLE void cancelRefine();                                             // 2026-11-21（M2）
+signals:
+    void currentLineChanged();
+    void refineChanged();                                                        // 2026-11-21（M2）
+class SubtitleJobRunner : public QObject { Q_OBJECT              // 上版签名之外新增：
+public slots:
+    void onHealthSample(subtitle::RecorderHealth);                // 1 Hz，由 Service 从 FFRecorder 拉取后转发
+    void onPauseSplice(subtitle::JobId);                          // 冗余通道（IngestWorker 已覆盖，测试用）
+signals:
+    void currentLineChanged(subtitle::JobId, QString line);
+    void levelChanged(subtitle::JobId, int level, QString reason);
+    void hostRestarting(int attempt, int delayMs);
+};
+```
+
+**E 模型管理**：沿用上版 §11.3 E；M1 只需 SenseVoice 单模型 + Silero VAD（随 SenseVoice 一起下载，或因 MIT 许可直接随安装包分发 `silero_vad.onnx`——按 2026-11-20 核实，v6 官方文件为 2.2 MiB，0.6 MB 的是 sherpa 重导出的 v4 系，见 §3.5 与 §16 D22）。
+
+**F UI**：§12。
+
+##### 10.4 工作包、依赖与并行（更新上版 §11.4）
+
+| 包 | 内容 | 独占路径 | 依赖 | 建议 |
+|---|---|---|---|---|
+| **M0** | 冻结 `subtitle_types.h`（含 §10.1 新增）、`subtitle_error.h`、`tap/*.h`、`host/asr_protocol.h`（protocol 2）、`live/*.h` 接口、CMake 骨架 | `subtitle/*.h`、`subtitle/live/*.h`、`subtitle/CMakeLists.txt` | 本文 | Codex，先合入 |
+| **S0** | PC3 Spike：MSVC 宿主原型，SenseVoice + Silero VAD **尾随增长中的 WAV** 实时出 partial/final；测 RTF（1 线程、BELOW_NORMAL）、partial 成本、RSS、启动/加载耗时 | `tools/asr_host/`（原型） | 无 | ZCode |
+| **A** | AudioTap（含 splice）、FIR、PcmSpool（publish/splice）、IngestWorker | `subtitle/tap/*.cpp`、`subtitle/audio/**` | M0 | Codex |
+| **B** | Normalizer、幻觉过滤、CueBuilder（硬边界）、Writers | `subtitle/core/**` | M0 | Codex |
+| **H** | SubtitleDocument、SubtitleMerger、resumeFromPart；**2026-11-21 增：LocalAgreement、SentenceFixer（M1 基础规则 + 可修订窗口）、临时 cue 路径（开关默认关）、`.srt.part` tmp+改名** | `subtitle/live/subtitle_merger.*`、`local_agreement.*`、`sentence_fixer.*` | M0、B 的接口（可先用 stub） | Codex |
+| **R**（M2，2026-11-21 新增） | RefineScheduler、路由、逐句替换、编辑保护、断点续跑、`name.live.srt` | `subtitle/service/refine_scheduler.*`、`tests/subtitle_refine/**` | H、D、C 的 `refine` 命令、M2 Whisper 引擎 | Codex |
+| **K**（M2/M3，2026-11-21 新增） | 热词词表（拼音近似匹配）、事件标签映射、补充 ITN 规则 | `subtitle/core/glossary.*`、`event_tags.*`、`itn_extra.*` | B、H 的 `FixerRules` | Codex 或 ZCode（纯规则，可并行） |
+| **W** | DegradeController、HostWatchdog | `subtitle/live/degrade_*`、`host_watchdog.*` | M0 | Codex（纯逻辑，表驱动测试） |
+| **C** | 宿主：IO/解码双线程、SpoolTailReader、VAD 段状态机（端点/强切/splice）、partial 调度、sherpa 引擎、fake 引擎（可注入延迟/崩溃/卡死/OOM/非法指令）、父进程看门 | `tools/asr_host/**`、`packaging/asr/**` | M0、S0 | ZCode |
+| **D** | AsrHostClient（Job Object、优先级）、Runner（集成 H/W）、Service（新增属性） | `subtitle/host/*.cpp`、`subtitle/service/**` | M0；H、W、C-fake（可用 stub） | Codex |
+| **E** | 模型下载（M1 单模型） | `subtitle/models/**` | M0 | ZCode |
+| **F** | U8 转发 + `currentLine`/降级提示、悬浮条当前句、设置项 | `ui/backend/subtitle_*`、`ui/qml/**` 新文件、`FloatingBar.qml` 局部 | 属性表 | ZCode |
+| **G** | I1–I10 集成、`subtitle_pipeline` e2e、AutoTest 场景、CI | 热点文件 | A–F、H、W | Codex |
+
+**依赖顺序**：M0 →（A、B、W、C+S0、E、F 并行）→ H（需要 B）→ D（需要 H、W、C-fake）→ G → PC3。
+**Codex 主线**：M0 → A → B → H → W → D → G（时间轴、线程、状态机）。**ZCode 主线**：S0 → C → E → F（外部依赖、子进程、界面）。交汇点：M0 头文件、协议表、fake 宿主的命令行参数约定。
+
+**2026-11-21 补充**：M1 的 H 包多出 LocalAgreement 与 SentenceFixer，两者都是纯函数/纯对象，可在 B 之后、D 之前完成，不改变依赖顺序；C 包只需在 partial 中多输出 tokens。M2 的 R 包依赖 Whisper 引擎（M2 C 包扩展）与 D；K 包只依赖 `FixerRules` 接口，可与 R 并行。

@@ -28,6 +28,13 @@ foreach(case IN ITEMS l1_each_final newer_display_kept own_final)
     add_test(NAME subtitle_h_display_${case} COMMAND subtitle_h_display_tests ${case})
     set_tests_properties(subtitle_h_display_${case} PROPERTIES TIMEOUT 30 LABELS "subtitle;live;H")
 endforeach()
+# T14 (A8): SubtitleMerger::onStream stub (records only; display rules arrive with T17).
+add_executable(subtitle_h_stream_tests h_stream.cpp)
+target_link_libraries(subtitle_h_stream_tests PRIVATE subtitle_live)
+foreach(case IN ITEMS revisions display_unchanged)
+    add_test(NAME subtitle_h_stream_${case} COMMAND subtitle_h_stream_tests ${case})
+    set_tests_properties(subtitle_h_stream_${case} PROPERTIES TIMEOUT 30 LABELS "subtitle;live;H")
+endforeach()
 
 # ---- Package W: injected timestamps and ManualClock, no sleeps or host process. ----
 add_executable(subtitle_w_degrade_tests w_degrade.cpp)
@@ -43,6 +50,15 @@ foreach(group IN ITEMS degrade watchdog)
         add_test(NAME subtitle_w_${group}_${case} COMMAND subtitle_w_${group}_tests ${case})
         set_tests_properties(subtitle_w_${group}_${case} PROPERTIES TIMEOUT 10 LABELS "subtitle;live;W")
     endforeach()
+endforeach()
+# T14 (A5/A6): streamLag in both tick entries; legacy/ holds the 89902bd controller for parity.
+add_executable(subtitle_w_stream_lag_tests w_stream_lag.cpp
+    legacy/degrade_controller_89902bd.h legacy/degrade_controller_89902bd.cpp)
+target_link_libraries(subtitle_w_stream_lag_tests PRIVATE subtitle_live)
+foreach(case IN ITEMS absent_matches_legacy threshold_hold no_value_resets priority min_interval
+        l0_only rec_precedes entries_equivalent)
+    add_test(NAME subtitle_w_stream_lag_${case} COMMAND subtitle_w_stream_lag_tests ${case})
+    set_tests_properties(subtitle_w_stream_lag_${case} PROPERTIES TIMEOUT 10 LABELS "subtitle;live;W")
 endforeach()
 
 add_executable(subtitle_rec_health_tests w_rec_health.cpp)

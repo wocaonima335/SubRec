@@ -15,6 +15,7 @@ set(cases realtime_finalize rtf_l1 rtf_l2 crash_recovery hang_recovery poison_se
 list(APPEND cases service_health_l3 service_engine_request_provider)
 list(APPEND cases rec_startup_baseline)
 list(APPEND cases rec_evidence)
+list(APPEND cases stream_stub_forwarding)   # T14 (A7/A8/A9)
 if(SUBREC_TAP_HAS_FFMPEG)
     list(APPEND cases tap_realtime tap_rtf_l1 tap_rtf_l2 tap_crash tap_hang tap_poison tap_oom tap_illegal)
 endif()

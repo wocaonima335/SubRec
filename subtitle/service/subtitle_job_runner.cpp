@@ -150,6 +150,12 @@ struct RunnerState : QObject {
         diagnostic->lastProgressUtcMs.store(QDateTime::currentMSecsSinceEpoch(), std::memory_order_relaxed);
         diagnostic->job.store(id, std::memory_order_release);
     }
+    void resetStreamDiagnostics() {   // T14 (A9): stream metrics are per active job
+        diagnostic->streamN.store(0, std::memory_order_relaxed);
+        diagnostic->streamLagMaxSec.store(0, std::memory_order_relaxed);
+        diagnostic->streamRevisions.store(0, std::memory_order_relaxed);
+        diagnostic->streamKills.store(0, std::memory_order_relaxed);
+    }
 #ifdef Q_OS_WIN
     uint64_t cpuIdle = 0, cpuKernel = 0, cpuUser = 0, procCpu = 0;
     qint64 cpuAt = 0;
@@ -291,6 +297,18 @@ struct RunnerState : QObject {
             auto st = j.merger.flushPart(srtPartPath(j.srt), {});
             if (!st.ok()) fail(j, int(st.code), QString::fromStdString(st.message));
         });
+        // T14 stub (A7/A8): record and forward only. Process generation, streamDisabled,
+        // streamLagSec and fault fallback belong to package D (T19); display rules to H (T17).
+        connect(host.get(), &AsrHostClient::streamReady, this, [this](const StreamUpdate &u) {
+            if (!active || u.job != active->id) return; auto &j = *active;
+            if (!u.fault.empty())
+                qInfo() << "[SubDiag:stream] fault utcMs=" << QDateTime::currentMSecsSinceEpoch() << "job=" << j.id
+                        << "utt=" << u.utt << "fault=" << QString::fromStdString(u.fault).left(256);
+            diagnostic->streamN.fetch_add(1, std::memory_order_relaxed);
+            j.merger.onStream(u);
+            diagnostic->streamRevisions.store(j.merger.streamRevisions(), std::memory_order_relaxed);
+            display(j);
+        });
         connect(host.get(), &AsrHostClient::progress, this, [this](JobId id, qint64 done, double decode) {
             if (!active || id != active->id) return; auto &j = *active;
             if (done > j.done) recordProgress(id);
@@ -370,6 +388,7 @@ struct RunnerState : QObject {
         while (!queued.empty()) {
             auto j = find(queued.front()); queued.pop_front();
             if (!j || j->terminal) continue;
+            resetStreamDiagnostics();
             active = j; launch(); return;
         }
     }

@@ -335,7 +335,14 @@ subtitle::ServiceDiagnostics subtitle::serviceDiagnostics(const SubtitleService 
     result.committed16k = s->diagnostic->committed.load(std::memory_order_relaxed);
     result.written16k = s->diagnostic->written.load(std::memory_order_relaxed);
     result.sampledUtcMs = s->diagnostic->sampledUtcMs.load(std::memory_order_relaxed);
-    if (s->runnerDiagnostic->job.load(std::memory_order_acquire) == s->current)
-        result.lastProgressUtcMs = s->runnerDiagnostic->lastProgressUtcMs.load(std::memory_order_relaxed);
+    if (s->runnerDiagnostic->job.load(std::memory_order_acquire) == s->current) {
+        const auto &r = *s->runnerDiagnostic;
+        result.lastProgressUtcMs = r.lastProgressUtcMs.load(std::memory_order_relaxed);
+        // T14 (A9): numeric stream metrics; streamFallbackReason has no producer until T19/T21.
+        result.streamN = r.streamN.load(std::memory_order_relaxed);
+        result.streamLagMaxSec = r.streamLagMaxSec.load(std::memory_order_relaxed);
+        result.streamRevisions = r.streamRevisions.load(std::memory_order_relaxed);
+        result.streamKills = r.streamKills.load(std::memory_order_relaxed);
+    }
     return result;
 }

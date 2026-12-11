@@ -14,6 +14,14 @@
 // reason 为英文短标识（lag / rtf / sysCpu / rec / lagL2 / manual / restartExhausted / oom / spool），
 // 用于 [ASR] level 日志；中文文案由 SubtitleService 映射。
 // 线程：只在 SubtitleJobRunner 线程使用（1 Hz 定时器）。
+//
+// T14 追加（A5/A6，O15 §5.4；docs/subtitle/interface-contract.md §6）
+//   L0→L1：LoadSample::streamLagSec 有值且 > l0l1StreamLagSec 持续 l0l1StreamLagHoldMs（reason streamLag）。
+//   streamLagSec 为 nullopt（无值）时不计时且清零该计时；与其他 L0→L1 条件同时满足时 reason 取既有优先级
+//   （lag / rtf / sysCpu 在前，streamLag 最后）。两个 tick 重载共用 tickImpl，行为一致。
+//   streamProbationMs / streamRecoverHoldMs 只集中存放阈值，由 Runner（T20）读取执行，DegradeController 不读。
+// 1aef1cd（G2 追认）：Runner 有录制证据时走 tick(LoadSample, RecordingHealthDecision)，rec 判定改由
+//   RecordingHealthDecision::unhealthy 决定（证据资格判定见 recording_health.h）；原 tick(LoadSample) 契约不变。
 
 #include "subtitle/subtitle_types.h"
 
@@ -44,6 +52,10 @@ struct DegradeThresholds {                  // §6.3 全部阈值、持续时间
     double l2l1LagSec = 5.0;      int l2l1HoldMs = 60000;
     // 迁移最小间隔（迁往 L3/L4 除外）
     int minTransitionIntervalMs = 10000;
+    // ---- T14 追加（A6，均为暂定值，S1 / PC3 校准）----
+    double l0l1StreamLagSec = 3.0;  int l0l1StreamLagHoldMs = 10000;   // DegradeController 读取
+    int streamProbationMs = 30000;          // 第 1 次 streamLag 降级恢复 L0 后的观察期（Runner 读取）
+    int streamRecoverHoldMs = 120000;       // 第 1 次 streamLag 降级后 L1→L0 需持续的时长（Runner 读取）
 };
 
 class DegradeController {
@@ -66,6 +78,7 @@ private:                                            // 私有成员归实现方 
     std::optional<int64_t> m_lastTransitionMs;
     bool m_anchorForcedTransition = false;
     std::optional<int64_t> m_lagSince, m_rtfSince, m_cpuSince, m_recoverySince;
+    std::optional<int64_t> m_streamLagSince;
     std::vector<LoadSample> m_healthWindow;
 
     void clearSustain();

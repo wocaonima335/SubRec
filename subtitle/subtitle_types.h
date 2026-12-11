@@ -15,6 +15,7 @@
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -69,6 +70,23 @@ struct VadConfig {
 
 enum class Backend { Auto, Cpu, Vulkan, Cuda };
 
+// ---- 2026-12 流式通道追加（T14 / WP-3.1，M0 追加 A4；docs/subtitle/interface-contract.md §3）----
+// 流式显示通道的模型配置，随 load.request.stream 下发。须先于 EngineRequest 定义（std::optional 需要完整类型）。
+// 结构体默认值只是兜底：实际值由 ModelManager::engineRequestFor / QSettings 读取处填写（O15 §5.6 d-14）。
+struct StreamRequest {
+    std::string engineId;                   // "sherpa-onnx" | "fake"
+    std::string modelId;
+    std::filesystem::path modelDir;
+    std::string kind;                       // "zipformer2-ctc" | "transducer" | "paraformer"（宿主不认识 → streamFallbackReason）
+    int threads = 1;
+    struct Endpoint {                       // sherpa-onnx OnlineRecognizer 端点规则（毫秒）
+        int rule1SilenceMs = 2400;          // 尚无文字时的尾随静音
+        int rule2SilenceMs = 500;           // 已有文字后的尾随静音；初值 max(500, LiveConfig::endpointSilenceMs)
+        int rule3MaxMs = 10000;             // 单句最长；初值 LiveConfig::maxSegmentMs
+    };
+    Endpoint endpoint;
+};
+
 struct EngineRequest {
     std::string engineId;        // "sherpa-onnx" | "whisper.cpp" | "fake"
     std::string modelId;
@@ -78,6 +96,8 @@ struct EngineRequest {
     Backend backend = Backend::Auto;
     VadConfig vad;
     std::string initialPrompt;
+    // ---- T14 追加（A4）----
+    std::optional<StreamRequest> stream;    // 缺省 = 不启用流式通道；仅当宿主 hello.features 含 "stream" 时才带
 };
 
 // ---- v2 新增（§10.1）----
@@ -155,11 +175,30 @@ struct LoadSample {                         // DegradeController 的输入（每
     double sysCpu = 0;                      // 系统总 CPU 百分比 0..100（与 §6.3 阈值、[ASR] level 日志同单位）
     double hostCpuCores = 0;                // 子进程 CPU，单位：核
     RecorderHealth health;
+    // ---- T14 追加（A5）----
+    // (committed16k − 最近一次 stream.upto16k) / 16000。仅在流式启用、L0、未暂停、非 finishing、宿主已 open
+    // 时有值；其余情况为 nullopt（「无值」，不是 0），DegradeController 对无值不计时（O15 §5.2 d-4）。
+    std::optional<double> streamLagSec;
 };
 
 // 事件总线（Runner 线程内部，及跨线程信号的载荷）
 enum class SubtitleEventKind { Partial, Final, Progress, LevelChanged, HostRestarting, HostRecovered,
                                PoisonSkipped, JobDone, JobFailed,
                                Confirmed, Fixed, Refined, RefineProgress, RefineInterrupted };
+
+// ---- 2026-12 流式通道追加（T14 / WP-3.1，M0 追加 A4）----
+// 宿主 stream 消息（proto::StreamMsg::seg）的载荷，经 AsrHostClient::streamReady 交给 Runner → SubtitleMerger::onStream。
+// 只用于显示，不进 SRT。text 为本句累计全文；utt 在一次 open 内从 0 递增，宿主重启后从 0 重来
+// （主进程以自己维护的进程代数 + utt 区分）；文本不变时宿主至少每 1 s 发一条保活以推进 upto16k。
+struct StreamUpdate {
+    JobId job = 0;
+    int64_t utt = 0;
+    int64_t begin16k = 0, upto16k = 0;      // 本句起点 / 已识别到的位置（半开）
+    std::string text;                       // UTF-8，本句累计全文
+    std::vector<Word> tokens;               // 绝对毫秒；引擎不给时间戳时为空（prob 不传）
+    bool endpoint = false;                  // 本句结束；下一条 utt + 1
+    float decodeMs = 0.f;                   // 本条对应的流式解码耗时（诊断用，不进 RTF）
+    std::string fault;                      // 非空 = 流式线程进程内失败（只发一次，之后不再有 stream）；透传 StreamMsg.fault
+};
 
 } // namespace subtitle

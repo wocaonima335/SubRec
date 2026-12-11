@@ -1,6 +1,7 @@
 # AI 字幕：主进程 ⇄ subrec-asr IPC 协议（protocol = 2）
 
 状态：M0 冻结（2026-11-22）。依据 `design-live-v2.md` §7.2–§7.6、§10.3 C、§11.1；上版 `design-verified.md` §11.3 C。
+2026-12 T14（WP-3.1）按 M0 追加 A1–A4（G0 预批）只追加了可选字段与 `stream` 消息，protocol 仍为 2；§10 接口约定已迁入本目录 `interface-contract.md`，以仓库版本为准。
 代码契约：`subtitle/host/asr_protocol.h`（结构体、常量、`encode`/`decode`），本文与之逐字段一致；任何一方修改都要同时改另一方，并经 Codex 终端与 ZCode 终端双方同意。
 子进程：源码在 `tools/asr_host/`（CMake 工程 `SubRecAsrHost`），安装后为 `{app}\asr\subrec-asr.exe`（安装目录名仍叫 `asr/`）。
 
@@ -46,6 +47,8 @@
 `EngineRequest` 的 JSON：`{engineId, modelId, modelDir(UTF-8), language, threads, backend:"auto"|"cpu"|"vulkan"|"cuda", vad:{threshold, minSpeechMs, minSilenceMs, speechPadMs, maxSegmentMs}, initialPrompt}`。
 `LiveConfig` 的 JSON：与 `subtitle_types.h` 的成员同名（`partialIntervalMs, maxSegmentMs, endpointSilenceMs, appendThrottleMs, partFlushIntervalMs, threadsWhileRecording, agreementN, confirmGuardMs, writeConfirmedToPart, provisionalMinSegmentMs, revisableCues`）；子进程只使用前 3 项与 `threadsWhileRecording`，其余原样忽略。
 
+**T14 追加（2026-12，M0 追加 A4，protocol 仍为 2）**：`EngineRequest` 末尾可选 `stream`{`engineId`, `modelId`, `modelDir`?(UTF-8), `kind`, `threads`, `endpoint`{`rule1SilenceMs`, `rule2SilenceMs`, `rule3MaxMs`}}（↔ `EngineRequest::stream`，`std::optional<StreamRequest>`）。缺省 = 不启用流式通道，编码时整段不出现，与旧消息逐字节一致；旧宿主按「未知字段」忽略。`stream.engineId` 必需，其余缺省取 `StreamRequest` 默认值（`threads=1`、`endpoint` 2400/500/10000）；`kind`（`"zipformer2-ctc"` / `"transducer"` / `"paraformer"`）不在协议层校验，宿主不认识时回 `loaded.streamFallbackReason`。主进程只在宿主 `hello.features` 含 `"stream"` 时才带 `stream`。`setLevel` 字段不变，`partialIntervalMs` 在宿主 `streamActive` 时兼作流式开关（O15 §4.2 d-1，宿主内部语义）。完整约定见 `interface-contract.md` §3。
+
 ## 4. 子进程 → 主进程
 
 | type | 字段 | 说明 |
@@ -61,8 +64,26 @@
 | `cancelled` | `jobId` | 回应 `cancel` |
 | `error` | `jobId`(0 = 宿主级), `code`, `message` | 例：`EngineLoadFailed`(303)、`GpuDeviceLost`(322)、`SpoolReadFailed`(224) |
 | `log` | `level`, `text` | 诊断日志，主进程转 `[ASR]` 日志 |
+| `hello`（T14 追加字段，A1） | `features`[...]? | 宿主能力；含 `"stream"` 表示支持流式通道。空 / 缺省 = 旧宿主，空时不编码 |
+| `loaded`（T14 追加字段，A2） | `streamLoadMs`?, `streamFallbackReason`? | 只在 `load` 带了 `stream` 时出现：加载成功带 `streamLoadMs`（0 也有效），失败或不支持带原因（定稿照常，主进程走基线）。缺省时不编码 |
+| `stream`（T14 新增，A3） | `jobId`, `utt`, `b16k`, `upto16k`, `text`, `tokens`[{`t`,`b`,`e`}], `endpoint`, `decodeMs`, `fault`? | 流式显示通道，只用于显示，见 §4.1 |
 
 字段名映射到结构体：`lang` ↔ `FinalSegment.language`；`tokens`/`words` 的 `t`/`b`/`e`/`p` ↔ `Word.text`/`beginMs`/`endMs`/`prob`；`b16k`/`e16k` ↔ `begin16k`/`end16k`；`jobId` ↔ `job`。
+
+### 4.1 `stream`（T14 追加，2026-12；M0 追加 A3）
+
+- 结构体：`proto::StreamMsg { StreamUpdate seg; }`；`StreamUpdate`（`subtitle_types.h`）字段与 JSON 一一对应：`jobId` ↔ `job`、`utt`、`b16k` ↔ `begin16k`、`upto16k`、`text`、`tokens` ↔ `tokens`（`Word`，不传 `p`）、`endpoint`、`decodeMs`、`fault`。`Message` 变体在末尾追加 `StreamMsg`，既有备选顺序不变。
+- 必需：`jobId`、`utt`、`b16k`、`upto16k`；其余可选（`text` 空、`tokens` 空、`endpoint=false`、`decodeMs=0`、`fault` 空）。`fault` 只在非空时编码。
+- 语义：`text` 为本句累计全文（不是增量）；`utt` 在一次 `open` 内从 0 递增，宿主重启后从 0 重来；`endpoint=true` 表示本句结束。文本不变时宿主至少每 1 s 发一条保活（推进 `upto16k`）；发送节流 200 ms。流式通道不发 `busy`，不参与看门狗段超时。
+- `fault`：流式线程在进程内失败时发一次（仍带当前 `utt`/`b16k`/`upto16k`），之后不再发 `stream`；宿主自行回到基线 partial，主进程置本 Job `streamDisabled`（T19）。
+- 兼容：旧主进程按「不认识的 type」记日志后忽略（`decode` → `NotSupported`）。`role=refine` 实例不接受（`acceptedByRole`）。
+- 示例：
+
+```
+{"type":"stream","jobId":7,"utt":0,"b16k":32000,"upto16k":48000,"text":"今天","tokens":[{"t":"今","b":2010,"e":2200},{"t":"天","b":2200,"e":2400}],"endpoint":false,"decodeMs":3.5}
+{"type":"stream","jobId":7,"utt":0,"b16k":32000,"upto16k":64000,"text":"今天天气","tokens":[],"endpoint":true,"decodeMs":4}
+{"type":"stream","jobId":7,"utt":1,"b16k":64000,"upto16k":64000,"text":"","tokens":[],"endpoint":false,"decodeMs":0,"fault":"engine exception"}
+```
 
 ## 5. 典型时序
 
@@ -83,6 +104,17 @@
 崩溃恢复（§7.4）：主进程按 `HostWatchdog::onExit` 的退避计划重启 → `hello → load → open{resumeFrom16k = 最后一个 final 的 end16k}`；同一 `busy` 区间连续两次崩溃/超时 → 毒段，`resumeFrom16k = e16k`。
 
 精修（M2）：`--role=refine` 新实例 → `hello{role:"refine"} → load{Whisper} → refine{segments, prompt}` → 逐句 `final{pass:2}` → `done`；新录制开始时主进程直接 kill。
+
+流式通道（T14 追加，宿主实现见 T16）：
+
+```
+主→子 hello{protocol:2, role:"live"}            子→主 hello{protocol:2, version, backends:["cpu"], features:["stream"]}
+主→子 load{request{…, stream{…}}, live}         子→主 loaded{backend:"cpu", loadMs, streamLoadMs}
+                                                （流式模型加载失败：loaded{…, streamFallbackReason:"load"}，定稿照常）
+主→子 open{jobId:7, live:true} / append …       子→主 stream{utt:0, text:"今天", endpoint:false}
+                                                子→主 stream{utt:0, text:"今天天气", endpoint:true} → stream{utt:1, …}
+                                                子→主 final{pass:1, …}（定稿通道不出 partial）
+```
 
 ## 6. 看门狗与退出码（§7.3、§7.5）
 

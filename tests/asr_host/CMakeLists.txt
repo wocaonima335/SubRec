@@ -15,6 +15,9 @@ add_executable(asr_host_tests
     test_paths.h
     "${SUBREC_ASR_REPO_ROOT}/tools/asr_host/fake_host/fake_host_script.cpp"
     test_protocol.cpp
+    test_protocol_stream.cpp
+    legacy/asr_protocol_89902bd.h
+    legacy/asr_protocol_89902bd.cpp
     test_options.cpp
     test_fake_engine.cpp
     test_stream.cpp
@@ -66,6 +69,14 @@ set(ASR_HOST_TEST_CASES
     proto_decode_unknown_fields_ignored
     proto_decode_unicode_escapes
     proto_accepted_by_role
+    proto_stream_default_fields_byte_identical
+    proto_stream_all_old_messages_byte_identical
+    proto_stream_legacy_decoder_ignores_new_fields
+    proto_stream_legacy_decoder_ignores_stream_type
+    proto_stream_new_decoder_ignores_unknown_fields
+    proto_stream_roundtrip_stream_msg_fault
+    proto_stream_roundtrip_load_hello_loaded
+    proto_stream_decode_errors
     opts_parse_host_arguments
     opts_fake_parse_all_keys
     opts_fake_parse_errors

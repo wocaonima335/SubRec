@@ -357,5 +357,18 @@ void SubtitleMerger::onHostRestarted()
 {
     m_doc.dropProvisional(m_agreement.state().id);
     m_agreement.reset(-1); m_display.reset(); m_displayUntilMs = 0;
+    m_stream.reset();   // utt restarts from 0 in a new host process
 }
+void SubtitleMerger::onStream(const StreamUpdate &u)
+{
+    // T14 stub: record only. Display rules (solid/tentative, final takeover, clearing on
+    // L1+/splice/restart) belong to package H (T17); current() is deliberately unchanged.
+    // A revision is a same-utt text that does not extend the previous one (O15 §5.5).
+    if (!u.fault.empty()) return;
+    if (m_stream && m_stream->job == u.job && m_stream->utt == u.utt &&
+        u.text.compare(0, m_stream->text.size(), m_stream->text) != 0)
+        ++m_streamRevisions;
+    m_stream = u;
+}
+uint64_t SubtitleMerger::streamRevisions() const { return m_streamRevisions; }
 } // namespace subtitle

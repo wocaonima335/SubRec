@@ -1,5 +1,6 @@
 #include "subtitle/service/subtitle_job_runner.h"
 #include "subtitle/service/subtitle_service.h"
+#include "subtitle/service/subtitle_diagnostics.h"
 #include "subtitle/host/asr_host_client_factory.h"
 #include "subtitle/host/asr_protocol.h"
 #include "subtitle/audio/pcm_spool.h"
@@ -326,6 +327,24 @@ private slots:
         QCOMPARE(f.splits[0][1].toString(), QString{}); QCOMPARE(f.splits[0][2].toString(), QString("hello"));
         QCOMPARE(f.splits.last()[1].toString(), QString("hello")); QCOMPARE(f.splits.last()[2].toString(), QString(" world"));
         f.runner.onPauseSplice(1); QCOMPARE(f.splits.last()[1].toString(), QString{}); QCOMPARE(f.splits.last()[2].toString(), QString{});
+    }
+    void stream_stub_forwarding() {
+        // T14 stub: the runner forwards stream messages of the active job to SubtitleMerger::onStream
+        // and records A9 counters; it neither changes the display nor reacts to fault yet (T17/T19).
+        LogCapture log; Fixture f;
+        f.factory.script = replay("expect hello\nsend {\"type\":\"hello\",\"protocol\":2,\"backends\":[\"cpu\"],\"features\":[\"stream\"]}\n"
+            "expect load\nsend {\"type\":\"loaded\",\"backend\":\"cpu\",\"loadMs\":0,\"streamLoadMs\":0}\nexpect open\n"
+            "send {\"type\":\"stream\",\"jobId\":1,\"utt\":0,\"b16k\":0,\"upto16k\":8000,\"text\":\"today\"}\n"
+            "send {\"type\":\"stream\",\"jobId\":9,\"utt\":0,\"b16k\":0,\"upto16k\":8000,\"text\":\"other job\"}\n"
+            "send {\"type\":\"stream\",\"jobId\":1,\"utt\":0,\"b16k\":0,\"upto16k\":16000,\"text\":\"to day\"}\n"
+            "send {\"type\":\"stream\",\"jobId\":1,\"utt\":0,\"b16k\":0,\"upto16k\":16000,\"fault\":\"engine exception\"}\n");
+        const auto diagnostics = runnerProgressDiagnostics(&f.runner);
+        f.submit();
+        QTRY_COMPARE(diagnostics->streamN.load(), uint64_t(3));
+        QCOMPARE(diagnostics->streamRevisions.load(), uint64_t(1));
+        QTRY_COMPARE(log.count("[SubDiag:stream] fault"), 1);
+        QCOMPARE(f.splits.size(), 0); QCOMPARE(f.failed.size(), 0); QCOMPARE(f.factory.launches, 1);
+        QCOMPARE(diagnostics->streamKills.load(), uint64_t(0)); QCOMPARE(diagnostics->streamLagMaxSec.load(), 0.0);
     }
     void live_config() {
         Fixture f(1, 10240); LiveConfig config; config.maxSegmentMs = 320; config.revisableCues = 0; f.submit(true, config); f.finish();

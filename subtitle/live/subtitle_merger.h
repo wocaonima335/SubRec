@@ -101,6 +101,13 @@ public:
     void onSplice(int64_t at16k);                   // = doc.addHardBoundary + LocalAgreement::reset + 清除当前句显示
     void onHostRestarted();                         // LocalAgreement::reset + 清除当前句显示
 
+    // ---- T14 追加（A8，O15 §5.5；docs/subtitle/interface-contract.md §8）----
+    // onStream：流式显示句，不经过 LocalAgreement。同一 utt 的新文本不是旧文本的前缀扩展时替换并计入
+    // streamRevisions()。显示规则（实色/浅色、final 接管、L1+/splice/重启清空流式显示）由工作包 H（T17）实现；
+    // T14 桩只记录最近一条更新与修订计数，不改变 current()。
+    void onStream(const StreamUpdate &);
+    uint64_t streamRevisions() const;               // 本 Job 内流式句被非前缀改写的次数（诊断 A9）
+
 private:                                            // 私有成员归实现方 H，可自由调整
     SubtitleDocument &m_doc;
     CueConfig m_cueConfig;
@@ -114,6 +121,8 @@ private:                                            // 私有成员归实现方 
     bool m_finalPending = false;
     uint64_t m_flushedRevision = 0;
     int64_t m_lastFlushMs = 0;
+    std::optional<StreamUpdate> m_stream;           // 最近一条流式更新（T14 桩）
+    uint64_t m_streamRevisions = 0;
 };
 
 } // namespace subtitle

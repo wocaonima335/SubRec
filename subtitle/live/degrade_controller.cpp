@@ -24,6 +24,7 @@ void DegradeController::clearSustain()
     m_rtfSince.reset();
     m_cpuSince.reset();
     m_recoverySince.reset();
+    m_streamLagSince.reset();
 }
 
 bool DegradeController::recordingUnhealthy(const LoadSample &sample)
@@ -107,8 +108,14 @@ std::optional<std::pair<DegradeLevel, std::string>> DegradeController::tickImpl(
         const bool lag = sustained(s.lagSec > t.l0l1LagSec, s.nowMs, t.l0l1LagHoldMs, m_lagSince);
         const bool rtf = sustained(s.rtfEwma > t.l0l1Rtf, s.nowMs, t.l0l1RtfHoldMs, m_rtfSince);
         const bool cpu = sustained(s.sysCpu > t.l0l1SysCpu, s.nowMs, t.l0l1SysCpuHoldMs, m_cpuSince);
+        // T14 (A5/A6): no value means no timing; the timer restarts once a value returns.
+        // Without a value this is always false, so the existing transitions are unchanged.
+        const bool streamLag = sustained(s.streamLagSec && *s.streamLagSec > t.l0l1StreamLagSec, s.nowMs,
+                                         t.l0l1StreamLagHoldMs, m_streamLagSince);
         if (intervalReady && (lag || rtf || cpu))
             return change(DegradeLevel::L1FinalOnly, lag ? "lag" : rtf ? "rtf" : "sysCpu");
+        if (intervalReady && streamLag)
+            return change(DegradeLevel::L1FinalOnly, "streamLag");
     } else if (m_level == DegradeLevel::L1FinalOnly) {
         const bool lag = sustained(s.lagSec > t.l1l2LagSec, s.nowMs, t.l1l2LagHoldMs, m_lagSince);
         const bool rtf = sustained(s.rtfEwma > t.l1l2Rtf, s.nowMs, t.l1l2RtfHoldMs, m_rtfSince);

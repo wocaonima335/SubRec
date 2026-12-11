@@ -42,6 +42,7 @@ template <> constexpr const char *nameOf<Done>() { return "done"; }
 template <> constexpr const char *nameOf<Cancelled>() { return "cancelled"; }
 template <> constexpr const char *nameOf<Error>() { return "error"; }
 template <> constexpr const char *nameOf<Log>() { return "log"; }
+template <> constexpr const char *nameOf<StreamMsg>() { return "stream"; }
 } // namespace
 
 const char *typeName(const Message &m) noexcept
@@ -552,6 +553,42 @@ bool decodeVad(const Jv &o, VadConfig &vad, Status *err)
     return true;
 }
 
+// T14（A4）：load.request.stream。engineId 必需（与 request 相同的约定），其余可选取结构体默认值；
+// kind 不在协议层校验，宿主不认识时回 loaded.streamFallbackReason。
+bool decodeStreamRequest(const Jv &o, StreamRequest &r, Status *err)
+{
+    if (!getString(o, "engineId", r.engineId, true, err)) return false;
+    if (!getString(o, "modelId", r.modelId, false, err)) return false;
+    std::string dir;
+    if (!getString(o, "modelDir", dir, false, err)) return false;
+    if (o.find("modelDir"))
+        r.modelDir = std::filesystem::u8path(dir);
+    if (!getString(o, "kind", r.kind, false, err)) return false;
+    int64_t i = 0;
+    if (!getInt(o, "threads", i, false, err)) return false;
+    if (o.find("threads"))
+        r.threads = static_cast<int>(i);
+    if (const Jv *e = o.find("endpoint")) {
+        if (e->kind != Jv::Obj) {
+            if (err)
+                *err = hpe("bad object field: endpoint");
+            return false;
+        }
+        const auto intField = [&](const char *key, int &dst) -> bool {
+            if (!getInt(*e, key, i, false, err))
+                return false;
+            if (e->find(key))
+                dst = static_cast<int>(i);
+            return true;
+        };
+        if (!intField("rule1SilenceMs", r.endpoint.rule1SilenceMs)
+            || !intField("rule2SilenceMs", r.endpoint.rule2SilenceMs)
+            || !intField("rule3MaxMs", r.endpoint.rule3MaxMs))
+            return false;
+    }
+    return true;
+}
+
 bool decodeEngineRequest(const Jv &o, EngineRequest &r, Status *err)
 {
     if (!getString(o, "engineId", r.engineId, true, err))
@@ -589,6 +626,18 @@ bool decodeEngineRequest(const Jv &o, EngineRequest &r, Status *err)
         return false;
     }
     if (!getString(o, "initialPrompt", r.initialPrompt, false, err)) return false;
+    // T14（A4）：缺省 = 不启用流式。先按键查找，键缺失时完全不触碰 err（旧消息的解码路径不变）。
+    if (const Jv *s = o.find("stream")) {
+        if (s->kind != Jv::Obj) {
+            if (err)
+                *err = hpe("bad object field: stream");
+            return false;
+        }
+        StreamRequest stream;
+        if (!decodeStreamRequest(*s, stream, err))
+            return false;
+        r.stream = std::move(stream);
+    }
     return true;
 }
 
@@ -712,6 +761,8 @@ std::string encode(const Message &m)
             s += ']';
             o.raw("gpus", s);
         }
+        if (!h->features.empty())   // T14（A1）：空时不编码，与旧消息逐字节一致
+            o.raw("features", strArray(h->features));
         return o.done();
     }
     if (const auto *d = std::get_if<Load>(&m)) {
@@ -732,6 +783,22 @@ std::string encode(const Message &m)
         req.str("backend", backendName(r.backend));
         req.raw("vad", vad.done());
         req.str("initialPrompt", r.initialPrompt);
+        if (r.stream) {   // T14（A4）：nullopt 时不编码，与旧消息逐字节一致
+            const StreamRequest &q = *r.stream;
+            Obj endpoint;
+            endpoint.i64("rule1SilenceMs", q.endpoint.rule1SilenceMs);
+            endpoint.i64("rule2SilenceMs", q.endpoint.rule2SilenceMs);
+            endpoint.i64("rule3MaxMs", q.endpoint.rule3MaxMs);
+            Obj stream;
+            stream.str("engineId", q.engineId);
+            stream.str("modelId", q.modelId);
+            if (!q.modelDir.empty())
+                stream.str("modelDir", q.modelDir.u8string());
+            stream.str("kind", q.kind);
+            stream.i64("threads", q.threads);
+            stream.raw("endpoint", endpoint.done());
+            req.raw("stream", stream.done());
+        }
         const LiveConfig &c = d->live;
         Obj live;
         live.i64("partialIntervalMs", c.partialIntervalMs);
@@ -843,6 +910,10 @@ std::string encode(const Message &m)
         o.i64("loadMs", p->loadMs);
         if (!p->fallbackReason.empty())
             o.str("fallbackReason", p->fallbackReason);
+        if (p->streamLoadMs)   // T14（A2）：缺省时不编码，与旧消息逐字节一致
+            o.i64("streamLoadMs", *p->streamLoadMs);
+        if (!p->streamFallbackReason.empty())
+            o.str("streamFallbackReason", p->streamFallbackReason);
         return o.done();
     }
     if (const auto *p = std::get_if<Heartbeat>(&m)) {
@@ -929,6 +1000,22 @@ std::string encode(const Message &m)
         o.str("text", p->text);
         return o.done();
     }
+    if (const auto *p = std::get_if<StreamMsg>(&m)) {   // T14（A3）
+        const StreamUpdate &s = p->seg;
+        Obj o;
+        o.str("type", type);
+        o.u64("jobId", s.job);
+        o.i64("utt", s.utt);
+        o.i64("b16k", s.begin16k);
+        o.i64("upto16k", s.upto16k);
+        o.str("text", s.text);
+        o.raw("tokens", encodeWords(s.tokens, false));
+        o.boolean("endpoint", s.endpoint);
+        o.f32("decodeMs", s.decodeMs);
+        if (!s.fault.empty())
+            o.str("fault", s.fault);
+        return o.done();
+    }
     Obj o;
     o.str("type", type);
     return o.done();
@@ -1002,6 +1089,17 @@ std::optional<Message> decode(std::string_view line, Status *err)
             }
         } else if (!st.ok()) {
             return std::nullopt;
+        }
+        // T14（A1）：先按键查找，键缺失时不触碰 st（旧消息的解码路径不变）。
+        if (const Jv *v = root.find("features")) {
+            if (v->kind != Jv::Arr)
+                return fail("bad array field: features");
+            h.features.reserve(v->arr.size());
+            for (const Jv &f : v->arr) {
+                if (f.kind != Jv::Str)
+                    return fail("features entry is not a string");
+                h.features.push_back(f.str);
+            }
         }
         out = std::move(h);
     } else if (type == "load") {
@@ -1117,6 +1215,12 @@ std::optional<Message> decode(std::string_view line, Status *err)
         if (!getString(root, "backend", p.backend, true, &st)) { if (err) *err = st; return std::nullopt; }
         if (!getInt(root, "loadMs", p.loadMs, true, &st)) { if (err) *err = st; return std::nullopt; }
         if (!getString(root, "fallbackReason", p.fallbackReason, false, &st)) { if (err) *err = st; return std::nullopt; }
+        if (root.find("streamLoadMs")) {   // T14（A2）
+            int64_t ms = 0;
+            if (!getInt(root, "streamLoadMs", ms, true, &st)) { if (err) *err = st; return std::nullopt; }
+            p.streamLoadMs = ms;
+        }
+        if (!getString(root, "streamFallbackReason", p.streamFallbackReason, false, &st)) { if (err) *err = st; return std::nullopt; }
         out = std::move(p);
     } else if (type == "hb") {
         Heartbeat p;
@@ -1228,6 +1332,32 @@ std::optional<Message> decode(std::string_view line, Status *err)
         Log p;
         if (!getString(root, "level", p.level, true, &st)) { if (err) *err = st; return std::nullopt; }
         if (!getString(root, "text", p.text, true, &st)) { if (err) *err = st; return std::nullopt; }
+        out = std::move(p);
+    } else if (type == "stream") {   // T14（A3）：jobId / utt / b16k / upto16k 必需，其余可选
+        StreamMsg p;
+        StreamUpdate &s = p.seg;
+        int64_t job = 0;
+        if (!getInt(root, "jobId", job, true, &st)) { if (err) *err = st; return std::nullopt; }
+        s.job = static_cast<JobId>(job);
+        if (!getInt(root, "utt", s.utt, true, &st)) { if (err) *err = st; return std::nullopt; }
+        if (!getInt(root, "b16k", s.begin16k, true, &st)) { if (err) *err = st; return std::nullopt; }
+        if (!getInt(root, "upto16k", s.upto16k, true, &st)) { if (err) *err = st; return std::nullopt; }
+        if (!getString(root, "text", s.text, false, &st)) { if (err) *err = st; return std::nullopt; }
+        if (const Jv *v = root.find("tokens")) {
+            if (v->kind != Jv::Arr)
+                return fail("bad array field: tokens");
+            if (!decodeWords(v->arr, s.tokens, &st)) {
+                if (err)
+                    *err = st;
+                return std::nullopt;
+            }
+        }
+        if (!getBool(root, "endpoint", s.endpoint, false, &st)) { if (err) *err = st; return std::nullopt; }
+        double decodeMs = 0;
+        if (!getDouble(root, "decodeMs", decodeMs, false, &st)) { if (err) *err = st; return std::nullopt; }
+        if (root.find("decodeMs"))
+            s.decodeMs = static_cast<float>(decodeMs);
+        if (!getString(root, "fault", s.fault, false, &st)) { if (err) *err = st; return std::nullopt; }
         out = std::move(p);
     } else {
         if (err)

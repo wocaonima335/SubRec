@@ -98,3 +98,17 @@ Windows CI：`.github/workflows/windows-build.yml` 的 build job 在「Configure
    `SubtitleDocument::hardBoundaries16k/setSentenceState/setRefineTotal`；`SubtitleMerger::setLiveConfig/onSplice/onHostRestarted`；
    `SubtitleJobRunner::setLiveConfig/restoreLive` 与信号 `currentSplitChanged`。
 5. **包 K（Glossary / EventTags / ItnExtra）维持 ZCode 终端**（见 §1 说明）。
+
+## 7. M0 追加记录（2026-12，流式双通道方案 C）
+
+1. **§10 接口约定迁入仓库**（用户批准）：`design-live-v2.md` §10 原文与此后的全部追加改由 `docs/subtitle/interface-contract.md`
+   维护，以仓库版本为准。§4 第 1 条「同步 `design-live-v2.md` §10」此后即指同步 `interface-contract.md`。
+2. **G2 追认 rec 误判修复 1aef1cd**（本仓库等价提交 `c7f6484`）对冻结头文件的追加，并入 M0 基线：`degrade_controller.h`
+   `tick(LoadSample, RecordingHealthDecision)` 重载与私有 `tickImpl`；`subtitle_job_runner.h` / `subtitle_service.h` 的带
+   `RecordingEvidence` 重载；新头文件 `subtitle/live/recording_health.h`。明细见 `interface-contract.md` §1.2。
+3. **T14 / WP-3.1 落地 A1–A9**（G0 预批）及两处附带追加（G2 批准：`subtitle_types.h` 补 `<optional>`、`subtitle_metatypes.h`
+   补 `StreamUpdate` 元类型）。全部是纯追加，既有成员、签名、默认值、语义不变；protocol 仍为 2。定稿决策、类型、默认值、
+   JSON 示例与各项提供方 / 使用方见 `interface-contract.md` §0、§2–§9；协议字段见 `ipc-protocol.md` §3、§4、§4.1。
+4. T14 后续包（v3 WBS）：T16 C2 宿主流式线程（A1–A3）、T17 H `onStream`（A8）、T18 AutoTest 诊断（A9）、
+   T19 D runner/client（A1–A4、A7）、T20 W 降级（A5、A6）、T21 E/F 模型条目与设置（A4 `StreamRequest`）。
+   `IStreamEngine` 属 C 包内部接口（`tools/asr_host/src/`，不冻结），由 T15 提供，T14 不涉及。

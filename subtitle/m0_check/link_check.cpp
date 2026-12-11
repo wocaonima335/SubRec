@@ -163,6 +163,8 @@ int main()
     (void)merger.finalize("a.srt", SrtOptions{});
     (void)merger.finalizeRefined("a.srt", SrtOptions{}, false);
     (void)SubtitleMerger::resumeFromPart("a.srt.part", doc);
+    merger.onStream(StreamUpdate{});            // T14（A8）
+    (void)merger.streamRevisions();
 
     // ---- W ----
     DegradeController dc(DegradeThresholds{});
@@ -192,6 +194,7 @@ int main()
     expect(!proto::acceptedByRole(proto::Message{proto::Append{}}, proto::kRoleRefine), "acceptedByRole refine");
     expect(proto::acceptedByRole(proto::Message{proto::Refine{}}, proto::kRoleRefine), "acceptedByRole refine2");
     expect(proto::parseBackend(proto::backendName(Backend::Vulkan)) == Backend::Vulkan, "backend roundtrip");
+    expect(std::string(proto::typeName(proto::Message{proto::StreamMsg{}})) == "stream", "proto::typeName stream");   // T14（A3）
 
     std::printf(failures ? "subtitle_m0_link_check: %d failure(s)\n" : "subtitle_m0_link_check: OK\n", failures);
     return failures ? 1 : 0;

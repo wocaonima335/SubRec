@@ -67,6 +67,7 @@ struct ClientState : QObject {
     int logBytes = 0, throttle = 200;
     QByteArray input;
     bool invalid = false, greeted = false;
+    QStringList features;                   // T14（A7）：hostFeatures() 的存储（头文件 private 段冻结）
     std::map<JobId, qint64> pending;
     QElapsedTimer protocolWindow;
     std::map<std::string, quint64> messageCounts;
@@ -95,7 +96,7 @@ struct ClientState : QObject {
         if (const auto a = std::get_if<proto::Append>(&msg)) { appendJob = a->jobId; appendWatermark = a->committed16k; }
         if (const auto f = std::get_if<proto::Finish>(&msg)) { finishJob = f->jobId; finishWatermark = f->total16k; }
         const bool frequent = type == "append" || type == "hb" || type == "busy" || type == "partial"
-            || type == "final" || type == "progress" || type == "log";
+            || type == "final" || type == "progress" || type == "log" || type == "stream";
         if (!frequent) {
             // Only these command payloads contain exclusively numeric control data.
             const bool control = type == "setLevel" || type == "splice" || type == "finish"
@@ -167,7 +168,11 @@ struct ClientState : QObject {
                 trace(*msg, false);
                 if (auto h = std::get_if<proto::Hello>(&*msg)) {
                     if (h->protocol != proto::kProtocolVersion) { bad(ErrorCode::HostVersionMismatch, "ASR protocol version mismatch"); break; }
-                    if (!greeted) { greeted = true; QStringList backends; for (auto &b : h->backends) backends << QString::fromStdString(b); emit q->ready(backends); }
+                    if (!greeted) {
+                        greeted = true; QStringList backends; for (auto &b : h->backends) backends << QString::fromStdString(b);
+                        features.clear(); for (auto &f : h->features) features << QString::fromStdString(f);   // 先于 ready 填好
+                        emit q->ready(backends);
+                    }
                 } else if (!greeted && !std::holds_alternative<proto::Error>(*msg) && !std::holds_alternative<proto::Log>(*msg)) {
                     bad(ErrorCode::HostProtocolError, "Message before hello"); break;
                 } else if (auto v = std::get_if<proto::Loaded>(&*msg)) emit q->loaded(QString::fromStdString(v->backend), QString::fromStdString(v->fallbackReason));
@@ -180,6 +185,7 @@ struct ClientState : QObject {
                 else if (auto v = std::get_if<proto::Cancelled>(&*msg)) emit q->jobCancelled(v->jobId);
                 else if (auto v = std::get_if<proto::Error>(&*msg)) emit q->failed(v->jobId, v->code, QString::fromStdString(v->message));
                 else if (auto v = std::get_if<proto::Log>(&*msg)) emit q->hostLog(QString::fromStdString(v->level), QString::fromStdString(v->text));
+                else if (auto v = std::get_if<proto::StreamMsg>(&*msg)) emit q->streamReady(v->seg);   // T14（A7）：fault 随 seg 透传
             }
             protocolSummary();
             if (input.size() > qsizetype(proto::kMaxLineBytes)) bad(ErrorCode::HostProtocolError, "Protocol line exceeds 1 MiB");
@@ -200,7 +206,7 @@ void AsrHostClient::setExtraArguments(const QStringList &args) { m_extraArgs = a
 void AsrHostClient::start(bool lowPriority) {
     auto s = state(this);
     if (isRunning()) return;
-    s->input.clear(); s->invalid = s->greeted = false;
+    s->input.clear(); s->invalid = s->greeted = false; s->features.clear();
     s->protocolWindow.start(); s->messageCounts.clear(); s->diagnosticPid = 0; s->appendJob = s->finishJob = 0;
     s->appendWatermark = s->finishWatermark = -1; s->lastWrite = s->peakQueued = 0;
     s->writeAnomalies = 0; s->queueHigh = s->writeShort = s->sendSkipped = false;
@@ -239,6 +245,7 @@ void AsrHostClient::stop(int graceMs) {
 }
 void AsrHostClient::kill() { state(this)->process.kill(); }
 bool AsrHostClient::isRunning() const { return state(this)->process.state() != QProcess::NotRunning; }
+QStringList AsrHostClient::hostFeatures() const { return state(this)->features; }
 void AsrHostClient::load(const EngineRequest &r, const LiveConfig &l) { auto s = state(this); s->throttle = std::max(0, l.appendThrottleMs); s->send(proto::Load{r, l, {}}); }
 void AsrHostClient::open(JobId id, const QString &path, qint64 r, qint64 c, bool live) { state(this)->send(proto::Open{id, path.toUtf8().toStdString(), r, c, live}); }
 void AsrHostClient::append(JobId id, qint64 n) {

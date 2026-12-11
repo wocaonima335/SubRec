@@ -124,6 +124,41 @@ private slots:
         c.setLevel(7, DegradeLevel::L1FinalOnly, 1, 0); c.pauseJob(7); c.resumeJob(7); c.finish(7, 32);
         QTRY_COMPARE(done.size(), 1); c.cancel(7); QTRY_COMPARE(cancelled.size(), 1); c.stop(200); QTRY_VERIFY(!c.isRunning());
     }
+    // T14 (A1/A3/A7): hostFeatures() is filled before ready; stream messages reach streamReady with fault.
+    void stream_ready() {
+        AsrHostClient c(FAKEHOST_EXE);
+        c.setExtraArguments({"--script=" + script(
+            "expect hello\n"
+            "send {\"type\":\"hello\",\"protocol\":2,\"version\":\"fake\",\"backends\":[\"cpu\"],\"features\":[\"stream\"]}\n"
+            "send {\"type\":\"stream\",\"jobId\":7,\"utt\":0,\"b16k\":0,\"upto16k\":16000,\"text\":\"今天\","
+            "\"tokens\":[{\"t\":\"今\",\"b\":0,\"e\":300}],\"endpoint\":false,\"decodeMs\":2.5}\n"
+            "send {\"type\":\"stream\",\"jobId\":7,\"utt\":0,\"b16k\":0,\"upto16k\":16000,\"fault\":\"engine exception\"}\n")});
+        QStringList featuresAtReady;
+        connect(&c, &AsrHostClient::ready, this, [&] { featuresAtReady = c.hostFeatures(); });
+        QSignalSpy ready(&c, &AsrHostClient::ready), stream(&c, &AsrHostClient::streamReady), errors(&c, &AsrHostClient::failed);
+        c.start(false); QTRY_COMPARE(ready.size(), 1); QCOMPARE(featuresAtReady, QStringList{"stream"});
+        QTRY_COMPARE(stream.size(), 2); QCOMPARE(errors.size(), 0);
+        const auto u = stream[0][0].value<StreamUpdate>();
+        QVERIFY(u.job == 7 && u.utt == 0 && u.begin16k == 0 && u.upto16k == 16000);
+        QCOMPARE(QString::fromStdString(u.text), QString::fromUtf8("今天")); QCOMPARE(int(u.tokens.size()), 1);
+        QVERIFY(!u.endpoint); QVERIFY(u.fault.empty());
+        const auto f = stream[1][0].value<StreamUpdate>();
+        QCOMPARE(QString::fromStdString(f.fault), QString("engine exception"));
+        c.stop(200); QTRY_VERIFY(!c.isRunning());
+        QCOMPARE(c.hostFeatures(), QStringList{"stream"});   // kept until the next start
+    }
+    void features_old_host() {
+        // An old host (hello without features) reports none, also after a newer host ran before.
+        AsrHostClient c(FAKEHOST_EXE);
+        c.setExtraArguments({"--script=" + script("expect hello\nsend {\"type\":\"hello\",\"protocol\":2,\"features\":[\"stream\"]}\n")});
+        QSignalSpy ready(&c, &AsrHostClient::ready);
+        c.start(false); QTRY_COMPARE(ready.size(), 1); QCOMPARE(c.hostFeatures(), QStringList{"stream"});
+        c.stop(200); QTRY_VERIFY(!c.isRunning());
+        c.setExtraArguments({"--script=" + script("expect hello\nreply-hello\n")});
+        c.start(false); QVERIFY(c.hostFeatures().isEmpty()); QTRY_COMPARE(ready.size(), 2);
+        QVERIFY(c.hostFeatures().isEmpty());
+        c.stop(200); QTRY_VERIFY(!c.isRunning());
+    }
 #ifdef Q_OS_WIN
     void job_object_parent_death() {
         auto p = script("expect hello\nreply-hello\nhang\n"); auto pidFile = dir.filePath("pid");
