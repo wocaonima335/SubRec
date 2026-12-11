@@ -12,6 +12,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <utility>
@@ -53,5 +54,44 @@ std::unique_ptr<IAsrEngine> createEngine(const std::string &engineId, const std:
                                          subtitle::Status *err);
 // VAD 工厂：M1 = Silero v6（经 sherpa-onnx）；fake 引擎配套的能量阈值 VAD 用于测试。
 std::unique_ptr<IVad> createVad(const subtitle::EngineRequest &, subtitle::Status *err);
+
+// T15：仅 C 包内部使用；待 G2 审批后由 T16 映射协议，不进入 M0 冻结头文件。
+struct StreamRequest {
+    std::string engineId;
+    std::string modelId;
+    std::filesystem::path modelDir;
+    std::string kind = "zipformer2-ctc";
+    int threads = 1; // 保留请求字段；流式后端固定使用一个线程。
+    struct Endpoint {
+        int rule1SilenceMs = 2400;
+        int rule2SilenceMs = 500;
+        int rule3MaxMs = 20000;
+    } endpoint;
+    std::string fakeOptions;
+};
+
+struct StreamResult {
+    std::string text; // 本句累计 UTF-8 文本。
+    std::vector<subtitle::Word> tokens; // 绝对毫秒；无时间戳时为空。
+};
+
+// 除 requestCancel 外均由流式工作线程串行调用；取消持续到下一次 load。
+// begin 新开一句，不清除取消。void 接口的运行错误由线程入口捕获，交 T16 处理故障。
+class IStreamEngine {
+public:
+    virtual ~IStreamEngine() = default;
+    virtual subtitle::Status load(const StreamRequest &, std::string *backendUsed) = 0;
+    virtual void begin(int64_t at16k) = 0;
+    virtual void accept(const float *pcm16k, size_t n) = 0;
+    virtual void decodeAvailable() = 0;
+    virtual StreamResult result() const = 0;
+    virtual bool endpoint() const = 0;
+    virtual void inputFinished() = 0;
+    virtual void requestCancel() noexcept = 0;
+};
+
+std::unique_ptr<IStreamEngine> createStreamEngine(const std::string &engineId,
+                                                 const std::string &fakeOptions,
+                                                 subtitle::Status *err);
 
 } // namespace asrhost

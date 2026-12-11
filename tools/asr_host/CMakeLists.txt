@@ -38,6 +38,11 @@ option(SUBREC_ASR_WITH_SHERPA "Build the SenseVoice and Silero engines using the
 add_library(subrec_asr_core STATIC
     src/asr_engine.h
     src/asr_engine.cpp
+    src/stream_engine.cpp
+    src/engine_fake_stream.h
+    src/engine_fake_stream.cpp
+    src/stream_channel.h
+    src/stream_channel.cpp
     src/engine_fake.h
     src/engine_fake.cpp
     src/fake_hooks.h
@@ -67,7 +72,8 @@ if(SUBREC_ASR_WITH_SHERPA)
     if(NOT SHERPA_ONNX_INCLUDE_DIR OR NOT SHERPA_ONNX_C_API_LIBRARY)
         message(FATAL_ERROR "SUBREC_ASR_WITH_SHERPA=ON requires the local sherpa-onnx C API header and library. Set SHERPA_ONNX_ROOT to a distribution containing include/sherpa-onnx/c-api/c-api.h and lib/sherpa-onnx-c-api.")
     endif()
-    target_sources(subrec_asr_core PRIVATE src/engine_sherpa.h src/engine_sherpa.cpp)
+    target_sources(subrec_asr_core PRIVATE src/engine_sherpa.h src/engine_sherpa.cpp
+        src/engine_sherpa_stream.h src/engine_sherpa_stream.cpp)
     target_compile_definitions(subrec_asr_core PUBLIC SUBREC_ASR_HAS_SHERPA=1)
     target_include_directories(subrec_asr_core PUBLIC "${SHERPA_ONNX_INCLUDE_DIR}")
     target_link_libraries(subrec_asr_core PUBLIC "${SHERPA_ONNX_C_API_LIBRARY}")

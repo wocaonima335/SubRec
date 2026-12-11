@@ -17,6 +17,7 @@ add_executable(asr_host_tests
     test_protocol.cpp
     test_options.cpp
     test_fake_engine.cpp
+    test_stream.cpp
     test_fake_host.cpp
     test_host_live.cpp
     test_segment_budget.cpp
@@ -27,13 +28,31 @@ target_include_directories(asr_host_tests PRIVATE
     "${SUBREC_ASR_REPO_ROOT}/tools/asr_host"
     "${SUBREC_ASR_REPO_ROOT}/tools/asr_host/src")
 target_link_libraries(asr_host_tests PRIVATE subrec_asr_core)
+add_executable(asr_stream_test_child stream_test_child.cpp)
+target_link_libraries(asr_stream_test_child PRIVATE subrec_asr_core)
+add_dependencies(asr_host_tests asr_stream_test_child)
+
 target_compile_definitions(asr_host_tests PRIVATE
+    SUBREC_ASR_STREAM_CHILD="$<TARGET_FILE:asr_stream_test_child>"
+    SUBREC_ASR_TEST_EXE="$<TARGET_FILE:asr_host_tests>"
     SUBREC_ASR_EXE="$<TARGET_FILE:subrec-asr>"
     SUBREC_ASR_FAKEHOST_EXE="$<TARGET_FILE:subrec-asr-fakehost>")
 add_dependencies(asr_host_tests subrec-asr subrec-asr-fakehost)
 
 # 每个用例一个 ctest 条目（超时：崩溃/挂起类必须设置，其余 60 s 兜底）
 set(ASR_HOST_TEST_CASES
+    stream_fake_utt_monotonic
+    stream_fake_text_cumulative
+    stream_throttle_200ms
+    stream_splice_endpoint
+    stream_disabled_no_events
+    stream_restart_from_committed_minus_2s
+    stream_backlog_jump
+    stream_fake_crash_at
+    stream_fake_hang
+    stream_fake_options_parse
+    stream_fake_silence_endpoint
+    stream_load_without_stream_baseline
     proto_roundtrip_all_messages
     proto_roundtrip_load_engine_request
     proto_roundtrip_partial_tokens
@@ -111,8 +130,11 @@ set(ASR_HOST_TEST_CASES
 
 set(ASR_HOST_NEEDS_MODEL_CASES "")
 if(SUBREC_ASR_WITH_SHERPA)
-    target_sources(asr_host_tests PRIVATE test_sherpa_engine.cpp test_sherpa_model.cpp)
+    target_sources(asr_host_tests PRIVATE test_sherpa_engine.cpp test_sherpa_model.cpp test_sherpa_stream.cpp)
     list(APPEND ASR_HOST_TEST_CASES
+        stream_sherpa_config_mapping
+        stream_sherpa_missing_model
+        stream_paraformer_is_final
         sherpa_missing_model_files
         sherpa_model_resolution
         sherpa_missing_vad_model
@@ -140,6 +162,8 @@ endforeach()
 
 # 崩溃/挂起/慢速注入类：收紧超时，防止 ctest 卡死
 set_tests_properties(
+    stream_fake_crash_at
+    stream_fake_hang
     fault_crash_at_seg
     fault_oom_at_seg
     fault_illegal_instr_exit
