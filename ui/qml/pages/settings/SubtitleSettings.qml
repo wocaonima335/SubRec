@@ -15,6 +15,7 @@ import QtQuick.Controls.Basic
 ColumnLayout {
     id: root
     spacing: Theme.space16
+    readonly property var streamModel: ModelCatalog.streamModel
 
     // TODO(U8): rows.
     Text {
@@ -169,6 +170,48 @@ ColumnLayout {
         color: Theme.textTertiary
         font: Theme.captionFont
         wrapMode: Text.WordWrap
+    }
+    FormRow {
+        id: streamSetting
+        objectName: "streamModelSetting"
+        title: "流式字幕草稿（实验性）"
+        description: streamRow.modelId.length > 0 ? (root.streamModel.summary || "") : "流式模型不可用"
+        extraText: streamRow.selected && streamRow.status !== "installed" ? "模型未就绪，录制时仍使用原有识别方式。" : ""
+        control: AppSwitch {
+            objectName: "streamModelSwitch"
+            Accessible.name: streamSetting.title
+            backendChecked: streamRow.selected
+            enabled: streamRow.modelId.length > 0 && !SubtitleView.settingsLocked
+            onToggledTo: function (value) {
+                ModelCatalog.streamModelId = value ? streamRow.modelId : "";
+            }
+        }
+    }
+    ModelRow {
+        id: streamRow
+        objectName: "streamModelRow"
+        Layout.fillWidth: true
+        visible: modelId.length > 0
+        stream: true
+        modelId: root.streamModel.modelId || ""
+        displayName: root.streamModel.displayName || ""
+        summary: root.streamModel.sizeText || ""
+        status: root.streamModel.downloadState === "ready" ? "installed" : (root.streamModel.downloadState || "notInstalled")
+        progress: root.streamModel.progress || 0
+        bytesDone: root.streamModel.bytesDone || 0
+        bytesTotal: root.streamModel.bytesTotal || 0
+        selected: modelId.length > 0 && ModelCatalog.streamModelId === modelId
+        inUse: root.streamModel.inUse || false
+    }
+    Text {
+        objectName: "streamModelError"
+        Layout.fillWidth: true
+        visible: streamRow.status === "failed" && text.length > 0
+        text: root.streamModel.errorText || ""
+        textFormat: Text.PlainText
+        wrapMode: Text.Wrap
+        color: Theme.dangerFg
+        font: Theme.captionFont
     }
     FormGroupTitle {
         text: "字幕格式与性能"

@@ -12,9 +12,9 @@ G1 选项 2 只选用 `streaming-paraformer-bilingual-zh-en-int8`。`models.json
 - `supplement.md` §1.1 记录的实际单文件下载地址为 `https://huggingface.co/csukuangfj/sherpa-onnx-streaming-paraformer-bilingual-zh-en/resolve/main/<file>`，镜像 `https://hf-mirror.com/` 使用相同路径。清单沿用 SenseVoice 惯例，将两源的 `main` 固定为 T13 §8.2、§10 所列 commit `8e40c43232a1c5c66c82111efc5820d3accca11b`。两个 ONNX 的 SHA256 与该 commit 的 HF LFS 一致；`tokens.txt` 非 LFS，以 PC3 实测为准。
 - T13 §8.0、§8.5、§8.6：许可页通过 Qt 资源提供两份原文。Apache-2.0 全文复用仓库的 `packaging/licenses/asr/sherpa-onnx.LICENSE`；FunASR v1.1 原文的 SHA256 为 `7dba975a2069691db4992b0592d70828b330d2f8a30a71450f4e152a554e84f8`。更新许可须复核原文和署名，不能沿用旧摘要的接受记录。
 
-## 设置页 C++ 接口
+## 设置页接入
 
-1. `ModelCatalog.streamModelId` 读写 `asr/streamModelId`，缺省 `""`（关）。开启时写 `ModelCatalog.streamModel.modelId`，关时写空串。仅影响下一次录制，录制及收尾锁定期间不可改。设置页开关、状态和下载按钮的 QML 绑定留待接入。
+1. 新 UI「设置 → AI 字幕 → 流式字幕草稿（实验性）」通过 `ModelCatalog.streamModelId` 读写 `asr/streamModelId`，缺省 `""`（关）。开启时写 `ModelCatalog.streamModel.modelId`，关闭时写空串，切换不会发起下载。仅影响下一次录制，录制及收尾锁定期间不可改。流式模型行独立于定稿模型单选框，可通过「许可与署名」查看原文。
 2. `ModelCatalog.streamModel` 与 `modelInfo(id)` 提供 `displayName`、`attribution`、`licenseName`、`licenseText`（保留名称要求、署名、两份原文）、`licenseUrl`、`apacheLicenseUrl`、`licenseSha256`、`licenseAccepted`、进度及 `errorText`。监听 `catalogChanged`；底层是 `ModelManager` 的 `streamModels` 动态属性和既有 `modelsChanged` 信号。
 3. `downloadState` 为 `notInstalled`、`downloading`（含校验）、`ready`、`failed`（含 stale 或安装后许可失效）。`status` 保留原始细分状态。流式下载不占用定稿模型列表或改变定稿可用性。
 4. 显式调用 `requestDownload(id)` 触发 `licenseRequired`，复用现有 D3 对话框。仅在展示本次条款并确认后调用 `acceptLicenseAndDownload(id)`。UI 沿用 `asr/licenseAccepted/<id>` 和 `asr/licenseVersion/<id>`；下载器和加载入口以模型根目录 `license-accepted.json` 中该 ID 的 `版本:MODEL_LICENSE摘要` 为准。取消、删除沿用 `cancelDownload`、`remove`。

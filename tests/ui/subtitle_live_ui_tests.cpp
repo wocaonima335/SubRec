@@ -62,6 +62,14 @@ class OrderManager : public QObject {
 public:
     QString statusValue = "installed";
     QStringList calls;
+    QVariantMap stream;
+    void setStreamState(const QString &phase, const QString &error = {})
+    {
+        stream["downloadState"] = phase;
+        stream["errorText"] = error;
+        setProperty("streamModels", QVariantList{stream});
+        emit changed();
+    }
     QVariantList models() const
     {
         return {QVariantMap{{"modelId", "sensevoice-small"}, {"status", statusValue},
@@ -72,11 +80,20 @@ public:
     {
         calls << QStringLiteral("acceptLicense:") + version;
     }
-    Q_INVOKABLE void requestDownload(const QString &)
+    Q_INVOKABLE void requestDownload(const QString &modelId)
     {
         calls << QStringLiteral("requestDownload");
+        if (modelId == stream.value("modelId").toString()) {
+            setStreamState("downloading");
+            return;
+        }
         statusValue = QStringLiteral("downloading");
         emit changed();
+    }
+    Q_INVOKABLE void cancelDownload(const QString &modelId)
+    {
+        calls << "cancelDownload:" + modelId;
+        setStreamState("notInstalled");
     }
     Q_INVOKABLE QString remove(const QString &)
     {
@@ -86,6 +103,68 @@ public:
     }
 signals:
     void changed();
+};
+
+struct StreamSettingsHost {
+    QTemporaryDir directory;
+    const QString modelId = "streaming-paraformer-bilingual-zh-en-int8";
+    OrderManager manager;
+    LiveService service;
+    SubtitleView view{nullptr};
+    QQmlEngine engine;
+    ModelCatalog *catalog;
+    QSignalSpy warnings{&engine, &QQmlEngine::warnings};
+    QQmlComponent component{&engine};
+    std::unique_ptr<QObject> window;
+
+    StreamSettingsHost()
+    {
+        setUiSettingsIniPath(directory.filePath("ui.ini"));
+        manager.stream = {{"modelId", modelId}, {"role", "stream"}, {"displayName", "Paraformer"},
+                          {"summary", "中文实时字幕草稿"}, {"sizeText", "226 MB"}, {"progress", 0.42},
+                          {"licenseVersion", "1.1"}, {"licenseAccepted", false},
+                          {"licenseName", "Apache-2.0 + FunASR Model Open Source License v1.1"},
+                          {"attribution", "Paraformer / k2-fsa / csukuangfj"}};
+        manager.stream["licenseText"] = manager.stream["attribution"].toString()
+            + QStringLiteral("\nFunASR MODEL_LICENSE v1.1\n").repeated(25) + "Apache-2.0";
+        manager.setStreamState("notInstalled");
+        catalog = new ModelCatalog(&engine);
+        catalog->attach(&manager);
+        ModelCatalog::setInstance(catalog);
+        service.stateValue = "idle";
+        view.attach(&service, {});
+        view.setModelCatalog(catalog);
+        SubtitleView::setInstance(&view);
+        component.setData(R"(
+import QtQuick
+import SubRec.Ui
+Window {
+    width: 768; height: 1200; visible: true
+    SubtitleSettings { width: parent.width }
+    ContentDialogs { anchors.fill: parent }
+}
+)", QUrl("qrc:/subtitle_live_ui_tests/StreamSettings.qml"));
+        if (component.isReady())
+            window.reset(component.create());
+    }
+
+    ~StreamSettingsHost() { setUiSettingsIniPath({}); }
+
+    static QQuickItem *button(QObject *owner, const QString &label)
+    {
+        for (auto *item : owner->findChildren<QQuickItem *>()) {
+            if (item->property("text").toString() == label && item->metaObject()->indexOfSignal("clicked()") >= 0)
+                return item;
+        }
+        return nullptr;
+    }
+
+    static void click(QQuickItem *item)
+    {
+        QVERIFY(item && item->isVisible() && item->window());
+        QTest::mouseClick(item->window(), Qt::LeftButton, Qt::NoModifier,
+                          item->mapToScene(item->boundingRect().center()).toPoint());
+    }
 };
 
 // The recorder facade shape ControlBar reads (as in recorder_view_tests.cpp).
@@ -392,6 +471,129 @@ private slots:
         QVERIFY(catalog.streamModelId().isEmpty());
         QVERIFY(!openUiSettings()->contains("asr/modelId"));
         setUiSettingsIniPath({});
+    }
+
+    void streamSettingsSwitchOptIn()
+    {
+        StreamSettingsHost host;
+        QVERIFY2(host.window, qPrintable(host.component.errorString()));
+        auto *setting = host.window->findChild<QQuickItem *>("streamModelSetting");
+        auto *toggle = host.window->findChild<QQuickItem *>("streamModelSwitch");
+        QVERIFY(setting && toggle);
+        QTRY_VERIFY(toggle->isVisible() && toggle->isEnabled() && toggle->width() > 0);
+        QVERIFY(setting->property("title").toString().contains("实验性"));
+        QVERIFY(!toggle->property("checked").toBool());
+        QVERIFY(host.catalog->streamModelId().isEmpty());
+        QSignalSpy prompt(host.catalog, &ModelCatalog::licenseRequired);
+        host.click(toggle);
+        QCOMPARE(host.catalog->streamModelId(), host.modelId);
+        QVERIFY(toggle->property("checked").toBool());
+        host.view.setCapturing(true);
+        QVERIFY(!toggle->isEnabled());
+        host.view.setCapturing(false);
+        host.click(toggle);
+        QVERIFY(!toggle->property("checked").toBool());
+        QVERIFY(openUiSettings()->value("asr/streamModelId").toString().isEmpty());
+        QVERIFY(!openUiSettings()->contains("asr/modelId"));
+        QVERIFY(host.manager.calls.isEmpty());
+        QCOMPARE(prompt.count(), 0);
+        QCOMPARE(host.warnings.count(), 0);
+    }
+
+    void streamSettingsDownloadStates()
+    {
+        StreamSettingsHost host;
+        QVERIFY2(host.window, qPrintable(host.component.errorString()));
+        auto *row = host.window->findChild<QQuickItem *>("streamModelRow");
+        QVERIFY(row && row->isVisible());
+        auto *status = row->findChild<QQuickItem *>("modelStatus");
+        auto *action = row->findChild<QQuickItem *>("modelAction");
+        auto *progress = row->findChild<QQuickItem *>("modelProgress");
+        auto *error = host.window->findChild<QQuickItem *>("streamModelError");
+        QVERIFY(status && action && progress && error);
+        QTRY_VERIFY(status->isVisible() && action->isVisible() && action->width() > 0);
+        QCOMPARE(status->property("text").toString(), QString("未下载"));
+        QCOMPARE(action->property("text").toString(), QString("下载"));
+        QVERIFY(!progress->isVisible() && !error->isVisible());
+        host.manager.setStreamState("downloading");
+        QCOMPARE(status->property("text").toString(), QString("下载中"));
+        QCOMPARE(action->property("text").toString(), QString("取消"));
+        QVERIFY(progress->isVisible());
+        QCOMPARE(progress->property("value").toDouble(), 0.42);
+        host.click(action);
+        QCOMPARE(host.manager.calls, QStringList{"cancelDownload:" + host.modelId});
+        QCOMPARE(status->property("text").toString(), QString("未下载"));
+        host.manager.setStreamState("ready");
+        QCOMPARE(status->property("text").toString(), QString("就绪"));
+        QVERIFY(!action->isEnabled() && !progress->isVisible() && !error->isVisible());
+        host.click(host.button(row, "许可与署名"));
+        auto *dialog = host.window->findChild<QObject *>("modelLicenseDialog");
+        QVERIFY(dialog);
+        QTRY_VERIFY(dialog->property("opened").toBool());
+        QVERIFY(dialog->property("readOnly").toBool());
+        QVERIFY(QMetaObject::invokeMethod(dialog, "accept"));
+        QTRY_VERIFY(!dialog->property("visible").toBool());
+        host.manager.setStreamState("failed", "SHA256 校验失败");
+        QCOMPARE(status->property("text").toString(), QString("失败"));
+        QVERIFY(error->isVisible() && action->isEnabled());
+        QCOMPARE(error->property("text").toString(), QString("SHA256 校验失败"));
+        QCOMPARE(action->property("text").toString(), QString("重试"));
+        QSignalSpy prompt(host.catalog, &ModelCatalog::licenseRequired);
+        host.click(action);
+        QCOMPARE(prompt.count(), 1);
+        QCOMPARE(host.manager.calls.size(), 1);
+        QCOMPARE(host.warnings.count(), 0);
+    }
+
+    void streamSettingsLicenseGate()
+    {
+        StreamSettingsHost host;
+        QVERIFY2(host.window, qPrintable(host.component.errorString()));
+        auto *row = host.window->findChild<QQuickItem *>("streamModelRow");
+        auto *dialog = host.window->findChild<QObject *>("modelLicenseDialog");
+        QVERIFY(row && dialog);
+        auto *download = row->findChild<QQuickItem *>("modelAction");
+        QVERIFY(download);
+        QTRY_VERIFY(download->width() > 0 && download->isEnabled());
+        QSignalSpy prompt(host.catalog, &ModelCatalog::licenseRequired);
+        host.click(download);
+        QCOMPARE(prompt.count(), 1);
+        QCOMPARE(prompt.first().first().toString(), host.modelId);
+        QTRY_VERIFY(dialog->property("opened").toBool());
+        QVERIFY(!dialog->property("readOnly").toBool());
+        auto *content = dialog->property("contentItem").value<QQuickItem *>();
+        QVERIFY(content);
+        auto *scroll = dialog->findChild<QQuickItem *>("modelLicenseScroll");
+        auto *terms = dialog->findChild<QQuickItem *>("modelLicenseText");
+        auto *agreement = dialog->findChild<QQuickItem *>("modelLicenseAgreement");
+        auto *accept = host.button(content, "同意并下载");
+        QVERIFY(scroll && terms);
+        QVERIFY(agreement);
+        QVERIFY(accept);
+        QVERIFY(terms->isVisible() && terms->height() > scroll->height());
+        QVERIFY(scroll->property("contentHeight").toReal() >= terms->height());
+        QCOMPARE(terms->property("text").toString(), host.manager.stream["licenseText"].toString());
+        QVERIFY(!agreement->property("checked").toBool() && !accept->isEnabled());
+        host.click(accept);
+        QVERIFY(host.manager.calls.isEmpty());
+        host.click(agreement);
+        QVERIFY(accept->isEnabled());
+        host.click(host.button(content, "取消"));
+        QTRY_VERIFY(!dialog->property("visible").toBool());
+        QVERIFY(host.manager.calls.isEmpty());
+        QVERIFY(!openUiSettings()->contains("asr/licenseAccepted/" + host.modelId));
+        host.click(download);
+        QTRY_VERIFY(dialog->property("opened").toBool());
+        QCOMPARE(prompt.count(), 2);
+        QVERIFY(!agreement->property("checked").toBool() && !accept->isEnabled());
+        host.click(agreement);
+        QVERIFY(host.manager.calls.isEmpty());
+        host.click(accept);
+        QCOMPARE(host.manager.calls, (QStringList{"acceptLicense:1.1", "requestDownload"}));
+        QCOMPARE(download->property("text").toString(), QString("取消"));
+        QVERIFY(openUiSettings()->value("asr/licenseAccepted/" + host.modelId).toBool());
+        QVERIFY(host.catalog->streamModelId().isEmpty());
+        QCOMPARE(host.warnings.count(), 0);
     }
 
     void licenseOrderAndInUseLock()

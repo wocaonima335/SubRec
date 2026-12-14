@@ -21,6 +21,7 @@ Rectangle {
     property string errorText: ""
     property bool selected: false
     property bool inUse: false
+    property bool stream: false
 
     implicitWidth: 768
     implicitHeight: compact ? Theme.space12 + info.implicitHeight + Theme.space8 + actions.implicitHeight + Theme.space16
@@ -39,6 +40,7 @@ Rectangle {
 
     // TODO(U8): left info block, right status area per M1–M6.
     AppProgressBar {
+        objectName: "modelProgress"
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.bottom: parent.bottom
@@ -55,8 +57,9 @@ Rectangle {
         height: root.compact ? implicitHeight : root.height
         spacing: Theme.space12
         AppRadioButton {
+            visible: !root.stream
             checked: root.selected
-            enabled: root.status === "installed" && !SubtitleView.settingsLocked
+            enabled: !root.stream && root.status === "installed" && !SubtitleView.settingsLocked
             onClicked: SubtitleView.modelId = root.modelId
         }
         Text {
@@ -68,8 +71,12 @@ Rectangle {
             elide: Text.ElideRight
         }
         Text {
-            text: root.tag === "recommended" ? "推荐" : "备选"
-            color: root.tag === "recommended" ? Theme.accentText : Theme.textSecondary
+            objectName: "modelStatus"
+            text: !root.stream ? (root.tag === "recommended" ? "推荐" : "备选")
+                : root.status === "installed" ? "就绪" : root.status === "downloading" ? "下载中"
+                : root.status === "failed" ? "失败" : "未下载"
+            color: root.stream && root.status === "failed" ? Theme.dangerFg
+                : root.tag === "recommended" ? Theme.accentText : Theme.textSecondary
             font: Theme.captionFont
         }
         Text {
@@ -101,9 +108,11 @@ Rectangle {
                : available >= statusButton.implicitWidth + licenseButton.implicitWidth + columnSpacing ? 2 : 1
         AppButton {
             id: statusButton
+            objectName: "modelAction"
             small: true
             text: root.status === "installed" ? "已安装" : root.status === "downloading" ? "取消" : root.status === "verifying" ? "校验中…" : root.status === "stale" ? "重新下载" : root.status === "failed" ? "重试" : "下载"
             enabled: root.status !== "installed" && root.status !== "verifying"
+                && (!root.stream || !root.inUse || root.status === "downloading")
             onClicked: {
                 if (root.status === "downloading")
                     ModelCatalog.cancelDownload(root.modelId);
@@ -114,7 +123,7 @@ Rectangle {
         AppButton {
             id: licenseButton
             small: true
-            text: "许可"
+            text: root.stream ? "许可与署名" : "许可"
             disabledReason: "模型许可"
             onClicked: DialogRequests.showLicense(root.modelId, true)
         }
