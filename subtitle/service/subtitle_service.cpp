@@ -253,7 +253,8 @@ std::shared_ptr<AudioTap> SubtitleService::beginRecording(const std::filesystem:
         auto s = stateOf(this); if (s->closing || s->mode == "off" || !s->available || s->recording) return {};
         auto request = s->request;
         if (s->engineRequestProvider) {
-            if (auto provided = s->engineRequestProvider(QString::fromStdString(s->request.modelId))) {
+            if (auto provided = s->engineRequestProvider(QString::fromStdString(s->request.modelId));
+                provided && !provided->engineId.empty()) {
                 request = std::move(*provided);
                 // ModelManager resolves the installed model; these existing user
                 // settings remain owned by Service. Keep other provider fields.
@@ -269,6 +270,24 @@ std::shared_ptr<AudioTap> SubtitleService::beginRecording(const std::filesystem:
             s->serviceStreamReason[id] = "stale";
             qInfo() << "[SubDiag:stream] fallback utcMs=" << QDateTime::currentMSecsSinceEpoch()
                     << "job=" << id << "reason=stale";
+        } else if (s->mode == "live" && request.language == "zh") {
+            const auto cfg = settings();
+            const auto streamId = cfg->value("asr/streamModelId", QString{}).toString();
+            if (streamId.isEmpty()) {
+                request.stream.reset();
+            } else if (!request.stream || request.stream->modelId != streamId.toStdString()) {
+                auto model = s->engineRequestProvider ? s->engineRequestProvider(streamId) : std::nullopt;
+                request.stream = model && model->stream && model->stream->modelId == streamId.toStdString()
+                    ? std::move(model->stream) : std::nullopt;
+            }
+            if (request.stream) {
+                const int silence = cfg->value("asr/streamEndpointSilenceMs", s->live.endpointSilenceMs).toInt();
+                request.stream->endpoint = {2400, std::max(500, silence), s->live.maxSegmentMs};
+            } else if (!streamId.isEmpty()) {
+                s->serviceStreamReason[id] = "missing";
+                qInfo() << "[SubDiag:stream] fallback utcMs=" << QDateTime::currentMSecsSinceEpoch()
+                        << "job=" << id << "reason=missing";
+            }
         }
         s->video = QString::fromStdString(path.u8string()); s->videos[id] = s->video;
         s->recording = true; s->state = "live"; s->level = s->mode == "after" ? 3 : 0;

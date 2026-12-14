@@ -64,5 +64,62 @@
                 }
             ]
         }
+    ],
+    "streamModels": [
+        {
+            "modelId": "streaming-paraformer-bilingual-zh-en-int8",
+            "role": "stream",
+            "engine": "sherpa-onnx",
+            "kind": "paraformer",
+            "is_final": 1,
+            "decoding": "greedy_search",
+            "num_threads": 1,
+            "displayName": "Paraformer（中英双语流式 INT8）",
+            "tag": "experimental",
+            "summary": "中文实时字幕草稿 · 中英混说时准确度较低，最终字幕以句末定稿为准",
+            "_note": "G1 选项 2、T13 §7.4/§8.2/§9/§10：单列实验流式模型，不作为定稿模型，不随包、不自动下载。解码参数见 T15 engine_sherpa_stream.cpp。文件名、字节数、SHA256 和 URL 以 subrec-s1-results-20261212/supplement.md §1.1 为准（PC3 于 2026-12-14 现场用 Get-FileHash 复核）。实际单文件下载路径为 resolve/main/<file>，hf-mirror.com 与 HF 同路径。清单沿用 SenseVoice 惯例，将两源锁定到 T13 §8.2 的 commit 8e40c43232a1c5c66c82111efc5820d3accca11b；两个 ONNX 的 SHA256 与该 commit 的 HF LFS 一致。",
+            "license": {
+                "name": "Apache-2.0 + FunASR Model Open Source License v1.1（需用户接受）",
+                "version": "1.1",
+                "sha256": "7dba975a2069691db4992b0592d70828b330d2f8a30a71450f4e152a554e84f8",
+                "url": "https://raw.githubusercontent.com/modelscope/FunASR/main/MODEL_LICENSE",
+                "apacheUrl": "https://raw.githubusercontent.com/k2-fsa/sherpa-onnx/master/LICENSE",
+                "attribution": "流式识别模型：Paraformer（speech_paraformer_asr_nat-zh-cn-16k-common-vocab8404-online），版权所有 © 阿里巴巴集团（达摩院 / 通义实验室 FunASR 团队），依据 FunASR Model Open Source License v1.1 及 Apache License 2.0 提供；ONNX 转换：k2-fsa / csukuangfj（sherpa-onnx-streaming-paraformer-bilingual-zh-en）",
+                "text": "下载前请阅读并接受以下两份许可。使用、复制、修改和分享时，必须注明出处以及作者信息，并保留相关模型名称。",
+                "_note": "T13 §8.0 两份原文的来源、§8.2 HF 卡片 Apache-2.0、§8.5 FunASR MODEL_LICENSE v1.1 原文 SHA256、§8.6 署名及接受要求。sha256 仅指 MODEL_LICENSE。"
+            },
+            "files": [
+                {
+                    "name": "encoder.int8.onnx",
+                    "size": 165462184,
+                    "sha256": "81a70226a8934e6ed92aa1d4fc486b428b5398e2f2619ed4897b7294cab90e9a",
+                    "urls": [
+                        "https://huggingface.co/csukuangfj/sherpa-onnx-streaming-paraformer-bilingual-zh-en/resolve/8e40c43232a1c5c66c82111efc5820d3accca11b/encoder.int8.onnx",
+                        "https://hf-mirror.com/csukuangfj/sherpa-onnx-streaming-paraformer-bilingual-zh-en/resolve/8e40c43232a1c5c66c82111efc5820d3accca11b/encoder.int8.onnx"
+                    ],
+                    "_note": "文件名、size、sha256 和 URL：supplement.md §1.1；实测 SHA256 与锁定 commit 的 HF LFS 一致（T13 §8.2）。"
+                },
+                {
+                    "name": "decoder.int8.onnx",
+                    "size": 71664561,
+                    "sha256": "f3cca9f77bb9d93c8fcbfb63ae617b6b1ee96818df3aa3b151c40658fe38594f",
+                    "urls": [
+                        "https://huggingface.co/csukuangfj/sherpa-onnx-streaming-paraformer-bilingual-zh-en/resolve/8e40c43232a1c5c66c82111efc5820d3accca11b/decoder.int8.onnx",
+                        "https://hf-mirror.com/csukuangfj/sherpa-onnx-streaming-paraformer-bilingual-zh-en/resolve/8e40c43232a1c5c66c82111efc5820d3accca11b/decoder.int8.onnx"
+                    ],
+                    "_note": "文件名、size、sha256 和 URL：supplement.md §1.1；实测 SHA256 与锁定 commit 的 HF LFS 一致（T13 §8.2）。"
+                },
+                {
+                    "name": "tokens.txt",
+                    "size": 75756,
+                    "sha256": "59aba8873a2ed1e122c25fee421e25f283b63290efbde85c1f01a853d83cb6e6",
+                    "urls": [
+                        "https://huggingface.co/csukuangfj/sherpa-onnx-streaming-paraformer-bilingual-zh-en/resolve/8e40c43232a1c5c66c82111efc5820d3accca11b/tokens.txt",
+                        "https://hf-mirror.com/csukuangfj/sherpa-onnx-streaming-paraformer-bilingual-zh-en/resolve/8e40c43232a1c5c66c82111efc5820d3accca11b/tokens.txt"
+                    ],
+                    "_note": "文件名、size、sha256 和 URL：supplement.md §1.1；非 LFS，PC3 实测 SHA256 与 subrec-s1-prep-20261211/pc3_hashes.txt 一致。"
+                }
+            ]
+        }
     ]
 }

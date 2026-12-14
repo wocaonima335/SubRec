@@ -21,6 +21,8 @@ add_executable(subtitle_models_tests
     tests_reflection.cpp
     tests_download.cpp
     tests_license.cpp
+    stream_fixture.h
+    tests_stream.cpp
     tests_remove_stale.cpp)
 set_target_properties(subtitle_models_tests PROPERTIES AUTOMOC ON)
 target_link_libraries(subtitle_models_tests PRIVATE subtitle_models Qt6::Test Qt6::Network)
@@ -48,6 +50,12 @@ set(SUBTITLE_MODELS_TEST_CASES
     remove_while_downloading
     stale_detection
     engine_request_installed
+    stream_manifest_and_terms
+    stream_download_lifecycle
+    stream_license_required
+    stream_download_sha_failure
+    stream_download_size_failure
+    stream_installed_stale
     engine_request_missing_or_stale)
 
 foreach(case IN LISTS SUBTITLE_MODELS_TEST_CASES)

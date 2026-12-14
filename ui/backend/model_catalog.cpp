@@ -96,6 +96,7 @@ ModelCatalog *ModelCatalog::create(QQmlEngine *engine, QJSEngine *)
 // TODO(U8): adapt ModelManager; licence bookkeeping; download state.
 void ModelCatalog::attach(QObject *modelManager)
 {
+    offeredStreamTerms_.clear();
     if (manager_)
         disconnect(manager_, nullptr, this, nullptr);
     manager_ = modelManager;
@@ -140,6 +141,32 @@ bool ModelCatalog::anyDownloading() const
     return false;
 }
 
+QString ModelCatalog::streamModelId() const
+{
+    return openUiSettings()->value(QStringLiteral("asr/streamModelId"), QString{}).toString();
+}
+
+void ModelCatalog::setStreamModelId(const QString &modelId)
+{
+    if (selectionLocked_ || modelId == streamModelId())
+        return;
+    if (!modelId.isEmpty() && streamModel().value(QStringLiteral("modelId")).toString() != modelId)
+        return;
+    openUiSettings()->setValue(QStringLiteral("asr/streamModelId"), modelId);
+    emit catalogChanged();
+}
+
+QVariantMap ModelCatalog::streamModel() const
+{
+    auto info = manager_ ? manager_->property("streamModels").toList().value(0).toMap() : QVariantMap{};
+    if (!info.isEmpty()) {
+        const bool selected = streamModelId() == info.value(QStringLiteral("modelId")).toString();
+        info[QStringLiteral("selected")] = selected;
+        info[QStringLiteral("inUse")] = selectionLocked_ && selected;
+    }
+    return info;
+}
+
 QVariantMap ModelCatalog::modelInfo(const QString &modelId) const
 {
     for (int row = 0; row < models_->rowCount(); ++row) {
@@ -153,7 +180,8 @@ QVariantMap ModelCatalog::modelInfo(const QString &modelId) const
         result.insert(QStringLiteral("licenseVersion"), models_->rows_.at(row).value(QStringLiteral("licenseVersion")));
         return result;
     }
-    return {};
+    const auto stream = streamModel();
+    return stream.value(QStringLiteral("modelId")).toString() == modelId ? stream : QVariantMap{};
 }
 
 void ModelCatalog::requestDownload(const QString &modelId)
@@ -161,6 +189,15 @@ void ModelCatalog::requestDownload(const QString &modelId)
     const auto info = modelInfo(modelId);
     if (!manager_ || info.isEmpty())
         return;
+    if (info.value(QStringLiteral("role")).toString() == QLatin1String("stream")) {
+        offeredStreamTerms_.clear();
+        if (info.value(QStringLiteral("inUse")).toBool())
+            return;
+        offeredStreamTerms_ = info.value(QStringLiteral("licenseText")).toString();
+        if (!offeredStreamTerms_.isEmpty())
+            emit licenseRequired(modelId);
+        return;
+    }
     if (!info.value(QStringLiteral("licenseAccepted")).toBool()) {
         emit licenseRequired(modelId);
         return;
@@ -170,11 +207,18 @@ void ModelCatalog::requestDownload(const QString &modelId)
 
 void ModelCatalog::acceptLicenseAndDownload(const QString &modelId)
 {
-    if (!manager_ || modelInfo(modelId).isEmpty())
+    const auto info = modelInfo(modelId);
+    if (!manager_ || info.isEmpty())
         return;
+    if (info.value(QStringLiteral("role")).toString() == QLatin1String("stream")) {
+        if (offeredStreamTerms_.isEmpty() || offeredStreamTerms_ != info.value(QStringLiteral("licenseText")).toString()
+            || info.value(QStringLiteral("inUse")).toBool())
+            return;
+        offeredStreamTerms_.clear();
+    }
     const auto settings = openUiSettings();
     settings->setValue(QStringLiteral("asr/licenseAccepted/") + modelId, true);
-    const auto version = modelInfo(modelId).value(QStringLiteral("licenseVersion")).toString();
+    const auto version = info.value(QStringLiteral("licenseVersion")).toString();
     if (!version.isEmpty())
         settings->setValue(QStringLiteral("asr/licenseVersion/") + modelId, version);
     refreshCatalog();

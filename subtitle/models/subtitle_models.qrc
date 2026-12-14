@@ -4,5 +4,7 @@
          model_manager.cpp 里用 Q_INIT_RESOURCE(subtitle_models) 保证静态库链接时资源被保留。 -->
     <qresource prefix="/subtitle/models">
         <file>models.json</file>
+        <file>FunASR-MODEL_LICENSE.txt</file>
+        <file alias="Apache-2.0.txt">../../packaging/licenses/asr/sherpa-onnx.LICENSE</file>
     </qresource>
 </RCC>

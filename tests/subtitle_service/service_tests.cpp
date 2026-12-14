@@ -8,6 +8,7 @@
 #include "subtitle/tap/audio_tap.h"
 #include "subtitle/live/recording_health.h"
 #include "subtitle/subtitle_clock.h"
+#include "tests/subtitle_models/stream_fixture.h"
 #include <QtTest>
 #include <QTemporaryDir>
 #include <QSettings>
@@ -211,6 +212,55 @@ class ServiceTests : public QObject {
     }
     QJsonObject capturedLoadRequest(const QString &path) {
         return QJsonDocument::fromJson(read(path)).object()["request"].toObject();
+    }
+    void checkStreamLoad(StreamModelFixture &models, const QString &name, const QString &selection,
+                         bool expectStream, int silence = -1, const QString &language = "zh") {
+        serviceSettings();
+        QSettings cfg(settingsPath, QSettings::IniFormat);
+        cfg.setValue("asr/modelId", models.mainId);
+        cfg.setValue("asr/language", language);
+        cfg.setValue("asr/maxSegmentMs", 8200);
+        if (!selection.isEmpty()) cfg.setValue("asr/streamModelId", selection);
+        if (silence >= 0) cfg.setValue("asr/streamEndpointSilenceMs", silence);
+        cfg.sync();
+        const auto capturePath = settingsDir.filePath(name + ".load.json");
+        ScopedEnvironment capture("SUBREC_D_CAPTURE_REQUEST", capturePath.toUtf8());
+        ScopedEnvironment feature("SUBREC_D_CAPTURE_STREAM_FEATURE", "1");
+        ScopedEnvironment executable("SUBREC_TEST_ASR_EXE", QCoreApplication::applicationFilePath().toUtf8());
+        QStringList requested;
+        SubtitleService service;
+        service.setEngineRequestProvider([&](const QString &id) {
+            requested.append(id);
+            return models.manager->engineRequestFor(id);
+        });
+        auto tap = service.beginRecording(pathOf(settingsDir.filePath(name + ".mp4")));
+        QVERIFY(tap);
+        QTRY_VERIFY_WITH_TIMEOUT(!read(capturePath).isEmpty(), 5000);
+        const auto request = capturedLoadRequest(capturePath);
+        QCOMPARE(request["modelId"].toString(), models.mainId);
+        QCOMPARE(request["language"].toString(), language);
+        QCOMPARE(request.contains("stream"), expectStream);
+        const bool enabled = !selection.isEmpty() && language == "zh";
+        QCOMPARE(requested, (enabled ? QStringList{models.mainId, selection} : QStringList{models.mainId}));
+        QCOMPARE(serviceDiagnostics(&service).streamFallbackReason,
+                 enabled && !expectStream ? std::string("missing") : std::string{});
+        if (expectStream) {
+            const auto stream = request["stream"].toObject();
+            QCOMPARE(stream["modelId"].toString(), selection);
+            QCOMPARE(stream["kind"].toString(), QString("paraformer"));
+            QCOMPARE(stream["threads"].toInt(), 1);
+            QCOMPARE(stream["engineId"].toString(), QString("sherpa-onnx"));
+            QCOMPARE(pathOf(stream["modelDir"].toString()), pathOf(models.env.root.filePath(selection)));
+            const auto endpoint = stream["endpoint"].toObject();
+            QCOMPARE(endpoint["rule1SilenceMs"].toInt(), 2400);
+            QCOMPARE(endpoint["rule2SilenceMs"].toInt(), std::max(500, silence));
+            QCOMPARE(endpoint["rule3MaxMs"].toInt(), 8200);
+        }
+        QCOMPARE(service.state(), QString("live"));
+        QCOMPARE(service.lastError(), QString{});
+        service.endRecording(false);
+        QTRY_COMPARE_WITH_TIMEOUT(service.state(), QString("idle"), 5000);
+        service.shutdown(100);
     }
     void verifyIntervals(Fixture &f, int count, bool poison = false) {
         auto doc = QJsonDocument::fromJson(read(f.dir.filePath("record.subrec.json"))).object();
@@ -634,6 +684,73 @@ private slots:
         service.endRecording(false);
         QTRY_COMPARE_WITH_TIMEOUT(service.state(), QString("idle"), 5000);
         service.shutdown(100);
+    }
+    void stream_model_settings() {
+        StreamModelFixture models;
+        QVERIFY(models.setup());
+        QVERIFY(models.install(models.mainId));
+        QVERIFY(models.install(models.streamId));
+        checkStreamLoad(models, "default-off", {}, false);
+        checkStreamLoad(models, "default-endpoint", models.streamId, true);
+        checkStreamLoad(models, "configured-endpoint", models.streamId, true, 875);
+        checkStreamLoad(models, "short-endpoint", models.streamId, true, 120);
+        checkStreamLoad(models, "english", models.streamId, false, 875, "en");
+    }
+    void stream_model_missing() {
+        StreamModelFixture models;
+        QVERIFY(models.setup());
+        QVERIFY(models.install(models.mainId));
+        checkStreamLoad(models, "not-downloaded", models.streamId, false);
+        checkStreamLoad(models, "wrong-role", models.mainId, false);
+        const auto source = models.source("decoder.int8.onnx");
+        const auto original = read(source);
+        QVERIFY(models.write(source, QByteArray(original.size(), '!')));
+        QVERIFY(!models.install(models.streamId));
+        checkStreamLoad(models, "bad-sha", models.streamId, false);
+        QVERIFY(models.write(source, original));
+        QVERIFY(models.install(models.streamId));
+        QVERIFY(QFile::remove(models.installed("decoder.int8.onnx")));
+        checkStreamLoad(models, "missing-component", models.streamId, false);
+        QVERIFY(models.install(models.streamId));
+        QVERIFY(models.write(models.installed("tokens.txt"), "short"));
+        checkStreamLoad(models, "wrong-size", models.streamId, false);
+        QVERIFY(models.install(models.streamId));
+        const auto store = models.env.root.filePath("license-accepted.json");
+        auto licenses = QJsonDocument::fromJson(read(store)).object();
+        licenses.remove(models.streamId);
+        QVERIFY(models.write(store, QJsonDocument(licenses).toJson()));
+        models.manager = models.env.makeManager(models.manifest);
+        checkStreamLoad(models, "license-not-accepted", models.streamId, false);
+    }
+    void stream_model_disabled_restart() {
+        StreamModelFixture models;
+        QVERIFY(models.setup());
+        QVERIFY(models.install(models.mainId));
+        QVERIFY(models.install(models.streamId));
+        auto request = models.manager->engineRequestFor(models.mainId);
+        const auto stream = models.manager->engineRequestFor(models.streamId);
+        QVERIFY(request && stream && stream->stream);
+        request->stream = stream->stream;
+
+        Fixture fixture;
+        fixture.factory.loadCaptureDir = fixture.dir.path();
+        fixture.factory.script = replayNamed("stream-missing-restart",
+            "expect hello\nsend {\"type\":\"hello\",\"protocol\":2,\"backends\":[\"cpu\"],\"features\":[\"stream\"]}\n"
+            "expect load\nsend {\"type\":\"loaded\",\"backend\":\"cpu\",\"loadMs\":0,\"streamFallbackReason\":\"missing\"}\nexpect open\n");
+        LiveConfig config;
+        fixture.runner.setLiveConfig(config);
+        fixture.runner.submit(1, fixture.video, fixture.wav, *request, {}, true);
+        fixture.runner.notifyCommitted(1, fixture.total);
+        QTRY_COMPARE_WITH_TIMEOUT(detail::runnerStreamFallbackReason(&fixture.runner, 1), std::string("missing"), 5000);
+        QVERIFY(capturedLoadRequest(fixture.factory.loadPath(0)).contains("stream"));
+        QCOMPARE(models.info()["downloadState"].toString(), QString("ready"));
+        config.maxSegmentMs = 8000;
+        fixture.runner.setLiveConfig(config);
+        QTRY_VERIFY_WITH_TIMEOUT(!read(fixture.factory.loadPath(1)).isEmpty(), 5000);
+        const auto reload = capturedLoadRequest(fixture.factory.loadPath(1));
+        QCOMPARE(reload["modelId"].toString(), models.mainId);
+        QVERIFY(!reload.contains("stream"));
+        QCOMPARE(fixture.failed.size(), 0);
     }
     void stream_lag_no_value_when_paused_or_l1() {
         // Part 1: streamLagMaxSec stays 0 during grace and while paused (and after resume grace).

@@ -40,4 +40,10 @@ private slots:
     void stale_detection();
     void engine_request_installed();
     void engine_request_missing_or_stale();
+    void stream_manifest_and_terms();
+    void stream_download_lifecycle();
+    void stream_license_required();
+    void stream_download_sha_failure();
+    void stream_download_size_failure();
+    void stream_installed_stale();
 };

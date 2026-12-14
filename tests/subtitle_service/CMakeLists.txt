@@ -1,7 +1,7 @@
-find_package(Qt6 REQUIRED COMPONENTS Test)
+find_package(Qt6 REQUIRED COMPONENTS Test Network)
 add_executable(subtitle_d_service_tests service_tests.cpp)
 set_target_properties(subtitle_d_service_tests PROPERTIES AUTOMOC ON)
-target_link_libraries(subtitle_d_service_tests PRIVATE subtitle_service Qt6::Test)
+target_link_libraries(subtitle_d_service_tests PRIVATE subtitle_service subtitle_models Qt6::Test Qt6::Network)
 target_compile_definitions(subtitle_d_service_tests PRIVATE
     ASR_EXE="$<TARGET_FILE:subrec-asr>" FAKEHOST_EXE="$<TARGET_FILE:subrec-asr-fakehost>"
     SUBREC_TAP_HAS_FFMPEG=$<BOOL:${SUBREC_TAP_HAS_FFMPEG}>)
@@ -19,6 +19,7 @@ list(APPEND cases stream_stub_forwarding)   # T14 (A7/A8/A9)
 list(APPEND cases stream_features_missing_baseline stream_load_with_feature stream_loaded_fallback_reason
     stream_fault_disables stream_d5_stuck_restart stream_d6_oom stream_d6_reload_keeps_disabled
     stream_d6_stale_provider stream_lag_no_value_when_paused_or_l1)   # T19 (D streaming wiring)
+list(APPEND cases stream_model_settings stream_model_missing stream_model_disabled_restart)
 if(SUBREC_TAP_HAS_FFMPEG)
     list(APPEND cases tap_realtime tap_rtf_l1 tap_rtf_l2 tap_crash tap_hang tap_poison tap_oom tap_illegal)
 endif()

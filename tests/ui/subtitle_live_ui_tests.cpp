@@ -340,6 +340,60 @@ private slots:
         FloatingBarView::setInstance(nullptr);
     }
 
+    void streamModelOptInAndLicense()
+    {
+        QTemporaryDir directory;
+        setUiSettingsIniPath(directory.filePath("ui.ini"));
+        OrderManager manager;
+        const QString id = "streaming-paraformer-bilingual-zh-en-int8";
+        QVariantMap info{{"modelId", id}, {"role", "stream"}, {"licenseVersion", "1.1"},
+                         {"licenseText", "Apache-2.0 + FunASR"}, {"attribution", "Paraformer"},
+                         {"downloadState", "notInstalled"}, {"licenseAccepted", false}};
+        manager.setProperty("streamModels", QVariantList{info});
+        ModelCatalog catalog(nullptr);
+        catalog.attach(&manager);
+        QCOMPARE(catalog.models()->count(), 2);
+        QVERIFY(catalog.streamModelId().isEmpty());
+        QCOMPARE(catalog.streamModel()["downloadState"].toString(), QString("notInstalled"));
+        QCOMPARE(catalog.modelInfo(id)["attribution"].toString(), QString("Paraformer"));
+        QSignalSpy changed(&catalog, &ModelCatalog::catalogChanged);
+        QSignalSpy prompt(&catalog, &ModelCatalog::licenseRequired);
+        catalog.setStreamModelId("sensevoice-small");
+        QVERIFY(catalog.streamModelId().isEmpty());
+        catalog.setStreamModelId(id);
+        QCOMPARE(changed.size(), 1);
+        QCOMPARE(openUiSettings()->value("asr/streamModelId").toString(), id);
+        QVERIFY(catalog.streamModel()["selected"].toBool());
+        QVERIFY(manager.calls.isEmpty());
+        catalog.acceptLicenseAndDownload(id);
+        QVERIFY(manager.calls.isEmpty());
+        QVERIFY(!openUiSettings()->contains("asr/licenseAccepted/" + id));
+        catalog.requestDownload(id);
+        QCOMPARE(prompt.size(), 1);
+        QCOMPARE(prompt.first()[0].toString(), id);
+        QVERIFY(manager.calls.isEmpty());
+        QCOMPARE(catalog.modelInfo(id)["licenseText"].toString(), info["licenseText"].toString());
+        catalog.acceptLicenseAndDownload(id);
+        catalog.acceptLicenseAndDownload(id);
+        QCOMPARE(manager.calls, (QStringList{"acceptLicense:1.1", "requestDownload"}));
+        QVERIFY(openUiSettings()->value("asr/licenseAccepted/" + id).toBool());
+        info["downloadState"] = "ready";
+        manager.setProperty("streamModels", QVariantList{info});
+        changed.clear();
+        emit manager.changed();
+        QCOMPARE(changed.size(), 1);
+        QCOMPARE(catalog.streamModel()["downloadState"].toString(), QString("ready"));
+        catalog.setSelectionLocked(true);
+        catalog.setStreamModelId({});
+        QCOMPARE(catalog.streamModelId(), id);
+        QVERIFY(!catalog.remove(id).isEmpty());
+        catalog.setSelectionLocked(false);
+        catalog.setStreamModelId({});
+        QVERIFY(catalog.streamModelId().isEmpty());
+        QVERIFY(!openUiSettings()->contains("asr/modelId"));
+        setUiSettingsIniPath({});
+    }
+
     void licenseOrderAndInUseLock()
     {
         QTemporaryDir directory;

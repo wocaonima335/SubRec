@@ -77,6 +77,8 @@ class ModelCatalog : public QObject {
     // SubtitleView.modelId is installed and verified.
     Q_PROPERTY(bool selectedModelReady READ selectedModelReady NOTIFY catalogChanged)
     Q_PROPERTY(bool anyDownloading READ anyDownloading NOTIFY catalogChanged)
+    Q_PROPERTY(QString streamModelId READ streamModelId WRITE setStreamModelId NOTIFY catalogChanged)
+    Q_PROPERTY(QVariantMap streamModel READ streamModel NOTIFY catalogChanged)
 
 public:
     explicit ModelCatalog(QObject *parent); // no default: see singleton_provider.h
@@ -98,6 +100,9 @@ public:
     ModelListModel *models() const;
     bool selectedModelReady() const;
     bool anyDownloading() const;
+    QString streamModelId() const;
+    void setStreamModelId(const QString &modelId);
+    QVariantMap streamModel() const;
 
     // Row as a map (role names as keys) for dialog texts D2/D3/D4; {} if unknown.
     Q_INVOKABLE QVariantMap modelInfo(const QString &modelId) const;
@@ -121,6 +126,7 @@ private slots:
 private:
     ModelListModel *models_ = nullptr; // child, never null
     QPointer<QObject> manager_;
+    QString offeredStreamTerms_;
     bool selectionLocked_ = false;
 };
 
