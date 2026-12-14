@@ -5,6 +5,9 @@
 - 附录 A 是 `design-live-v2.md` §10 的迁入原文（2026-11-21 v2，正文未改动，仅标题降级），记录 M0 冻结时的接口草案；
 - §0–§12 是在它之上的增量：G2 追认的 rec 修复（1aef1cd）与 T14 落地的流式通道追加 A1–A9，供 T16–T21 对照实现。
 - 代码中的头文件是最终契约；本文与头文件不一致时以头文件为准，并应同时修正本文。
+- T22（整合审查，2026-12）按 T16–T21 的实际实现更新了 §0 A6、§5、§6 第 6 条、§9、§10、§12，并新增 §13（F1–F17 回退场景与用例对照）。
+  相关文档：流式模型选型与分发见 `g1-stream-model-decision.md`（G1 决议）；伪流式回退路径的冻结声明与 187 项回归清单见
+  `pseudo-stream-freeze.md`（T02，T22 合入）。
 
 引用约定：`O15` = 双通道设计稿 `O15-dual-channel-draft-v2.md`；`T03` = M0 追加申请正式稿 `T03-M0-header-append-draft.md`；
 `v3` = `SubRec-streaming-plan-schedule-v3.md`（均在仓库外，只作出处）。
@@ -21,7 +24,7 @@
 | A3 | 同上，新 `StreamMsg`；`Message` | `struct StreamMsg { StreamUpdate seg; };` `Message` 末尾追加 `StreamMsg`（type `"stream"`） | 仿 `PartialMsg { PartialSegment seg; }`；**`fault` 放进 `StreamUpdate`**（见 A4），由 `seg.fault` 透传到 `streamReady`，不另设信号 | 必需 `jobId/utt/b16k/upto16k`；`fault` 空时不编码 | C → D | T16、T19 |
 | A4 | `subtitle/subtitle_types.h` | `struct StreamRequest`（含嵌套 `Endpoint`）；`struct StreamUpdate`；`EngineRequest::stream`（`std::optional<StreamRequest>`） | `StreamUpdate` 字段名沿用 O15（`job`、`begin16k`），**追加 `std::string fault`**；`StreamRequest` 定义在 `EngineRequest` 之前（`optional` 需完整类型） | `stream` nullopt = 不启用；`threads=1`；`endpoint` 2400/500/10000 ms | D/E → C | T16、T19、T21 |
 | A5 | 同上 `LoadSample` | `std::optional<double> streamLagSec;` | **选 `std::optional`，不用哨兵**：与 `<optional>` 对齐；0 是合法值、负数哨兵会被均值/最大值等数值计算误吃，optional 强制使用方显式判断；`RecordingHealthWindow` 的 `deque<LoadSample>` 不受影响 | nullopt =「无值」，不计时 | D（runner 填写）→ W（`DegradeController` 读取） | T19、T20 |
-| A6 | `subtitle/live/degrade_controller.h` `DegradeThresholds` | `double l0l1StreamLagSec = 3.0; int l0l1StreamLagHoldMs = 10000; int streamProbationMs = 30000; int streamRecoverHoldMs = 120000;` | **streamLag 迁移写在 `tickImpl`**，两个 `tick` 重载共用；无值时完全等于旧行为；probation / recoverHold 由 runner（T20）读取，`DegradeController` 不读 | 数值均为暂定（S1 / PC3 校准） | W → D | T20 |
+| A6 | `subtitle/live/degrade_controller.h` `DegradeThresholds` | `double l0l1StreamLagSec = 3.0; int l0l1StreamLagHoldMs = 10000; int streamProbationMs = 30000; int streamRecoverHoldMs = 120000;` | **streamLag 迁移写在 `tickImpl`**，两个 `tick` 重载共用；无值时完全等于旧行为。T14 原定 probation / recoverHold 由 runner 读取；**T20 实际在 `degrade_controller.cpp` 内读取并执行**（见 §6 第 6 条），头文件注释「DegradeController 不读」已过时（冻结头文件，待下次 M0 追加时更正注释） | 数值均为暂定（S1 / PC3 校准） | W → D | T20 |
 | A7 | `subtitle/host/asr_host_client.h` | 信号 `void streamReady(subtitle::StreamUpdate);` 方法 `QStringList hostFeatures() const;` | 存储放 `.cpp` 的 `ClientState`（头文件 `private:` 未标「归实现方」，不动）；`ready` 签名不变 | `hostFeatures()` 在发 `ready` 前填好，每次 `start` 清空 | D → D | T19 |
 | A8 | `subtitle/live/subtitle_merger.h` | `void onStream(const StreamUpdate &);` `uint64_t streamRevisions() const;` | 返回类型 `uint64_t`（与既有计数同型）；T14 为桩：只记录、计修订，不改显示 | 0 | H → D | T17 |
 | A9 | `subtitle/service/subtitle_diagnostics.h` | `RunnerProgressDiagnostics` 追加 4 个 `std::atomic`：`streamN`、`streamLagMaxSec`（`double`）、`streamRevisions`、`streamKills`；`ServiceDiagnostics` 追加同名 4 个普通值 + `std::string streamFallbackReason` | **字符串与原子镜像分离**：`streamFallbackReason` 只进普通值快照 `ServiceDiagnostics`，`RunnerProgressDiagnostics` 仍是纯 `std::atomic`、无锁；补 `#include <string>` | 0 / 空 | D → AutoTest | T18、T19 |
@@ -209,6 +212,14 @@ struct LoadSample { /* 既有 6 个字段不变 */ std::optional<double> streamL
 - 起点与宽限：每次 `open`（含重启 / 重载）、`resume`、L1→L0 恢复时，「最近一次 upto16k」重置为 `max(当前值, committed − 2 s)`，
   并有 3 s 宽限期（暂定），宽限期内给 `nullopt`。只接受当前 `hostGen` 的 `stream`。
 - 填写方：runner（T19）。T14 的 runner 从不填写，所以生产路径上始终是 `nullopt`，降级行为与基线完全相同。
+- T19 实现（`subtitle_job_runner.cpp` `tick()`）：有值条件 = 宿主 `loaded` 后 `streamActive`（请求了 stream 且无
+  `streamFallbackReason`）且本 Job 未置 `streamDisabled`、L0、未暂停、非 finishing、`opened`、已过宽限期；值为
+  `max(0, committed − streamUpto) / 16000`，`streamUpto` 是当前 `hostGen` 已接受的 `stream.upto16k` 最大值。起点在 `loaded`
+  （每次 open）、暂停后恢复（`notifyCommitted` 使 `paused` 变 false）、L1→L0 时重置为 `max(streamUpto, committed − 32000)`，
+  宽限期 `testDuration(3000)` ms。新 Job 激活时 `streamUpto` 清零。
+- 宿主侧积压上界与主进程可见延迟的关系（T22 实测，报告 T22-05）：宿主在每步读取前若积压 > 3 s 就跳到 `committed − 0.5 s`，
+  但一步会读完全部积压并阻塞解码、期间不发保活，所以主进程看到的 `streamLagSec` 峰值约为「积压 × (1 + 流式 RTF)」。
+  fake `streamRtf` 1.0 / 1.5 / 2.5 时峰值分别约 0.3 / 6.7 / 10.4 s；后者会越过 F8 的 10 s 卡死线。
 
 ## 6. A6：`DegradeThresholds` 流式阈值与 `DegradeController` 约束（`subtitle/live/degrade_controller.h`）
 
@@ -236,6 +247,18 @@ struct DegradeThresholds {
    持续 `streamRecoverHoldMs`，恢复后 `streamProbationMs` 观察期内 streamLag `> 3 s` 持续 5 s（暂定，**该 5 s 没有对应阈值字段**，
    T20 若要可调需另提 M0 追加或用 `.cpp` 常量）即回 L1 并计第 2 次；≥ 2 次停在 L1。阻止 / 延长恢复用既有 `forceLevel`
    或「不把恢复结果交给 `level()`」实现，`DegradeController` 不读 `streamProbationMs` / `streamRecoverHoldMs`。
+   **T20 实际实现（按管家指示，取代上一句的分工）**：迟滞全部在 `degrade_controller.cpp` 内完成。头文件 private 段不能加成员，
+   计数与观察期起点放在 `.cpp` 匿名命名空间里以对象地址为键、带互斥锁的侧表（构造时清零，防地址复用）。规则：
+   - 只有 reason 为 `streamLag` 的进入 L1 才计数；计数 = 0 时行为与 T14 完全相同；
+   - 计数 = 1：L1→L0 需持续 `max(l1l0HoldMs, streamRecoverHoldMs)`（基线条件 lag < 3、rtf < 0.3、sysCpu < 75 仍须满足）；
+     恢复到 L0 时开始 `streamProbationMs` 观察期，期内 streamLag 持续时长改用 `.cpp` 常量 `kStreamProbationHoldMs = 5000`；
+   - 计数 ≥ 2：本 Job 不再 L1→L0（L1↔L2 照常）；
+   - `forceLevel` 保留计数（Job 级），清除观察期起点。**T22 修正**：runner 的 `level()` 在每次 `tick()` 迁移后都会用同一 level、
+     reason 再调一次 `forceLevel`；T20 原实现因此在生产路径上立即清掉观察期，5 s 规则从未生效。现在「与当前 level、reason 相同且
+     发生在最近一次迁移的同一采样时刻」的 `forceLevel` 视为回显，不清观察期（用例 `subtitle_w_stream_hysteresis_runner_echo_keeps_probation`）；
+   - 侧表没有析构清理（头文件无析构函数可加）；对象被复制时副本不带迟滞状态。runner 中每个 Job 只有一个 `DegradeController`，不复制。
+   - `thresholds()`（runner）在 `SUBREC_TEST_ASR_TIME_SCALE` 下只缩放既有阈值，不缩放 A6 的三个流式时长，`kStreamProbationHoldMs`
+     也不缩放，所以迟滞规则只能在 `DegradeController` 单测里验证，runner 级用例无法在秒级内覆盖。
 7. reason 新增短标识 `streamLag`。头注释说「中文文案由 SubtitleService 映射」，但 89902bd 代码中未见映射表
    （`degradeReason` 原样透出到 UI 提示）；若界面需要 `streamLag` 的文案，由 F / D 补。
 
@@ -315,6 +338,25 @@ struct ServiceDiagnostics {                 // GUI 线程的普通值快照（se
 | `streamKills` | runner 流式卡死重启（F8） | 恒 0 | T19 |
 | `streamFallbackReason` | GUI 侧（F4 `license`、F5 `stale`）与 runner 侧（F6 `loaded.streamFallbackReason` 原值、F7 `fault`、F8 `kill`、F10 `oom`） | 无生产者，恒空 | T19 / T21：字符串跨线程时经 queued 信号或 service 状态对象传到 GUI 线程，**不得**放进 `RunnerProgressDiagnostics` |
 
+T19 / T21 落地后的实际状态（T22 核对）：四个数值均已有生产者（`streamN` 只计当前 `hostGen`、当前 Job、未禁用时接受的非 fault
+消息；`streamLagMaxSec` 在 `tick()` 中对有值的 `streamLagSec` 取最大；`streamKills` 在 F8 时 +1）。`streamFallbackReason`
+不进原子镜像：runner 写入 `RunnerState` 内带互斥锁的 `JobId → reason` 表（每 Job 只记第一个原因），服务侧另有
+`serviceStreamReason`；`serviceDiagnostics()` 先取服务侧原因，再经 `.cpp` 内函数 `subtitle::detail::runnerStreamFallbackReason()`
+读 runner 表（`shutdown()` 前先拷到服务侧）。宿主 `loaded` 的新字段经 `AsrHostClient` 的动态属性 `subrecStreamFallbackReason` /
+`subrecStreamLoadMs` 交给 runner（`loaded` 信号签名冻结）。
+
+| 取值 | 生产者 | 触发 | O15 场景 |
+|---|---|---|---|
+| `missing` | 服务（`beginRecording`） | `asr/streamModelId` 非空，但 `engineRequestFor(streamId)` 返回空：未下载、**许可未接受**、校验失败或 stale 都记这一个值 | F4、F5（O15 原定 `license` / `stale`，T21 合并为 `missing`，见 T22 报告 T22-02） |
+| `stale` | 服务 | 预填在请求里的 `stream` 二次校验失败（生产路径不预填，实际只在测试中出现） | F5 |
+| `features` | runner（`ready`） | 宿主 `hello.features` 不含 `stream` | F3 |
+| `language` | runner（`ready`） | 请求语言不是 `zh`（服务对非 zh 本来就不附 `stream`，生产路径一般不出现） | F2 |
+| `kind` / `engine` / `missing` / `oom` / `load` | 宿主 `loaded.streamFallbackReason` 原值（runner 置 `streamDisabled`） | 见 §4 | F6 |
+| `fault` | runner（`streamReady`） | `stream.fault` 非空（宿主的 `engine` / `reader` / `oom` 细分只进日志） | F7 |
+| `kill` | runner（`tick()`） | `streamLagSec > 10 s` 且看门狗正常：经 `launch()` 重启，不计预算，每 Job 至多 1 次 | F8、F12 |
+| `oom` | runner（`exited`） | 流式启用时宿主以 137 退出（L1/L3 迁移仍按基线） | F10 |
+| `crash` | runner（`exited`） | 流式启用时宿主其他异常退出 / 看门狗终止（计入重启预算，同基线） | F9 |
+
 - 四个数值在 runner 激活新 Job 时（`next()`）清零；`serviceDiagnostics()` 只在 `RunnerProgressDiagnostics::job` 等于当前 Job 时
   拷贝它们（与既有 `lastProgressUtcMs` 同一条件）。
 - AutoTest（T18）从 `serviceDiagnostics()` 读取并输出 `streamN`、`streamLagMaxSec`（v3 写作 streamLagMax，以本字段名为准）、
@@ -356,6 +398,26 @@ T14 **没有**做的（属 T19）：`ready` 里按 `hostFeatures()` 决定是否
 重启且不计预算；流式启用时 RTF 只算定稿、回退时清零 `partialDecodeMs`。T14 也没有在 `tools/asr_host/src/` 新建任何流式引擎
 （`IStreamEngine` 由 T15 提供）。
 
+T19 已替换上述桩（T22 核对，`subtitle_job_runner.cpp`）：
+
+```
+launch()        ++hostGen；streamRequested = streamActive = false；streamReady 回调捕获本次 gen
+ready           req.stream 仅在 hostFeatures 含 "stream"、!streamDisabled、live、!finishing、language == "zh" 时保留
+                （缺 feature 记 features，非 zh 记 language；其余情况静默去掉）
+loaded          请求了 stream：宿主带 streamFallbackReason → streamDisabled + 记原值；否则 streamActive = true
+                open 后重置 streamLag 起点与宽限期
+streamReady     gen ≠ hostGen → 丢弃（日志只记一次 stale-gen）；非当前 Job / streamDisabled / !streamActive → 丢弃
+                fault 非空 → streamDisabled、streamActive = false、记 fault、partialDecodeMs = 0，不转发
+                否则 streamN++、streamUpto = max(streamUpto, upto16k)、merger.onStream、镜像 streamRevisions、display
+finalReady      streamActive 时 RTF 只算定稿 decodeMs
+exited          流式启用中：137 → oom，其余 → crash，都置 streamDisabled；看门狗 / 预算 / L1·L3 逻辑不变
+tick()          计算 streamLagSec（§5）；> 10 s 且看门狗本轮正常且本 Job 未杀过 → streamDisabled、kill、streamKills++、launch()
+                （不调 onExit、不计预算、不发 hostRestarting）
+```
+
+`streamDisabled` / `streamFallbackReason` / `streamKilled` 存在 `Job` 上，跨 `launch()`、`setLiveConfig` 重载、`restoreLive`、
+延后重试保留。`detachHost()` 先断开旧宿主的全部信号再 kill，所以旧进程的 `stream` 实际到不了回调；`hostGen` 比较是第二道防线。
+
 ## 11. 下游任务对照（v3 WBS）
 
 | 任务 | 包 / 负责 | 使用的追加 | 必须遵守的约定（本文节号） | 验收要点 |
@@ -370,9 +432,39 @@ T14 **没有**做的（属 T19）：`ready` 里按 `hostFeatures()` 决定是否
 ## 12. 待定事项（不阻塞 T14 合入）
 
 1. `streamFallbackReason` 宿主侧已由 T16 定稿为 `kind` / `engine` / `missing` / `oom` / `load`，取值表与触发条件见 §4；主进程侧诊断原因由 T19 在 §9 衔接。
+   **（T22：已落地，完整取值表见 §9。F4/F5 合并记 `missing`，是否恢复 `license` / `stale` 细分待用户决定。）**
 2. probation 内「streamLag > 3 s 持续 5 s」没有阈值字段（§6 第 6 条），T20 决定用 `.cpp` 常量还是另提追加。
-3. `recording_health.h` 两个类的 `private:` 是否补「归实现方，可自由调整」标注（T03 §2.7 选项 1 提到，T14 未改，待用户决定）。
+   **（T22：T20 用 `.cpp` 常量 `kStreamProbationHoldMs = 5000`。）**
+3. `recording_health.h` 两个类的 `private:` 是否补「归实现方，可自由调整」标注（T03 §2.7 选项 1 提到，T14 未改，待用户决定）。（T22：仍待定）
 4. O15 §6.5 第 2 步「提供方 / 使用方逐项签字」未见记录，以用户批准为准（§1.1）。
+5. （T22 新增）`degrade_controller.h` 的头注释与 A6 字段注释写着「streamProbationMs / streamRecoverHoldMs 由 Runner 读取、
+   DegradeController 不读」，与 T20 实现相反。冻结头文件，只能等下次 M0 追加时一并改注释（不涉及接口）。
+
+## 13. F1–F17 回退场景与用例对照（T22）
+
+场景定义见 O15 §5.3。「可用 fake 验证」的场景都已有 ctest 用例（标 T22 的是本次补的）；F17 的 PC3 验收部分不可 fake。
+
+| # | 场景 | 用例（ctest 名） |
+|---|---|---|
+| F1 | 未配置流式模型 | `subtitle_d_service_stream_model_settings`（default-off）；UI `streamSettingsSwitchOptIn`（`subtitle_live_ui_tests`，NEW_UI=ON） |
+| F2 | 语言非 zh | `subtitle_d_service_stream_model_settings`（english） |
+| F3 | 旧宿主无 `features` | `subtitle_d_service_stream_features_missing_baseline`、`subtitle_d_host_features_old_host` |
+| F4 | 许可未接受 | `subtitle_d_service_stream_model_missing`（license-not-accepted）、`stream_license_required`、UI `streamSettingsLicenseGate` |
+| F5 | 模型缺失 / stale | `subtitle_d_service_stream_model_missing`（not-downloaded、bad-sha、missing-component、wrong-size）、`subtitle_d_service_stream_d6_stale_provider`、`stream_installed_stale`、`engine_request_missing_or_stale` |
+| F6 | 流式模型加载失败 | `host_stream_load_fallback_{kind,engine,missing,load,oom}`、`subtitle_d_service_stream_loaded_fallback_reason`、`subtitle_d_service_stream_loaded_fallback_all_reasons`（T22）、`subtitle_d_service_stream_model_disabled_restart` |
+| F7 | 流式线程进程内异常 | `host_stream_f7_fault`、`subtitle_d_service_stream_fault_disables`、`subtitle_h_stream_fault_ignored`、`proto_stream_roundtrip_stream_msg_fault` |
+| F8 | 流式卡死（> 10 s，hb 正常） | `subtitle_d_service_stream_d5_stuck_restart`、`host_stream_hang_hb_continues`、`stream_fake_hang` |
+| F9 | 流式启用时宿主崩溃 | `subtitle_d_service_stream_f9_crash_disables`（T22）、`host_stream_crash_at`、`stream_fake_crash_at` |
+| F10 | OOM（137） | `subtitle_d_service_stream_d6_oom` |
+| F11 | 录制中改设置重载 | `subtitle_d_service_stream_d6_reload_keeps_disabled`、`subtitle_d_service_stream_model_disabled_restart` |
+| F12 | 杀流式不耗尽预算 | `subtitle_d_service_stream_d5_stuck_restart`（不计预算、每 Job 一次、之后真实崩溃不判毒段） |
+| F13 | 其他原因耗尽预算 → L3 | 基线用例（`subtitle_d_service_crash_recovery`、`hang_recovery` 等）；流式专项无（流式启用时第一次崩溃就按 F9 禁用流式，「未禁用的 L3 延后重试带 stream」只在流式从未启用时出现） |
+| F14 | L1 及以上 | `subtitle_d_service_stream_lag_no_value_when_paused_or_l1`、`subtitle_h_stream_clear_levels`、`host_stream_d1_setlevel`、`subtitle_w_stream_lag_l0_only` |
+| F15 | streamLag 第 2 次降级停 L1 | `subtitle_w_stream_hysteresis_{second_degrade_locks_l1,oscillation_10min,runner_echo_keeps_probation}`（后者 T22） |
+| F16 | after / L3 / finishing | `host_stream_live_false_no_thread`、`host_stream_pause_finish_reopen`、`subtitle_d_service_stream_f16_finishing_no_stream`（T22） |
+| F17 | 未达门槛保持实验开关 | 默认关：`subtitle_d_service_stream_model_settings`、`streamSettingsSwitchOptIn`；门槛判定属 T24 PC3 验收 |
+
+慢流式模型演练（T13 §6.5 第 4 项）：`host_stream_fake_rtf_sweep`（T22），见 §5 末条。
 
 ---
 
