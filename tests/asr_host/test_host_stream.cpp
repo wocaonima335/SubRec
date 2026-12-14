@@ -422,38 +422,82 @@ TEST(host_stream_backlog_jump)
     f.close();
 }
 
-// T22 回退演练（T13 §6.5 T22 ④）：fake streamRtf 模拟慢流式模型，音频按实时节奏追加，每 100 ms 按主进程
-// 口径（committed − 最近 upto16k）采样一次延迟。0.5 跟得上：不跳跃，延迟远低于 3 s。1.5 跟不上（先给 2 s
-// 积压）：宿主内积压 >3 s 只跳到现在，不发 fault；但一次解码读完全部积压、解码期间不发保活，主进程看到的
-// 延迟峰值约为 积压 × (1 + rtf)，见 T22 报告问题 T22-05。这里只断言它低于 F8 的 10 s 卡死门槛。
+// T22 回退演练（T13 §6.5 T22 ④）：fake streamRtf 模拟慢 / 快流式模型。
+// 断言只用宿主的确定性规则，不依赖调度时序（并行负载下 fake 的 wait 只会更慢、测试线程可能被饿住）：
+// - 积压跳跃：读取前 committed − 位置 > 48000 才跳到 committed − 8000，所以一次跳跃的句首越过已发 upto16k 超过 40000；
+//   非跳跃的新句（endpoint / splice / 暂停）句首恰好等于上一条已发 upto16k。
+// - 一步最多读 3 s 积压（48000），所以同一句相邻两条 upto16k 的增量有上界（另给 1 s 余量容纳节流期内未单独发出的小步）。
+//   主进程可见延迟峰值约为 积压 × (1 + rtf)，取决于挂钟，不在这里断言，见 T22 报告问题 T22-05。
+struct StreamSweep {
+    int jumps = 0;
+    size_t updates = 0;
+    int64_t lastUpto = -1, utt = -1, uttUpto = 0;
+    void take(const StreamUpdate &u)
+    {
+        CHECK(u.fault.empty());
+        ++updates;
+        if (lastUpto >= 0 && u.begin16k != lastUpto && u.utt != utt) {
+            CHECK(u.begin16k - lastUpto > 40000);   // 跳到「现在」：越过的积压 > 3 s − 0.5 s
+            ++jumps;
+        }
+        const int64_t from = u.utt == utt ? uttUpto : u.begin16k;
+        CHECK(u.upto16k >= from && u.upto16k - from <= 48000 + 16000);
+        utt = u.utt;
+        uttUpto = u.upto16k;
+        lastUpto = std::max(lastUpto, u.upto16k);
+    }
+    void take(const Messages &seen) { for (const auto &u : streams(seen)) take(u); }
+};
+
 TEST(host_stream_fake_rtf_sweep)
 {
-    struct Case { const char *options; int preMs, ticks; bool expectJump; double maxLagSec; };
-    for (const Case c : {Case{"streamRtf=0.5", 0, 30, false, 1.5}, Case{"streamRtf=1.5", 2000, 80, true, 10.0}}) {
+    // 快（rtf 0.5）：逐步喂 400 ms，等宿主报告追平后再喂，积压永远不到 3 s → 不得跳跃，每一步都被识别到。
+    {
         Fixture f;
-        load(f.host, request(c.options));
-        if (c.preMs > 0) { f.wav.appendSpeechMs(c.preMs); f.wav.flush(); }
-        f.host.openJob(f.path, 0, f.wav.writtenSamples());
-        int jumps = 0;
-        double maxLagSec = 0;
-        int64_t lastUpto = -1;
-        size_t updates = 0;
-        for (int i = 0; i < c.ticks; ++i) {
+        load(f.host, request("streamRtf=0.5"));
+        f.host.openJob(f.path, 0, 0);
+        StreamSweep sweep;
+        for (int step = 0; step < 8; ++step) {
+            f.audio(400);
+            const auto until = HostSession::nowMs() + 8000;
+            while (sweep.lastUpto < f.wav.writtenSamples() && HostSession::nowMs() < until) {
+                Messages seen;
+                collect(f.host, 100, seen);
+                sweep.take(seen);
+            }
+            CHECK(sweep.lastUpto == f.wav.writtenSamples());
+        }
+        CHECK(sweep.jumps == 0);
+        f.close();
+    }
+    // 慢（rtf 1.5）：按挂钟补齐式实时喂音频（测试线程被饿住后一次补上），宿主解码耗时 ≥ 1.5 × 音频，积压必然越过 3 s，
+    // 只能跳到现在，不发 fault、不卡死。正常机器约 4 s 内跳跃；负载下 fake 的 wait 只会更长，积压更快越线。
+    {
+        Fixture f;
+        load(f.host, request("streamRtf=1.5"));
+        f.wav.appendSpeechMs(2000); f.wav.flush();
+        const int64_t start = HostSession::nowMs();
+        const int64_t startSamples = f.wav.writtenSamples();
+        f.host.openJob(f.path, 0, startSamples);
+        StreamSweep sweep;
+        while (sweep.jumps == 0 && HostSession::nowMs() - start < 40000) {
+            const int64_t behindMs = (startSamples + (HostSession::nowMs() - start) * 16 - f.wav.writtenSamples()) / 16;
+            if (behindMs >= 100) f.audio(static_cast<int>(behindMs / 100 * 100));
+            Messages seen;
+            collect(f.host, 100, seen);
+            sweep.take(seen);
+        }
+        CHECK(sweep.jumps > 0);
+        // 跳跃之后通道照常工作：新句继续出结果。
+        const int64_t jumpedTo = sweep.lastUpto;
+        const auto until = HostSession::nowMs() + 15000;
+        while (sweep.lastUpto <= jumpedTo && HostSession::nowMs() < until) {
             f.audio(100);
             Messages seen;
             collect(f.host, 100, seen);
-            for (const auto &u : streams(seen)) {
-                CHECK(u.fault.empty());
-                ++updates;
-                if (lastUpto >= 0 && u.begin16k > lastUpto + 4000) ++jumps;   // 句首越过已识别位置 = 积压跳跃
-                lastUpto = std::max(lastUpto, u.upto16k);
-            }
-            if (lastUpto >= 0)
-                maxLagSec = std::max(maxLagSec, double(f.wav.writtenSamples() - lastUpto) / 16000.0);
+            sweep.take(seen);
         }
-        CHECK(updates > 0);
-        CHECK((jumps > 0) == c.expectJump);
-        CHECK(maxLagSec < c.maxLagSec);
+        CHECK(sweep.lastUpto > jumpedTo);
         f.close();
     }
 }
