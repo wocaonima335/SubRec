@@ -74,6 +74,7 @@ set(ASR_HOST_TEST_CASES
     host_stream_pause_finish_reopen
     host_stream_crash_at
     host_stream_backlog_jump
+    host_stream_fake_rtf_sweep
     host_stream_cancel_before_live_open
     host_stream_load_without_stream_baseline
     stream_fake_utt_monotonic

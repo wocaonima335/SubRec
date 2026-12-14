@@ -422,6 +422,42 @@ TEST(host_stream_backlog_jump)
     f.close();
 }
 
+// T22 回退演练（T13 §6.5 T22 ④）：fake streamRtf 模拟慢流式模型，音频按实时节奏追加，每 100 ms 按主进程
+// 口径（committed − 最近 upto16k）采样一次延迟。0.5 跟得上：不跳跃，延迟远低于 3 s。1.5 跟不上（先给 2 s
+// 积压）：宿主内积压 >3 s 只跳到现在，不发 fault；但一次解码读完全部积压、解码期间不发保活，主进程看到的
+// 延迟峰值约为 积压 × (1 + rtf)，见 T22 报告问题 T22-05。这里只断言它低于 F8 的 10 s 卡死门槛。
+TEST(host_stream_fake_rtf_sweep)
+{
+    struct Case { const char *options; int preMs, ticks; bool expectJump; double maxLagSec; };
+    for (const Case c : {Case{"streamRtf=0.5", 0, 30, false, 1.5}, Case{"streamRtf=1.5", 2000, 80, true, 10.0}}) {
+        Fixture f;
+        load(f.host, request(c.options));
+        if (c.preMs > 0) { f.wav.appendSpeechMs(c.preMs); f.wav.flush(); }
+        f.host.openJob(f.path, 0, f.wav.writtenSamples());
+        int jumps = 0;
+        double maxLagSec = 0;
+        int64_t lastUpto = -1;
+        size_t updates = 0;
+        for (int i = 0; i < c.ticks; ++i) {
+            f.audio(100);
+            Messages seen;
+            collect(f.host, 100, seen);
+            for (const auto &u : streams(seen)) {
+                CHECK(u.fault.empty());
+                ++updates;
+                if (lastUpto >= 0 && u.begin16k > lastUpto + 4000) ++jumps;   // 句首越过已识别位置 = 积压跳跃
+                lastUpto = std::max(lastUpto, u.upto16k);
+            }
+            if (lastUpto >= 0)
+                maxLagSec = std::max(maxLagSec, double(f.wav.writtenSamples() - lastUpto) / 16000.0);
+        }
+        CHECK(updates > 0);
+        CHECK((jumps > 0) == c.expectJump);
+        CHECK(maxLagSec < c.maxLagSec);
+        f.close();
+    }
+}
+
 TEST(host_stream_cancel_before_live_open)
 {
     Fixture f;
