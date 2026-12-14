@@ -68,7 +68,7 @@ add_executable(subtitle_w_stream_hysteresis_tests w_stream_hysteresis.cpp)
 target_link_libraries(subtitle_w_stream_hysteresis_tests PRIVATE subtitle_live)
 foreach(case IN ITEMS first_degrade recover_needs_120s probation_5s probation_expires
         second_degrade_locks_l1 other_reason_not_counted nullopt_no_timing
-        force_level_keeps_count instances_isolated oscillation_10min)
+        force_level_keeps_count instances_isolated oscillation_10min runner_echo_keeps_probation)
     add_test(NAME subtitle_w_stream_hysteresis_${case} COMMAND subtitle_w_stream_hysteresis_tests ${case})
     set_tests_properties(subtitle_w_stream_hysteresis_${case} PROPERTIES TIMEOUT 10 LABELS "subtitle;live;W")
 endforeach()

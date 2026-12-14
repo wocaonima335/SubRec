@@ -214,10 +214,14 @@ std::optional<std::pair<DegradeLevel, std::string>> DegradeController::tickImpl(
 
 void DegradeController::forceLevel(DegradeLevel level, std::string reason)
 {
+    // T22: SubtitleJobRunner::level() re-applies every tick() transition through forceLevel at the
+    // same sample. That echo changes nothing and must keep the probation change() just started.
+    const bool echo = level == m_level && reason == m_reason && m_lastSampleMs &&
+        m_lastTransitionMs == m_lastSampleMs;
     m_level = level;
     m_reason = std::move(reason);
     clearSustain();
-    clearProbation(this);
+    if (!echo) clearProbation(this);
     // There is no clock argument here: use the last injected time, or anchor on first tick.
     m_lastTransitionMs = m_lastSampleMs;
     m_anchorForcedTransition = !m_lastSampleMs;

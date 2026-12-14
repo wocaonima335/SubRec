@@ -399,6 +399,64 @@ void oscillation_10min(bool viaDecision)
     }
 }
 
+// T22: the production runner (SubtitleJobRunner::level) re-applies each tick() result through
+// forceLevel(level, reason) in the same sample. Probation and the L1 lock must survive that echo.
+Result runnerTick(DegradeController &d, const LoadSample &s, bool viaDecision)
+{
+    const auto result = tick(d, s, viaDecision);
+    if (result) d.forceLevel(result->first, result->second);
+    return result;
+}
+
+void runner_echo_keeps_probation(bool viaDecision)
+{
+    {
+        DegradeController d({});
+        CHECK(!runnerTick(d, sample(0, 5.0), viaDecision));
+        const auto first = runnerTick(d, sample(10000, 5.0), viaDecision);
+        CHECK(first && first->first == Level::L1FinalOnly && first->second == "streamLag");
+        CHECK(!runnerTick(d, sample(11000), viaDecision));
+        CHECK(!runnerTick(d, sample(130999), viaDecision));   // still needs 120 s
+        const auto recovered = runnerTick(d, sample(131000), viaDecision);
+        CHECK(recovered && recovered->first == Level::L0Live);
+        CHECK(!runnerTick(d, sample(141000, 5.0), viaDecision));
+        CHECK(!runnerTick(d, sample(145999, 5.0), viaDecision)); // < 5 s
+        const auto second = runnerTick(d, sample(146000, 5.0), viaDecision); // 5 s inside probation
+        CHECK(second && second->first == Level::L1FinalOnly && second->second == "streamLag");
+        for (int64_t now = 147000; now <= 747000; now += 1000)
+            CHECK(!runnerTick(d, sample(now), viaDecision));
+        CHECK(d.level() == Level::L1FinalOnly);
+    }
+    // A forceLevel with another reason in the same sample is not an echo and still clears probation.
+    {
+        DegradeController d({});
+        firstDegradeAndRecover(d, viaDecision);
+        d.forceLevel(Level::L0Live, "lag");      // echo: keeps probation
+        d.forceLevel(Level::L0Live, "manual");   // not an echo: clears probation
+        CHECK(!tick(d, sample(141000, 5.0), viaDecision));
+        CHECK(!tick(d, sample(146000, 5.0), viaDecision));
+        CHECK(!tick(d, sample(150999, 5.0), viaDecision));
+        changed(d, sample(151000, 5.0), viaDecision, Level::L1FinalOnly, "streamLag");
+    }
+    // Same 10-minute oscillation as oscillation_10min, driven the way the runner drives it.
+    {
+        DegradeController d({});
+        int transitions = 0, recoveries = 0;
+        for (int64_t sec = 0; sec <= 600; ++sec) {
+            const Level before = d.level();
+            const auto res = runnerTick(d, sample(sec * 1000,
+                before == Level::L0Live ? std::optional<double>(5.0) : std::nullopt), viaDecision);
+            if (res) {
+                ++transitions;
+                if (res->first == Level::L0Live) ++recoveries;
+            }
+        }
+        CHECK(transitions == 3);
+        CHECK(recoveries == 1);
+        CHECK(d.level() == Level::L1FinalOnly);
+    }
+}
+
 void both(void (*fn)(bool))
 {
     fn(false);
@@ -421,6 +479,7 @@ int main(int argc, char **argv)
         else if (name == "force_level_keeps_count") both(force_level_keeps_count);
         else if (name == "instances_isolated") both(instances_isolated);
         else if (name == "oscillation_10min") both(oscillation_10min);
+        else if (name == "runner_echo_keeps_probation") both(runner_echo_keeps_probation);
         else CHECK(false);
     } catch (const std::exception &e) {
         std::cerr << e.what() << '\n';
