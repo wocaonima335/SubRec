@@ -20,7 +20,8 @@ list(APPEND cases stream_features_missing_baseline stream_load_with_feature stre
     stream_fault_disables stream_d5_stuck_restart stream_d6_oom stream_d6_reload_keeps_disabled
     stream_d6_stale_provider stream_lag_no_value_when_paused_or_l1)   # T19 (D streaming wiring)
 list(APPEND cases stream_model_settings stream_model_missing stream_model_disabled_restart)
-list(APPEND cases stream_loaded_fallback_all_reasons stream_f9_crash_disables)   # T22 (integration review)
+list(APPEND cases stream_loaded_fallback_all_reasons stream_f9_crash_disables
+    stream_f16_finishing_no_stream)   # T22 (integration review)
 if(SUBREC_TAP_HAS_FFMPEG)
     list(APPEND cases tap_realtime tap_rtf_l1 tap_rtf_l2 tap_crash tap_hang tap_poison tap_oom tap_illegal)
 endif()

@@ -679,6 +679,30 @@ private slots:
         for (const auto &args : f.levels) QVERIFY(args[2].toString() != "oom");
         QCOMPARE(f.failed.size(), 0);
     }
+    void stream_f16_finishing_no_stream() {
+        // T22 (O15 F16): a host relaunched while the Job is finishing never gets request.stream, even
+        // when it supports the stream feature and the Job has not set streamDisabled.
+        Fixture f;
+        f.factory.loadCaptureDir = f.dir.path();
+        const auto s0 = replayNamed("stream-f16-0",   // old host: no "stream" feature -> no stream, not disabled
+            "expect hello\nsend {\"type\":\"hello\",\"protocol\":2,\"backends\":[\"cpu\"]}\n"
+            "expect load\nsend {\"type\":\"loaded\",\"backend\":\"cpu\",\"loadMs\":0}\nexpect open\n"
+            "expect finish\ncrash\n");
+        const auto s1 = replayNamed("stream-f16-1",
+            "expect hello\nsend {\"type\":\"hello\",\"protocol\":2,\"backends\":[\"cpu\"],\"features\":[\"stream\"]}\n"
+            "expect load\nsend {\"type\":\"loaded\",\"backend\":\"cpu\",\"loadMs\":0}\nexpect open\n");
+        f.factory.scriptForLaunch = [=](int launch) { return launch == 0 ? s0 : s1; };
+        LiveConfig config; config.partialIntervalMs = 0; f.runner.setLiveConfig(config);
+        f.runner.submit(1, f.video, f.wav, makeStreamRequest(), {}, true);
+        f.runner.notifyCommitted(1, f.total);
+        QTRY_VERIFY_WITH_TIMEOUT(!read(f.factory.loadPath(0)).isEmpty(), 5000);
+        QVERIFY(!capturedLoadRequest(f.factory.loadPath(0)).contains("stream"));
+        QCOMPARE(detail::runnerStreamFallbackReason(&f.runner, 1), std::string("features"));
+        f.finish();
+        QTRY_VERIFY_WITH_TIMEOUT(f.factory.launches == 2 && !read(f.factory.loadPath(1)).isEmpty(), 5000);
+        QVERIFY(!capturedLoadRequest(f.factory.loadPath(1)).contains("stream"));
+        QCOMPARE(detail::runnerStreamFallbackReason(&f.runner, 1), std::string("features"));
+    }
     void stream_d6_reload_keeps_disabled() {
         Fixture f;
         f.factory.loadCaptureDir = f.dir.path();
