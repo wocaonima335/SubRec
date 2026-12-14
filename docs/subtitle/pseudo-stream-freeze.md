@@ -395,3 +395,27 @@ grep -vE "$ENV" failed.txt | grep -vE "$NESTED"   # 期望无输出。有输出�
 | b-6 | 临时 cue 清理不完整 | `subtitle_merger.cpp:356-359`（不变；`onHostRestarted` 只 `dropProvisional(m_agreement.state().id)`） | 只在 `writeConfirmedToPart=true` 时出现：毒段或被丢弃的段留下的临时 cue 会一直留在 `.srt.part` 里。产品里没有这个 QSettings 键，`writeConfirmedToPart` 恒为 false；`finalize` 固定不输出临时 cue，最终 `.srt` 不受影响（O14 a.3）。产品中不可达 | 低（不修）；产品不可达，修复会改 merger 冻结行为 | ① 产品开放 `writeConfirmedToPart`（新增设置项或默认改为 true）。② 方案 C 打算复用临时 cue 写 `.srt.part`（O14 a.3：草案让流式模式视为关闭，所以目前不涉及）。③ B2 毒段跳过在 PC3 上发现 `.srt.part` 有残留（只在测试开关下）。满足任一条，就按 1.3 申请修复，并补"毒段 / 重启后无残留临时 cue"的用例 |
 
 与 O16 遗留项的关系：O16 的遗留项（第 4 节细节 3）是 B 线修复本身的边界，同样冻结期不修，需要 PC3 实测。它们和 b-5/b-6 相互独立，只有 B1 遗留 3 与 b-5 同在 SSM，如果日后要动 SSM，就合并评估。b-3（RTF 口径）、b-4（rec 规则误报）不属于本暂缓记录：b-4 已由 c7f6484 处理，b-3 按 1.2 第 3 条走审批。
+
+## 7. T22 核对补记（2026-12-14，分支 `ai-subtitle-stream-t22`）
+
+本文由 T22 从 `t02/ai-subtitle-stream-t02` 的 `16ae9f6` 原样 cherry-pick 合入（`git cherry-pick -x`），第 1–6 节未改；本节是 T22 追加的核对记录。
+
+1. **187 项名单核对**：与 T22 构建树 `ctest -N` 逐个比对，187 项全部存在，**没有改名、没有缺失**。其中 180 项在主工程构建树（NEW_UI=OFF 与 ON 两棵树都有）；
+   `sherpa_*` 7 项只在启用 sherpa 的构建里登记（`tests/asr_host/CMakeLists.txt` 的 `if(SUBREC_ASR_WITH_SHERPA)`），即五套测试中的
+   Sherpa 独立构建（`tools/asr_host`，`-DSUBREC_ASR_WITH_SHERPA=ON`）。
+2. **运行结果**：在 `f4716ee` 上（T22 改动前）180 项单独运行 180/180 通过；在 T22 最终提交上，NEW_UI=OFF 与 NEW_UI=ON 全量里这 180 项全部通过，
+   Sherpa 独立构建里 7 项全部通过。即 **187/187 通过**（沙箱内运行）。
+3. **第 5 节正则需要补排除**：方案 C 之后新增的流式用例与 `RA` 的前缀重叠（`proto_stream_*`、`subtitle_h_stream_*`、`subtitle_w_stream_*`、
+   `subtitle_d_service_stream_*`、`subtitle_d_host_{stream_ready,features_old_host,loaded_stream_fields}`），现在 `ctest -N -R "$RA"` 在主工程树上选中 241 项。
+   精确选中冻结清单要加排除正则（已在 T22 构建树上验证：主工程树恰好 180 项，与第 2 节名单逐项相同）：
+
+   ```sh
+   EX='^((proto|subtitle_h|subtitle_w|subtitle_d_service)_stream_[a-z0-9_]+|subtitle_d_host_(stream_ready|features_old_host|loaded_stream_fields))$'
+   ctest --test-dir "$BLD" -N -R "$RA" -E "$EX" | tail -1      # 主工程树期望 180；sherpa 7 项在 Sherpa 独立构建中跑
+   ```
+4. **第 3 节环境类失败的变化**：当前环境的 FFmpeg 带 AAC 编码器，`subtitle_pipeline_*` 4 项已通过；系统 Qt 装有 SVG 图像插件（`libqsvg.so`），
+   `subrec_ui` 及其内嵌 4 项已通过。NEW_UI=ON 的 UI 用例依赖该插件，缺插件时会按第 3 节的原因失败（见 `t21-stream-model.md`「测试环境依赖」）。
+   仍然失败的只有 `record_seconds_subtitle_live`（需设备与模型）。沙箱禁用 unix socket 时 `single_instance` 也会失败，属环境原因。
+5. **规则 1.2 第 6 条**：T22 的 `5dc8c5e` 触及第 1.1 表中的 `degrade_controller.cpp`。改动只影响 streamLag 观察期（只有流式通道启用并发生过
+   streamLag 降级时才存在），`streamLagSec` 无值时与 89902bd 逐 tick 一致（`subtitle_w_stream_lag_absent_matches_legacy`）。
+   伪流式回归清单 187/187 全绿，全量结果见 T22 报告 §9。
