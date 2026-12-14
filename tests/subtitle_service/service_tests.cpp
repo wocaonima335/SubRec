@@ -626,6 +626,59 @@ private slots:
         QCOMPARE(f.restarts.size(), 1);
         QCOMPARE(f.failed.size(), 0);
     }
+    void stream_loaded_fallback_all_reasons() {
+        // T22: every host-side loaded.streamFallbackReason (interface-contract §4) reaches the
+        // diagnostics unchanged, disables the stream for the Job and keeps the job on the baseline.
+        for (const char *reason : {"kind", "engine", "missing", "oom", "load"}) {
+            Fixture f;
+            f.factory.loadCaptureDir = f.dir.path();
+            const auto s0 = replayNamed(QString("stream-fallback-%1-0").arg(reason),
+                "expect hello\nsend {\"type\":\"hello\",\"protocol\":2,\"backends\":[\"cpu\"],\"features\":[\"stream\"]}\n"
+                "expect load\nsend {\"type\":\"loaded\",\"backend\":\"cpu\",\"loadMs\":0,\"streamFallbackReason\":\""
+                + QByteArray(reason) + "\"}\nexpect open\n"
+                "send {\"type\":\"stream\",\"jobId\":1,\"utt\":0,\"b16k\":0,\"upto16k\":8000,\"text\":\"ignored\"}\n"
+                "crash\n");
+            const auto s1 = replayNamed(QString("stream-fallback-%1-1").arg(reason),
+                "expect hello\nsend {\"type\":\"hello\",\"protocol\":2,\"backends\":[\"cpu\"],\"features\":[\"stream\"]}\n"
+                "expect load\nsend {\"type\":\"loaded\",\"backend\":\"cpu\",\"loadMs\":0}\nexpect open\n");
+            f.factory.scriptForLaunch = [=](int launch) { return launch == 0 ? s0 : s1; };
+            const auto diagnostics = runnerProgressDiagnostics(&f.runner);
+            LiveConfig config; config.partialIntervalMs = 0; f.runner.setLiveConfig(config);
+            f.runner.submit(1, f.video, f.wav, makeStreamRequest(), {}, true);
+            f.runner.notifyCommitted(1, f.total);
+            QTRY_VERIFY_WITH_TIMEOUT(f.factory.launches == 2 && !read(f.factory.loadPath(1)).isEmpty(), 5000);
+            QVERIFY(capturedLoadRequest(f.factory.loadPath(0)).contains("stream"));
+            QVERIFY(!capturedLoadRequest(f.factory.loadPath(1)).contains("stream"));   // Job-level streamDisabled
+            QCOMPARE(diagnostics->streamN.load(), uint64_t(0));
+            QCOMPARE(detail::runnerStreamFallbackReason(&f.runner, 1), std::string(reason));   // first cause wins
+            QCOMPARE(f.failed.size(), 0);
+        }
+    }
+    void stream_f9_crash_disables() {
+        // T22 (O15 F9): a real host crash while the stream channel is active disables the stream for
+        // the Job (reason "crash"); the crash itself still counts as a restart like the baseline.
+        Fixture f;
+        f.factory.loadCaptureDir = f.dir.path();
+        const auto s0 = replayNamed("stream-f9-0",
+            "expect hello\nsend {\"type\":\"hello\",\"protocol\":2,\"backends\":[\"cpu\"],\"features\":[\"stream\"]}\n"
+            "expect load\nsend {\"type\":\"loaded\",\"backend\":\"cpu\",\"loadMs\":0,\"streamLoadMs\":0}\nexpect open\n"
+            "send {\"type\":\"stream\",\"jobId\":1,\"utt\":0,\"b16k\":0,\"upto16k\":8000,\"text\":\"hi\"}\n"
+            "crash\n");
+        const auto s1 = replayNamed("stream-f9-1",
+            "expect hello\nsend {\"type\":\"hello\",\"protocol\":2,\"backends\":[\"cpu\"],\"features\":[\"stream\"]}\n"
+            "expect load\nsend {\"type\":\"loaded\",\"backend\":\"cpu\",\"loadMs\":0}\nexpect open\n");
+        f.factory.scriptForLaunch = [=](int launch) { return launch == 0 ? s0 : s1; };
+        LiveConfig config; config.partialIntervalMs = 0; f.runner.setLiveConfig(config);
+        f.runner.submit(1, f.video, f.wav, makeStreamRequest(), {}, true);
+        f.runner.notifyCommitted(1, f.total);
+        QTRY_VERIFY_WITH_TIMEOUT(f.factory.launches == 2 && !read(f.factory.loadPath(1)).isEmpty(), 5000);
+        QVERIFY(capturedLoadRequest(f.factory.loadPath(0)).contains("stream"));
+        QVERIFY(!capturedLoadRequest(f.factory.loadPath(1)).contains("stream"));
+        QCOMPARE(detail::runnerStreamFallbackReason(&f.runner, 1), std::string("crash"));
+        QCOMPARE(f.restarts.size(), 1);
+        for (const auto &args : f.levels) QVERIFY(args[2].toString() != "oom");
+        QCOMPARE(f.failed.size(), 0);
+    }
     void stream_d6_reload_keeps_disabled() {
         Fixture f;
         f.factory.loadCaptureDir = f.dir.path();
