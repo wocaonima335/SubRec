@@ -484,13 +484,33 @@ void HostRuntime::streamLoopLive(JobInfo job)
     std::unique_ptr<StreamChannel> channel;
     const char *fault = "engine";
     try {
+        struct StreamStats {
+            HostRuntime &host;
+            subtitle::JobId jobId;
+            int64_t jumps = 0, skippedMs = 0, slowSteps = 0, maxStepMs = 0;
+            int64_t decodeMsTotal = 0, audio16k = 0;
+
+            bool capped() const { return jumps + slowSteps >= 600; }
+
+            ~StreamStats()
+            {
+                try {
+                    host.diag(jobId, "stream summary jumps=", jumps, " skippedMs=", skippedMs,
+                              " slowSteps=", slowSteps, " maxStepMs=", maxStepMs,
+                              " decodeMsTotal=", decodeMsTotal, " audioMs=", audio16k / 16);
+                    if (capped()) host.diag(jobId, "stream capped");
+                } catch (...) {}
+            }
+        } stats{*this, job.id};
         if (!job.streamLoadFault.empty()) throw std::runtime_error("stream reload failed");
         reader.reset(new SpoolTailReader);
         auto st = reader->open(job.spoolPath);
         if (!st.ok()) { fault = "reader"; throw std::runtime_error("stream reader open failed"); }
         channel = std::make_unique<StreamChannel>(*m_streamEngine,
             [&](int64_t begin, int64_t end, std::vector<float> &pcm) {
-                return reader->read(begin, end, pcm);
+                auto status = reader->read(begin, end, pcm);
+                if (status.ok()) stats.audio16k += end - begin;
+                return status;
             }, job.resumeFrom16k, job.committed16k);
         uint64_t revision = 0;
         std::vector<int64_t> splices;
@@ -515,7 +535,32 @@ void HostRuntime::streamLoopLive(JobInfo job)
             input.splices = splices;
             reader->setCommitted(input.committed16k);
             std::vector<StreamEvent> events;
+            const auto pos0 = channel->position16k();
+            const auto utt0 = channel->utterance();
+            const auto startedMs = nowMs();
+            const auto committed = input.finishing ? std::min(input.committed16k, input.total16k)
+                                                   : input.committed16k;
             st = channel->step(input, events);
+            const auto pos1 = channel->position16k();
+            const auto utt1 = channel->utterance();
+            const auto stepMs = nowMs() - startedMs;
+            const auto movedMs = (pos1 - pos0) / 16;
+            stats.maxStepMs = std::max(stats.maxStepMs, stepMs);
+            for (const auto &event : events)
+                stats.decodeMsTotal += static_cast<int64_t>(event.decodeMs);
+            if (committed - pos0 > 48000 && utt1 == utt0 + 1 && pos1 == committed - 8000 && events.empty()) {
+                ++stats.jumps;
+                stats.skippedMs += movedMs;
+                if (!stats.capped())
+                    diag(job.id, "stream jump utt=", utt1, " fromPos=", pos0, " toPos=", pos1,
+                         " committed=", committed, " skippedMs=", movedMs);
+            }
+            if (stepMs >= 1000) {
+                ++stats.slowSteps;
+                if (!stats.capped())
+                    diag(job.id, "stream slowStep ms=", stepMs, " fromPos=", pos0, " toPos=", pos1,
+                         " readMs=", movedMs, " utt=", utt1, " events=", events.size());
+            }
             if (!st.ok()) { fault = "reader"; throw std::runtime_error("stream step failed"); }
             splices.erase(std::remove_if(splices.begin(), splices.end(), [&](int64_t at) {
                 return at < channel->position16k();

@@ -75,6 +75,10 @@ set(ASR_HOST_TEST_CASES
     host_stream_crash_at
     host_stream_backlog_jump
     host_stream_fake_rtf_sweep
+    host_stream_diag_jump
+    host_stream_diag_lockstep
+    host_stream_diag_slow_step
+    host_stream_diag_summary
     host_stream_cancel_before_live_open
     host_stream_load_without_stream_baseline
     stream_fake_utt_monotonic
@@ -234,6 +238,7 @@ set_tests_properties(
 
 # T22：实时喂音频的快 / 慢模型演练，正常约 11 s；内部等待上限按负载放宽（快段 8×8 s、慢段 40 s + 15 s）。
 set_tests_properties(host_stream_fake_rtf_sweep PROPERTIES TIMEOUT 150)
+set_tests_properties(host_stream_diag_jump host_stream_diag_lockstep PROPERTIES TIMEOUT 150)
 
 # 按 SubRecTests 规则登记（与其他 tests/* 一致，两种进入方式都执行）：未带 device 标签的用例
 # 追加 ci 标签、WIN32 上设置 PATH（编译器 bin，MinGW 运行时 DLL）、把 asr_host_tests 追加到全局

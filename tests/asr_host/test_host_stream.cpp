@@ -591,3 +591,180 @@ TEST(host_stream_load_without_stream_baseline)
     CHECK(old == current);
     f.close();
 }
+
+namespace {
+int64_t diagField(const std::string &line, const std::string &name)
+{
+    const auto key = " " + name + "=";
+    const auto at = line.find(key);
+    CHECK_MSG(at != std::string::npos, line);
+    return std::stoll(line.substr(at + key.size()));
+}
+
+struct StreamTrace {
+    std::vector<std::string> jumps, slowSteps, summaries;
+    std::vector<StreamUpdate> updates;
+    size_t firstUpdateAfterJump = 0;
+    bool done = false, cancelled = false;
+
+    void poll(HostSession &host)
+    {
+        CHECK(!host.proc.isEof());
+        Messages batch;
+        collect(host, 100, batch);
+        for (const auto &message : batch) {
+            if (const auto *log = std::get_if<proto::Log>(&message)) {
+                const auto &line = log->text;
+                if (line.find(" stream jump ") != std::string::npos) {
+                    jumps.push_back(line);
+                    firstUpdateAfterJump = updates.size();
+                } else if (line.find(" stream slowStep ") != std::string::npos) slowSteps.push_back(line);
+                else if (line.find(" stream summary ") != std::string::npos) summaries.push_back(line);
+                else continue;
+                CHECK(line.find("[SubDiag:host] monoMs=") == 0);
+                CHECK(diagField(line, "job") == static_cast<int64_t>(host.job));
+            } else if (const auto *stream = std::get_if<proto::StreamMsg>(&message)) {
+                if (!stream->seg.fault.empty()) CHECK(summaries.size() == 1);
+                updates.push_back(stream->seg);
+            } else if (std::holds_alternative<proto::Done>(message)) done = true;
+            else if (std::holds_alternative<proto::Cancelled>(message)) cancelled = true;
+        }
+    }
+
+    void close(Fixture &fixture)
+    {
+        fixture.close();
+        while (!fixture.host.proc.isEof()) poll(fixture.host);
+    }
+
+    void finish(Fixture &fixture)
+    {
+        fixture.host.finishJob(fixture.wav.writtenSamples());
+        while (!done || updates.empty() || !updates.back().endpoint) poll(fixture.host);
+        close(fixture);
+        CHECK(summaries.size() == 1);
+        const auto &summary = summaries.front();
+        CHECK(diagField(summary, "jumps") == static_cast<int64_t>(jumps.size()));
+        CHECK(diagField(summary, "slowSteps") == static_cast<int64_t>(slowSteps.size()));
+        int64_t skippedMs = 0, maxSlowMs = 0, decodeMs = 0;
+        for (const auto &jump : jumps) skippedMs += diagField(jump, "skippedMs");
+        for (const auto &step : slowSteps) {
+            const auto duration = diagField(step, "ms");
+            CHECK(duration >= 1000);
+            maxSlowMs = std::max(maxSlowMs, duration);
+        }
+        for (const auto &update : updates) {
+            CHECK(update.fault.empty());
+            decodeMs += static_cast<int64_t>(update.decodeMs);
+        }
+        CHECK(updates.back().upto16k == fixture.wav.writtenSamples());
+        CHECK(diagField(summary, "skippedMs") == skippedMs);
+        CHECK(diagField(summary, "audioMs") == fixture.wav.writtenSamples() / 16 - skippedMs);
+        CHECK(diagField(summary, "decodeMsTotal") == decodeMs);
+        if (!slowSteps.empty()) CHECK(diagField(summary, "maxStepMs") == maxSlowMs);
+    }
+};
+}
+
+TEST(host_stream_diag_jump)
+{
+    Fixture fixture;
+    load(fixture.host, request("streamRtf=1.5"));
+    fixture.wav.appendSpeechMs(2000);
+    fixture.wav.flush();
+    const auto startSamples = fixture.wav.writtenSamples();
+    const auto startMs = HostSession::nowMs();
+    fixture.host.openJob(fixture.path, 0, startSamples);
+    StreamTrace trace;
+    while (trace.updates.empty() || trace.updates.back().utt == 0) {
+        const auto behindMs = HostSession::nowMs() - startMs - (fixture.wav.writtenSamples() - startSamples) / 16;
+        if (behindMs >= 100) fixture.audio(static_cast<int>(behindMs / 100 * 100));
+        trace.poll(fixture.host);
+    }
+    trace.finish(fixture);
+    CHECK(!trace.jumps.empty());
+    for (const auto &jump : trace.jumps) {
+        const auto from = diagField(jump, "fromPos");
+        const auto to = diagField(jump, "toPos");
+        CHECK(to - from > 40000 && to == diagField(jump, "committed") - 8000);
+        CHECK(diagField(jump, "skippedMs") == (to - from) / 16);
+    }
+    const auto &last = trace.jumps.back();
+    CHECK(trace.firstUpdateAfterJump < trace.updates.size());
+    const auto &next = trace.updates[trace.firstUpdateAfterJump];
+    CHECK(next.utt == diagField(last, "utt"));
+    CHECK(next.begin16k == diagField(last, "toPos"));
+}
+
+TEST(host_stream_diag_lockstep)
+{
+    Fixture fixture;
+    load(fixture.host, request("streamRtf=0.5"));
+    fixture.host.openJob(fixture.path, 0, 0);
+    StreamTrace trace;
+    for (int step = 0; step < 8; ++step) {
+        if (step == 2) fixture.host.spliceAt(fixture.wav.writtenSamples());
+        if (step == 5) {
+            fixture.host.send(proto::Pause{1});
+            while (!trace.updates.back().endpoint) trace.poll(fixture.host);
+            fixture.host.send(proto::Resume{1});
+        }
+        fixture.audio(400);
+        while (trace.updates.empty() || trace.updates.back().upto16k < fixture.wav.writtenSamples())
+            trace.poll(fixture.host);
+        CHECK(trace.updates.back().upto16k == fixture.wav.writtenSamples());
+    }
+    trace.finish(fixture);
+    CHECK(trace.jumps.empty());
+}
+
+TEST(host_stream_diag_slow_step)
+{
+    Fixture fixture;
+    load(fixture.host, request("streamRtf=3.0"));
+    fixture.host.openJob(fixture.path, 0, 0);
+    fixture.audio(1000);
+    StreamTrace trace;
+    trace.finish(fixture);
+    CHECK(std::any_of(trace.slowSteps.begin(), trace.slowSteps.end(), [](const std::string &step) {
+        return diagField(step, "fromPos") == 0 && diagField(step, "toPos") == 16000
+            && diagField(step, "readMs") == 1000 && diagField(step, "utt") == 0 && diagField(step, "events") == 1;
+    }));
+}
+
+TEST(host_stream_diag_summary)
+{
+    {
+        Fixture fixture;
+        load(fixture.host, request());
+        fixture.host.openJob(fixture.path, 0, 0);
+        fixture.host.send(proto::Cancel{1});
+        StreamTrace trace;
+        while (!trace.cancelled) trace.poll(fixture.host);
+        trace.close(fixture);
+        CHECK(trace.summaries.size() == 1 && diagField(trace.summaries.front(), "audioMs") == 0);
+    }
+    {
+        Fixture fixture;
+        load(fixture.host, request("streamThrow=0"));
+        fixture.host.openJob(fixture.path, 0, 0);
+        fixture.audio(500);
+        StreamTrace trace;
+        while (trace.updates.empty() || trace.updates.back().fault.empty()) trace.poll(fixture.host);
+        trace.close(fixture);
+        CHECK(trace.summaries.size() == 1);
+    }
+    {
+        Fixture fixture;
+        auto config = request();
+        config.request.stream.reset();
+        load(fixture.host, config);
+        fixture.host.openJob(fixture.path, 0, 0);
+        fixture.audio(1000);
+        fixture.host.finishJob(fixture.wav.writtenSamples());
+        StreamTrace trace;
+        while (!trace.done) trace.poll(fixture.host);
+        trace.close(fixture);
+        CHECK(trace.jumps.empty() && trace.slowSteps.empty() && trace.summaries.empty());
+    }
+}
