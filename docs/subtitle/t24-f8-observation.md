@@ -3,6 +3,7 @@
 状态：T23 前接口约定（Claude 终端，2026-12-16），交 Codex 终端实现（模块 C-1 / C-2 / C-3），Claude 审查。
 依据：用户前提 2「F8 现在不改判据，T24 只加记录，验证候选判据：连续两次超过 10 s，且流式水位不推进」；
 Codex 调研 `overload-adaptation-report.md` §2.1、§2.3、§6 第 1–2 条（仓库外）；T22 报告 T22-05 / U2；`interface-contract.md` §5、§9、§10。
+U2 已批准（2026-12-16，「8个点全部同意」，选 (b)）：判据改不改交给 T25，在 T24 低配机实测之后再定。在此之前 F8 判据不变，本文的埋点就是 T24 记录、T25 决策所依据的数据来源。
 
 ## 0. 硬约束
 
@@ -85,7 +86,7 @@ Codex 调研 `overload-adaptation-report.md` §2.1、§2.3、§6 第 1–2 条�
 | `na` | 其余情况（上一样本不同代、刚换代、缺数据等） | 无法判断 |
 
 T24 的验证口径（交 C-3 统计）：所有 `event=kill` 中 `progress` 的占比就是「候选判据可避免的 kill」的上界估计；`stalled` 的 kill 再看 Trail 里水位停滞了多久（真卡死时会持续到 kill）。
-这只是推断。要验证真正的两次采样，需要 F8 只记录不杀，这会改变测试包里的行为，列为**可选批准项**（规划 §4 的 A7），默认不做。
+这只是推断。要验证真正的两次采样，需要 F8 只记录不杀，这会改变测试包里的行为，列为**可选批准项**（规划 §4 的 B5），默认不做。
 
 ## 2. 宿主（C-2，`tools/asr_host/src/host_runtime.cpp` 的 `streamLoopLive`）
 
@@ -116,7 +117,7 @@ T24 的验证口径（交 C-3 统计）：所有 `event=kill` 中 `progress` 的
 | AutoTest `[SubDiag:stream]` 摘要 / JSONL | 不变。T24 分析脚本直接读应用日志；**不需要改 A9 结构体，也不需要改冻结头文件** |
 
 可选的 M0 追加（**不在本单范围，默认不做**）：如果以后要让 AutoTest 摘要直接带计数（例如 `streamF8Over`、`streamF8Progress`、`streamJumps`），
-需要在 `subtitle_diagnostics.h` 的 `RunnerProgressDiagnostics` / `ServiceDiagnostics` 里追加字段，这属于 M0 追加，要用户批准（规划 §4 的 A8）。
+需要在 `subtitle_diagnostics.h` 的 `RunnerProgressDiagnostics` / `ServiceDiagnostics` 里追加字段，这属于 M0 追加，要用户批准（规划 §4 的 B6）。
 
 ## 4. 测试要求（Codex 实现时一起提交；不得修改任何既有断言或阈值）
 

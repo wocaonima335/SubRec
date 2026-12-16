@@ -39,6 +39,6 @@ Windows 上已知会因环境失败的用例，CI 本身已经通过 `-LE` 排�
 ## 4. 交给 T24 的输入
 
 - `*-win64-autotest` 产物（P1–P8 已核对）及其 SHA256。
-- 流式模型在 PC3 上的获取方式（需用户批准，见规划 §4）：应用内接受许可后按需下载（URL 锁 commit），或复用 S1 时下载过、SHA256 一致的三个文件。
+- 流式模型在 PC3 上的获取方式（需用户批准，见规划 §4 的 B1）：应用内接受许可后按需下载（URL 锁 commit），或复用 S1 时下载过、SHA256 一致的三个文件。
 - 分析脚本 `tools/subtitle_eval/t24_stream_observe.py`（C-3）与 F8 观测约定 `t24-f8-observation.md`。
 - G1 必报观测项（`g1-stream-model-decision.md` §3），以及 U3 的「暂停瞬间显示」专项观察。
