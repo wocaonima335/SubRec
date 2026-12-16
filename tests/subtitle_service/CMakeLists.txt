@@ -22,6 +22,8 @@ list(APPEND cases stream_features_missing_baseline stream_load_with_feature stre
 list(APPEND cases stream_model_settings stream_model_missing stream_model_disabled_restart)
 list(APPEND cases stream_loaded_fallback_all_reasons stream_f9_crash_disables
     stream_f16_finishing_no_stream)   # T22 (integration review)
+list(APPEND cases stream_f8_no_stream stream_f8_stuck_restart stream_f8_progress
+    stream_f8_band stream_f8_band_reset stream_f8_cap)
 if(SUBREC_TAP_HAS_FFMPEG)
     list(APPEND cases tap_realtime tap_rtf_l1 tap_rtf_l2 tap_crash tap_hang tap_poison tap_oom tap_illegal)
 endif()

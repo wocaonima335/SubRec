@@ -26,6 +26,7 @@
 #include <QThread>
 #include <QTimer>
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <deque>
 #include <map>
@@ -85,6 +86,26 @@ DegradeThresholds thresholds() {
     c.l2l1HoldMs = testDuration(c.l2l1HoldMs); c.minTransitionIntervalMs = testDuration(c.minTransitionIntervalMs);
     c.recWindowMs = testDuration(c.recWindowMs); return c;
 }
+struct F8Sample {
+    qint64 nowMs;
+    uint64_t gen;
+    bool valid;
+    const char *why;
+    double lagSec;
+    qint64 upto, committed;
+    bool verdictOk;
+    int level;
+};
+const char *f8Verdict(bool checked, HostWatchdog::Verdict verdict) {
+    if (!checked) return "unchecked";
+    switch (verdict) {
+    case HostWatchdog::Verdict::Ok: return "ok";
+    case HostWatchdog::Verdict::KillHung: return "hung";
+    case HostWatchdog::Verdict::KillDecodeTimeout: return "decodeTimeout";
+    case HostWatchdog::Verdict::KillLoadTimeout: return "loadTimeout";
+    }
+    Q_UNREACHABLE();
+}
 struct Job {
     Job(JobId id, QString video, QString spool, EngineRequest request, CueConfig cues, bool live, LiveConfig config, IClock &clock)
         : id(id), video(std::move(video)), spool(std::move(spool)), request(std::move(request)), live(live),
@@ -99,6 +120,11 @@ struct Job {
     bool streamDisabled = false;
     std::string streamFallbackReason;
     bool streamKilled = false;
+    std::array<F8Sample, 16> f8Ring{};
+    size_t f8Next = 0, f8Count = 0;
+    int f8OverStreak = 0, f8Lines = 0;
+    bool f8InBand = false, f8Capped = false;
+    qint64 f8BandStartMs = 0;
     qint64 committed = 0, total = 0, resume = 0, busyBegin = 0, busyEnd = 0, done = 0;
     qint64 failedBusyEnd = 0;              // WP-B2：上一次退出时在途区间的终点（毒段跳过终点取两次较远者）
     bool inFlight = false; qint64 busySamples = 0;   // B2b：最近一次 busy 尚无 partial/final 回应，及其样本数
@@ -121,6 +147,17 @@ struct Job {
         auto [it, inserted] = segmentIds.emplace(begin, nextId);
         if (inserted) ++nextId;
         return it->second;
+    }
+    void logF8Trail(const F8Sample &latest) const {
+        QJsonArray samples;
+        for (size_t offset = f8Count; offset > 0; --offset) {
+            const auto &sample = f8Ring[(f8Next + f8Ring.size() - offset) % f8Ring.size()];
+            samples.append(QJsonObject{{"dt", sample.nowMs - latest.nowMs}, {"v", int(sample.valid)},
+                                       {"why", QLatin1String(sample.why)}, {"lag", sample.valid ? QJsonValue(sample.lagSec) : QJsonValue::Null},
+                                       {"u", sample.upto}, {"c", sample.committed}, {"ok", int(sample.verdictOk)}, {"lv", sample.level}});
+        }
+        qInfo().nospace().noquote() << "[SubDiag:streamF8Trail] job=" << id << " gen=" << latest.gen
+                                    << " samples=" << QJsonDocument(samples).toJson(QJsonDocument::Compact);
     }
 };
 struct RunnerState : QObject {
@@ -149,6 +186,7 @@ struct RunnerState : QObject {
     uint64_t hostGen = 0;
     bool streamRequested = false, streamActive = false;
     qint64 streamUpto = 0, streamGraceUntilMs = 0;
+    qint64 streamUptoAdvanceMs = 0, streamMessageUpto = 0;
     mutable std::mutex streamReasonMutex;
     std::map<uint64_t, std::string> streamReasons;
     QString confirmed, tentative;
@@ -160,6 +198,7 @@ struct RunnerState : QObject {
         diagnostic->job.store(id, std::memory_order_release);
     }
     void resetStreamDiagnostics() {   // T14 (A9): stream metrics are per active job
+        streamUptoAdvanceMs = 0; streamMessageUpto = 0;
         diagnostic->streamN.store(0, std::memory_order_relaxed);
         diagnostic->streamLagMaxSec.store(0, std::memory_order_relaxed);
         diagnostic->streamRevisions.store(0, std::memory_order_relaxed);
@@ -262,6 +301,7 @@ struct RunnerState : QObject {
         auto &j = *active;
         detachHost(); expectedExit = false; exitOverride = 0;
         ++hostGen; streamRequested = false; streamActive = false;
+        streamUptoAdvanceMs = 0; streamMessageUpto = 0;
         const auto gen = hostGen;
         host = factory->create("live");
         if (!host) { fail(j, int(ErrorCode::HostStartFailed), "Factory returned no host"); return; }
@@ -372,6 +412,10 @@ struct RunnerState : QObject {
                 return;
             }
             diagnostic->streamN.fetch_add(1, std::memory_order_relaxed);
+            if (u.upto16k > streamUpto) {
+                streamUptoAdvanceMs = clock.nowMs();
+                streamMessageUpto = u.upto16k;
+            }
             streamUpto = std::max<qint64>(streamUpto, u.upto16k);
             j.merger.onStream(u);
             diagnostic->streamRevisions.store(j.merger.streamRevisions(), std::memory_order_relaxed);
@@ -469,6 +513,64 @@ struct RunnerState : QObject {
             active = j; launch(); return;
         }
     }
+    const char *f8MissingReason(const Job &job) const {
+        if (!streamActive) return "inactive";
+        if (job.streamDisabled) return "disabled";
+        if (job.degrade.level() != DegradeLevel::L0Live) return "level";
+        if (job.paused) return "paused";
+        if (!opened) return "notOpened";
+        return "grace";
+    }
+    void observeF8(Job &job, const LoadSample &load, bool checked, HostWatchdog::Verdict verdict) const {
+        const auto &lag = load.streamLagSec;
+        const auto &previous = job.f8Ring[(job.f8Next + job.f8Ring.size() - 1) % job.f8Ring.size()];
+        const bool sameGen = job.f8Count && previous.gen == hostGen;
+        const qint64 tickGapMs = job.f8Count ? load.nowMs - previous.nowMs : -1;
+        auto &sample = job.f8Ring[job.f8Next];
+        sample = {load.nowMs, hostGen, lag.has_value(), lag ? "" : f8MissingReason(job), lag.value_or(0),
+                  streamUpto, job.committed, checked && verdict == HostWatchdog::Verdict::Ok, int(job.degrade.level())};
+        job.f8Next = (job.f8Next + 1) % job.f8Ring.size();
+        job.f8Count = std::min(job.f8Count + 1, job.f8Ring.size());
+
+        const bool over = lag && *lag > 3.0;
+        const bool high = lag && *lag > 10.0 && sample.verdictOk;
+        job.f8OverStreak = high ? (sameGen ? job.f8OverStreak + 1 : 1) : 0;
+        const bool kill = high && !job.streamKilled;
+        auto logEvent = [&](const char *event, bool killEvent) {
+            if (job.f8Capped) return;
+            job.f8Capped = job.f8Lines == 600;
+            if (!job.f8Capped) ++job.f8Lines;
+            const qint64 dUpto = sameGen ? sample.upto - previous.upto : -1;
+            const qint64 dCommitted = sameGen ? sample.committed - previous.committed : -1;
+            const qint64 sinceAdvanceMs = streamMessageUpto ? sample.nowMs - streamUptoAdvanceMs : -1;
+            const char *cand = "na";
+            if (killEvent && sameGen) {
+                if (dUpto == 0 && dCommitted > 0 && job.f8OverStreak >= 2) cand = "fire";
+                else if (dUpto == 0 && dCommitted > 0 && sinceAdvanceMs >= tickGapMs) cand = "stalled";
+                else if ((dUpto > 0 && streamMessageUpto > previous.upto)
+                         || (sinceAdvanceMs >= 0 && sinceAdvanceMs < tickGapMs)) cand = "progress";
+            }
+            qInfo().nospace().noquote() << "[SubDiag:streamF8] event=" << (job.f8Capped ? "capped" : event)
+                << " utcMs=" << QDateTime::currentMSecsSinceEpoch()
+                << " job=" << job.id << " gen=" << sample.gen << " level=" << sample.level
+                << " lag=" << (lag ? QString::number(*lag, 'f', 3) : QStringLiteral("none")) << " why=" << (job.f8Capped ? "" : sample.why)
+                << " bandMs=" << sample.nowMs - job.f8BandStartMs << " overStreak=" << job.f8OverStreak
+                << " upto=" << sample.upto << " committed=" << sample.committed << " dUpto=" << dUpto << " dCommitted=" << dCommitted
+                << " sinceAdvanceMs=" << sinceAdvanceMs << " tickGapMs=" << tickGapMs << " verdict=" << f8Verdict(checked, verdict)
+                << " f8=" << int(kill) << " cand=" << cand;
+            if (killEvent && !job.f8Capped) job.logF8Trail(sample);
+        };
+        if (job.f8InBand && (!over || !sameGen)) {
+            job.f8InBand = false;
+            const bool reloading = !sameGen && !job.streamDisabled && job.streamFallbackReason.empty();
+            if (streamActive || reloading) logEvent("end", false);
+        }
+        if (over) {
+            if (!job.f8InBand) job.f8BandStartMs = sample.nowMs;
+            job.f8InBand = !kill;
+            logEvent(kill ? "kill" : "over", kill);
+        }
+    }
     void tick() {
         if (!active) return; auto &j = *active;
         auto verdict = HostWatchdog::Verdict::Ok;
@@ -548,6 +650,7 @@ struct RunnerState : QObject {
             // which leaves capture-start timestamp artifacts outside every rec window.
             LoadSample fed = s;
             fed.streamLagSec = streamLag;
+            observeF8(j, fed, watchdogChecked, verdict);
             if (streamLag && *streamLag > 10.0 && watchdogChecked && verdict == HostWatchdog::Verdict::Ok && !j.streamKilled) {
                 j.streamKilled = true;
                 j.streamDisabled = true;

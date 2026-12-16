@@ -19,6 +19,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonArray>
+#include <QMap>
 #include <cstdlib>
 #include <functional>
 #include <iostream>
@@ -56,6 +57,25 @@ struct LogCapture {
     }
     int count(const QString &text) const { int n = 0; for (const auto &line : captured) n += line.contains(text); return n; }
 };
+const QByteArray f8Hello = "expect hello\nsend {\"type\":\"hello\",\"protocol\":2,\"backends\":[\"cpu\"],\"features\":[\"stream\"]}\n";
+const QByteArray f8PlainLoad = "hb 50\nexpect load\nsend {\"type\":\"loaded\",\"backend\":\"cpu\",\"loadMs\":0}\nexpect open\n";
+const QByteArray f8StreamOpen = f8Hello +
+    "hb 50\nexpect load\nsend {\"type\":\"loaded\",\"backend\":\"cpu\",\"loadMs\":0,\"streamLoadMs\":0}\nexpect open\n";
+const QByteArray f8Stuck = "send {\"type\":\"stream\",\"jobId\":1,\"utt\":0,\"b16k\":0,\"upto16k\":16000,\"text\":\"stuck\"}\n";
+const QByteArray f8Progress = "send {\"type\":\"progress\",\"jobId\":1,\"done16k\":200000,\"decodeMsTotal\":10}\n";
+QMap<QString, QString> f8Fields(const QString &line) {
+    QMap<QString, QString> fields;
+    for (const auto &field : line.split(' ')) {
+        const auto separator = field.indexOf('=');
+        if (separator > 0) fields.insert(field.left(separator), field.mid(separator + 1));
+    }
+    return fields;
+}
+QTimer *runnerPoll(SubtitleJobRunner &runner) {
+    for (auto *timer : runner.findChildren<QTimer *>())
+        if (timer->isActive() && !timer->isSingleShot()) return timer;
+    return nullptr;
+}
 // A self-executable fake host, like the relay below, records the actual wire
 // request atomically so tests never observe a partially written JSON document.
 int captureRequests(const QString &path) {
@@ -209,6 +229,18 @@ class ServiceTests : public QObject {
     }
     QString replayNamed(QString name, QByteArray body) {
         auto p = settingsDir.filePath(name); QFile f(p); if (!f.open(QIODevice::WriteOnly)) qFatal("script"); f.write(body); f.close(); return p;
+    }
+    void startF8Band(Fixture &fixture, const QByteArray &afterAppend = {}) {
+        const auto first = replayNamed("f8-band", f8StreamOpen + f8Stuck + f8Progress + "expect append\n" + afterAppend);
+        const auto restart = replayNamed("f8-restart", f8Hello + f8PlainLoad);
+        fixture.factory.scriptForLaunch = [=](int launch) { return launch == 0 ? first : restart; };
+        const auto diagnostics = runnerProgressDiagnostics(&fixture.runner);
+        LiveConfig config; config.partialIntervalMs = 0; config.appendThrottleMs = 0;
+        fixture.runner.setLiveConfig(config);
+        fixture.runner.submit(1, fixture.video, fixture.wav, makeStreamRequest(), {}, true);
+        fixture.runner.notifyCommitted(1, 16000);
+        QTRY_COMPARE_WITH_TIMEOUT(diagnostics->streamN.load(), uint64_t(1), 5000);
+        fixture.runner.notifyCommitted(1, 96000);
     }
     QJsonObject capturedLoadRequest(const QString &path) {
         return QJsonDocument::fromJson(read(path)).object()["request"].toObject();
@@ -599,6 +631,231 @@ private slots:
         QCOMPARE(diagnostics->streamKills.load(), uint64_t(1));
         QVERIFY(!capturedLoadRequest(f.factory.loadPath(2)).contains("stream"));
         QCOMPARE(detail::runnerStreamFallbackReason(&f.runner, 1), std::string("kill"));
+    }
+    void stream_f8_no_stream() {
+        for (bool oldHost : {false, true}) {
+            LogCapture log; Fixture fixture;
+            fixture.factory.loadCaptureDir = fixture.dir.path();
+            const auto hello = oldHost ? QByteArray("expect hello\nreply-hello\n") : f8Hello;
+            fixture.factory.script = replay(hello + f8PlainLoad + f8Progress);
+            const auto diagnostics = runnerProgressDiagnostics(&fixture.runner);
+            if (oldHost) fixture.runner.submit(1, fixture.video, fixture.wav, makeStreamRequest(), {}, true);
+            else fixture.submitLive(0);
+            QTRY_COMPARE_WITH_TIMEOUT(diagnostics->job.load(), uint64_t(1), 5000);
+            const auto request = capturedLoadRequest(fixture.factory.loadPath(0));
+            QVERIFY(!request.isEmpty() && !request.contains("stream"));
+            QCOMPARE(detail::runnerStreamFallbackReason(&fixture.runner, 1), oldHost ? std::string("features") : std::string{});
+            fixture.runner.notifyCommitted(1, 200000);
+            QSignalSpy reports(&fixture.runner, &SubtitleJobRunner::stateChanged);
+            QTRY_VERIFY_WITH_TIMEOUT(reports.size() >= 6, 5000);
+            QCOMPARE(log.count("[SubDiag:streamF8]"), 0);
+            QCOMPARE(log.count("[SubDiag:streamF8Trail]"), 0);
+            QCOMPARE(diagnostics->streamKills.load(), uint64_t(0));
+            QCOMPARE(fixture.factory.launches, 1);
+        }
+    }
+    void stream_f8_stuck_restart() {
+        LogCapture log; Fixture fixture;
+        fixture.factory.loadCaptureDir = fixture.dir.path();
+        const QByteArray busy = "send {\"type\":\"busy\",\"jobId\":1,\"kind\":\"final\",\"b16k\":0,\"e16k\":16000}\n";
+        const auto first = replayNamed("f8-stuck", f8StreamOpen + busy + f8Stuck + f8Progress);
+        const auto second = replayNamed("f8-crash", f8Hello + f8PlainLoad + busy + "expect append\ncrash\n");
+        const auto third = replayNamed("f8-recover", f8Hello + f8PlainLoad);
+        fixture.factory.scriptForLaunch = [=](int launch) { return launch == 0 ? first : launch == 1 ? second : third; };
+        const auto diagnostics = runnerProgressDiagnostics(&fixture.runner);
+        LiveConfig config; config.partialIntervalMs = 0; fixture.runner.setLiveConfig(config);
+        fixture.runner.submit(1, fixture.video, fixture.wav, makeStreamRequest(), {}, true);
+        fixture.runner.notifyCommitted(1, 16000);
+        QTRY_COMPARE_WITH_TIMEOUT(diagnostics->streamN.load(), uint64_t(1), 5000);
+        QSignalSpy reports(&fixture.runner, &SubtitleJobRunner::stateChanged);
+        QTRY_VERIFY_WITH_TIMEOUT(reports.size() >= 18, 5000);
+        fixture.runner.notifyCommitted(1, 200000);
+        QTRY_VERIFY_WITH_TIMEOUT(fixture.factory.launches == 2 && !read(fixture.factory.loadPath(1)).isEmpty()
+                                 && fixture.factory.lastBusy.size() >= 2 && fixture.factory.lastBusy[1].first == 0, 5000);
+        QCOMPARE(fixture.factory.launches, 2);
+        QVERIFY(capturedLoadRequest(fixture.factory.loadPath(0)).contains("stream"));
+        QVERIFY(!capturedLoadRequest(fixture.factory.loadPath(1)).contains("stream"));
+        QCOMPARE(diagnostics->streamKills.load(), uint64_t(1));
+        QVERIFY(diagnostics->streamLagMaxSec.load() > 10.0);
+        QCOMPARE(fixture.restarts.size(), 0);
+        QVERIFY(!fixture.hasError(611));
+        QCOMPARE(detail::runnerStreamFallbackReason(&fixture.runner, 1), std::string("kill"));
+        QCOMPARE(log.count("[SubDiag:stream] kill"), 1);
+
+        fixture.runner.notifyCommitted(1, 200100);
+        QTRY_VERIFY_WITH_TIMEOUT(fixture.factory.launches == 3 && !read(fixture.factory.loadPath(2)).isEmpty(), 5000);
+        QCOMPARE(fixture.restarts.size(), 1);
+        QCOMPARE(fixture.restarts[0][0].toInt(), 1);
+        QVERIFY(!fixture.hasError(611));
+        QCOMPARE(diagnostics->streamKills.load(), uint64_t(1));
+        QVERIFY(!capturedLoadRequest(fixture.factory.loadPath(2)).contains("stream"));
+        QCOMPARE(detail::runnerStreamFallbackReason(&fixture.runner, 1), std::string("kill"));
+
+        const auto events = log.captured.filter("[SubDiag:streamF8]");
+        const auto trails = log.captured.filter("[SubDiag:streamF8Trail]");
+        QCOMPARE(events.size(), 1);
+        QCOMPARE(trails.size(), 1);
+        const auto original = log.captured.filter("[SubDiag:stream] kill").first();
+        QVERIFY(log.captured.indexOf(events.first()) < log.captured.indexOf(original));
+        QVERIFY(log.captured.indexOf(trails.first()) < log.captured.indexOf(original));
+        const auto fields = f8Fields(events.first());
+        QCOMPARE(fields["event"], QString("kill"));
+        QCOMPARE(fields["job"], QString("1"));
+        QCOMPARE(fields["gen"], QString("1"));
+        QCOMPARE(fields["level"], QString("0"));
+        QCOMPARE(fields["lag"], QString("11.500"));
+        QVERIFY(fields.contains("why") && fields["why"].isEmpty());
+        QCOMPARE(fields["bandMs"], QString("0"));
+        QCOMPARE(fields["overStreak"], QString("1"));
+        QCOMPARE(fields["upto"], QString("16000"));
+        QCOMPARE(fields["committed"], QString("200000"));
+        QCOMPARE(fields["dUpto"], QString("0"));
+        QCOMPARE(fields["dCommitted"], QString("184000"));
+        QVERIFY(fields["utcMs"].toLongLong() > 0);
+        QVERIFY(fields.contains("sinceAdvanceMs") && fields.contains("tickGapMs"));
+        QVERIFY(fields["sinceAdvanceMs"].toLongLong() >= fields["tickGapMs"].toLongLong());
+        QCOMPARE(fields["verdict"], QString("ok"));
+        QCOMPARE(fields["f8"], QString("1"));
+        QCOMPARE(fields["cand"], QString("stalled"));
+        QVERIFY(trails.first().startsWith("[SubDiag:streamF8Trail] job=1 gen=1 samples=["));
+        const auto samples = QJsonDocument::fromJson(trails.first().section(" samples=", 1).toUtf8()).array();
+        QCOMPARE(samples.size(), 16);
+        qint64 previous = samples.first().toObject()["dt"].toInteger();
+        for (const auto &entry : samples) {
+            const auto sample = entry.toObject();
+            const auto delta = sample["dt"].toInteger();
+            QVERIFY(previous <= delta && delta <= 0);
+            previous = delta;
+            QCOMPARE(sample["u"].toInteger(), 16000);
+            QCOMPARE(sample["ok"].toInt(), 1);
+            QCOMPARE(sample["lv"].toInt(), 0);
+        }
+        const auto last = samples.last().toObject();
+        QCOMPARE(last["dt"].toInteger(), 0);
+        QCOMPARE(last["v"].toInt(), 1);
+        QCOMPARE(last["c"].toInteger(), 200000);
+        QVERIFY(last["lag"].toDouble() > 10.0);
+    }
+    void stream_f8_progress() {
+        LogCapture log; Fixture fixture;
+        const auto diagnostics = runnerProgressDiagnostics(&fixture.runner);
+        startF8Band(fixture, "expect append\nsend {\"type\":\"stream\",\"jobId\":1,\"utt\":0,\"b16k\":0,\"upto16k\":32000,\"text\":\"moving\"}\n");
+        QTRY_VERIFY_WITH_TIMEOUT(log.count("[SubDiag:streamF8] event=over") >= 1, 5000);
+        auto *poll = runnerPoll(fixture.runner);
+        QVERIFY(poll);
+        poll->stop();
+        fixture.runner.notifyCommitted(1, 200000);
+        QTRY_COMPARE_WITH_TIMEOUT(diagnostics->streamN.load(), uint64_t(2), 5000);
+        poll->start();
+        QTRY_COMPARE_WITH_TIMEOUT(fixture.factory.launches, 2, 5000);
+        QCOMPARE(diagnostics->streamKills.load(), uint64_t(1));
+        QCOMPARE(log.count("[SubDiag:stream] kill"), 1);
+        QCOMPARE(log.count("[SubDiag:streamF8Trail]"), 1);
+        const auto kills = log.captured.filter("[SubDiag:streamF8] event=kill");
+        QCOMPARE(kills.size(), 1);
+        const auto fields = f8Fields(kills.first());
+        QCOMPARE(fields["lag"], QString("10.500"));
+        QCOMPARE(fields["dUpto"], QString("16000"));
+        QCOMPARE(fields["dCommitted"], QString("104000"));
+        QCOMPARE(fields["f8"], QString("1"));
+        QCOMPARE(fields["cand"], QString("progress"));
+    }
+    void stream_f8_band() {
+        LogCapture log; Fixture fixture;
+        startF8Band(fixture, "expect append\nsend {\"type\":\"stream\",\"jobId\":1,\"utt\":0,\"b16k\":0,\"upto16k\":64000,\"text\":\"catch up\"}\n");
+        QTRY_VERIFY_WITH_TIMEOUT(log.count("[SubDiag:streamF8] event=over") >= 3, 5000);
+        fixture.runner.notifyCommitted(1, 112000);
+        QTRY_COMPARE_WITH_TIMEOUT(log.count("[SubDiag:streamF8] event=end"), 1, 5000);
+        const auto events = log.captured.filter("[SubDiag:streamF8]");
+        qint64 previous = -1;
+        for (const auto &line : events) {
+            const auto fields = f8Fields(line);
+            const auto bandMs = fields["bandMs"].toLongLong();
+            QCOMPARE(bandMs, previous < 0 ? 0 : previous + fields["tickGapMs"].toLongLong());
+            QVERIFY(bandMs >= previous);
+            previous = bandMs;
+            QCOMPARE(fields["overStreak"], QString("0"));
+            QCOMPARE(fields["f8"], QString("0"));
+            QCOMPARE(fields["cand"], QString("na"));
+            if (fields["event"] == "over") {
+                const auto lag = fields["lag"].toDouble();
+                QVERIFY(lag > 3.0 && lag <= 10.0);
+            }
+        }
+        const auto end = f8Fields(events.last());
+        QCOMPARE(end["event"], QString("end"));
+        QCOMPARE(end["lag"], QString("3.000"));
+        QCOMPARE(end["dUpto"], QString("48000"));
+        QCOMPARE(log.count("[SubDiag:streamF8Trail]"), 0);
+        QCOMPARE(fixture.factory.launches, 1);
+    }
+    void stream_f8_band_reset() {
+        LogCapture log; Fixture fixture;
+        const auto diagnostics = runnerProgressDiagnostics(&fixture.runner);
+        startF8Band(fixture);
+        QTRY_VERIFY_WITH_TIMEOUT(log.count("[SubDiag:streamF8] event=over") >= 1, 5000);
+        fixture.runner.onPauseSplice(1);
+        QTRY_COMPARE_WITH_TIMEOUT(log.count("[SubDiag:streamF8] event=end"), 1, 5000);
+        const auto paused = f8Fields(log.captured.filter("[SubDiag:streamF8] event=end").first());
+        QCOMPARE(paused["lag"], QString("none"));
+        QCOMPARE(paused["why"], QString("paused"));
+
+        fixture.runner.notifyCommitted(1, 128000);
+        fixture.runner.notifyCommitted(1, 176000);
+        QTRY_VERIFY_WITH_TIMEOUT(!log.captured.filter("[SubDiag:streamF8] event=over").filter(" upto=96000 ").isEmpty(), 5000);
+        const auto resumed = f8Fields(log.captured.filter("[SubDiag:streamF8] event=over").filter(" upto=96000 ").first());
+        QCOMPARE(resumed["bandMs"], QString("0"));
+        QVERIFY(resumed["sinceAdvanceMs"].toLongLong() >= paused["sinceAdvanceMs"].toLongLong());
+
+        fixture.factory.scriptForLaunch = {};
+        fixture.factory.script = replayNamed("f8-reload", f8StreamOpen + f8Stuck + f8Progress +
+            "expect append\nexpect append\nsend {\"type\":\"stream\",\"jobId\":1,\"utt\":0,\"b16k\":0,\"upto16k\":16000,\"fault\":\"offline\"}\n");
+        LiveConfig reload; reload.maxSegmentMs = 8000; reload.partialIntervalMs = 0; reload.appendThrottleMs = 0;
+        fixture.runner.setLiveConfig(reload);
+        QTRY_COMPARE_WITH_TIMEOUT(log.count("[SubDiag:streamF8] event=end"), 2, 5000);
+        const auto changed = f8Fields(log.captured.filter("[SubDiag:streamF8] event=end").last());
+        QCOMPARE(changed["gen"], QString("2"));
+        QCOMPARE(changed["dUpto"], QString("-1"));
+        QCOMPARE(changed["dCommitted"], QString("-1"));
+        QCOMPARE(changed["sinceAdvanceMs"], QString("-1"));
+        QCOMPARE(changed["overStreak"], QString("0"));
+
+        QTRY_COMPARE_WITH_TIMEOUT(diagnostics->streamN.load(), uint64_t(2), 5000);
+        fixture.runner.notifyCommitted(1, 224000);
+        QTRY_VERIFY_WITH_TIMEOUT(!log.captured.filter("[SubDiag:streamF8] event=over").filter(" gen=2 ").isEmpty(), 5000);
+        const auto reopened = f8Fields(log.captured.filter("[SubDiag:streamF8] event=over").last());
+        QCOMPARE(reopened["upto"], QString("144000"));
+        QCOMPARE(reopened["sinceAdvanceMs"], QString("-1"));
+        fixture.runner.notifyCommitted(1, 224100);
+        QTRY_COMPARE_WITH_TIMEOUT(log.count("[SubDiag:stream] fault"), 1, 5000);
+        QSignalSpy reports(&fixture.runner, &SubtitleJobRunner::stateChanged);
+        QTRY_VERIFY_WITH_TIMEOUT(reports.size() >= 3, 5000);
+        const auto fault = log.captured.filter("[SubDiag:stream] fault").first();
+        QVERIFY(log.captured.mid(log.captured.indexOf(fault)).filter("[SubDiag:streamF8]").isEmpty());
+        QCOMPARE(log.count("[SubDiag:streamF8Trail]"), 0);
+    }
+    void stream_f8_cap() {
+        LogCapture log; Fixture fixture;
+        startF8Band(fixture);
+        QTRY_VERIFY_WITH_TIMEOUT(log.count("[SubDiag:streamF8] event=over") >= 1, 5000);
+        auto *poll = runnerPoll(fixture.runner);
+        QVERIFY(poll);
+        for (int tick = 0; tick < 620; ++tick)
+            QVERIFY(QMetaObject::invokeMethod(poll, "timeout", Qt::DirectConnection));
+        fixture.runner.notifyCommitted(1, 200000);
+        QVERIFY(QMetaObject::invokeMethod(poll, "timeout", Qt::DirectConnection));
+        const auto events = log.captured.filter("[SubDiag:streamF8]");
+        QCOMPARE(events.size(), 601);
+        QCOMPARE(events.filter("event=over").size(), 600);
+        QCOMPARE(events.filter("event=capped").size(), 1);
+        const auto capped = f8Fields(events.last());
+        QCOMPARE(capped["event"], QString("capped"));
+        QCOMPARE(capped["job"], QString("1"));
+        QCOMPARE(capped["gen"], QString("1"));
+        QCOMPARE(capped["lag"], QString("5.000"));
+        QCOMPARE(log.count("[SubDiag:streamF8Trail]"), 0);
+        QCOMPARE(log.count("[SubDiag:stream] kill"), 1);
+        QCOMPARE(fixture.factory.launches, 2);
     }
     void stream_d6_oom() {
         Fixture f;
