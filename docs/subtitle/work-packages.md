@@ -118,3 +118,5 @@ Windows CI：`.github/workflows/windows-build.yml` 的 build job 在「Configure
 6. **伪流式回退路径冻结**（T02，T22 合入本分支）：冻结范围、规则与 187 项回归清单见 `pseudo-stream-freeze.md`。
 7. **T22 整合审查**：冻结头文件在 `89902bd..f4716ee` 内只有 A1–A9 与两处附带追加；T16–T21 落地后的契约更新与
    F1–F17 用例对照见 `interface-contract.md`（开头说明、§5、§6、§9、§10、§12、§13）。
+8. **T23 前准备**（2026-12-16）：出包检查清单见 `t23-release-checklist.md`（内部测试包；push 与手动触发 CI 需 D2）；
+   T24 的 F8 观测埋点接口约定见 `t24-f8-observation.md`（只记录，不改 F8 判据与降级规则 / 数值，不改冻结头文件；实现交 Codex）。
