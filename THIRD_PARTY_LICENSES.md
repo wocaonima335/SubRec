@@ -157,6 +157,11 @@ Pillow 仅用于离线生成 ICO，不随成品分发。Inno 的安装/卸载运
     仍需审阅中英 NOTICE，完成 [Windows 安装器发布验收](docs/WINDOWS_INSTALLER_RELEASE.md)。
     程序图标改用 AI 生成图像，版权状态可能不明确；新界面图标仍维持 §5 第 7 条的原有说明与预发布限制。
 
+11. 流式草稿模型（Paraformer，§8）：许可已于 2026-12-16 定稿，法务复核已批准，模型不随包、按需下载。
+    安装器的 `packaging/installer/NOTICE.txt` 与 ASR 组件的 `packaging/licenses/asr/NOTICE.txt` 目前只写了「SenseVoice 不随包」，
+    **还没有**写流式模型对应的那一行（「流式 Paraformer 不随包，用户接受 Apache-2.0 + FunASR Model License 1.1 后由 ModelManager 下载」）。
+    这两份是打包材料，改动需另行批准，然后在正式发布前补上。本文 §8 已是完整记录；应用内许可对话框已展示两份全文和署名。
+
 ## 6. 整块拷贝检测 / Wholesale-copy check
 
 **前提：** 项目代码仅由维护者本人及 AI 工具编写，没有他人代码。检测的是：从 FFmpeg（含 fftools、ffplay）、OpenCV 等项目**整文件或整段粘贴**进来的代码。
@@ -232,6 +237,7 @@ The package is the new-interface build. Qt (LGPL-3.0 / GPL-3.0 texts, notice, Qt
 | onnxruntime | 1.28.2 / MIT | 官方 sherpa 完整包内 DLL |
 | Silero VAD | v6.2.3 / MIT | 仅预留，S0 A/B 批准后再选实际随包文件 |
 | SenseVoice-Small | FunASR Model License 1.1 | **不随包**；ModelManager 下载前要求接受许可 |
+| Paraformer 流式草稿模型 `streaming-paraformer-bilingual-zh-en-int8`（实验性，默认关闭） | Apache-2.0（HF 导出包卡片）+ FunASR Model Open Source License v1.1（上游权重），两者同时遵守 | **不随包**；用户在设置里打开开关并接受两份许可后，ModelManager 才从锁定的 commit 下载。许可已定稿，见下方「Streaming draft model」及 [`docs/subtitle/g1-stream-model-decision.md`](docs/subtitle/g1-stream-model-decision.md) |
 
 固定资产、许可原文及来源（SHA256 均为文件值，另标的 git blob SHA 除外）：
 
@@ -282,4 +288,53 @@ ASR optional bundle / 可选 ASR 组件（M1 phase 1, 2026-11-25）
         all three LICENSE files and NOTICE.txt, including Silero's license without VAD.
     清单与实现：packaging/asr/manifest.json；asr/ 缺席时现有打包流程保持兼容。
     VAD 仅预留 v6.2.3，实际随包文件等 S0 A/B 批准；SenseVoice 不随包。
+```
+
+```text
+Streaming draft model / 流式草稿模型（G1 option 2; license finalized 2026-12-16, T23 prep）
+    Model: streaming-paraformer-bilingual-zh-en-int8 (SubRec model id; model name kept, not renamed).
+        Experimental live-draft channel only; final subtitles remain SenseVoice.
+        Off by default (asr/streamModelId empty). NOT shipped in any SubRec package,
+        installer, portable zip or asr/ payload; no packaging script fetches it.
+    Upstream weights (source of the model):
+        Paraformer, ModelScope speech_paraformer_asr_nat-zh-cn-16k-common-vocab8404-online
+        (organization damo, now iic; Alibaba Group, DAMO Academy / Tongyi Lab FunASR team),
+        https://www.modelscope.cn/models/damo/speech_paraformer_asr_nat-zh-cn-16k-common-vocab8404-online/summary
+        Model card license: Apache License 2.0. The FunASR repository MODEL_LICENSE
+        (FunASR Model Open Source License, Version 1.1) covers FunASR open-source weights
+        and their derivatives; SubRec complies with BOTH.
+    ONNX export (what users download): k2-fsa / csukuangfj,
+        https://huggingface.co/csukuangfj/sherpa-onnx-streaming-paraformer-bilingual-zh-en
+        pinned to commit 8e40c43232a1c5c66c82111efc5820d3accca11b (HF card: apache-2.0);
+        mirror https://hf-mirror.com/ with the same path and commit. Files are used unmodified:
+        encoder.int8.onnx 165,462,184 B; SHA256 81a70226a8934e6ed92aa1d4fc486b428b5398e2f2619ed4897b7294cab90e9a
+        decoder.int8.onnx  71,664,561 B; SHA256 f3cca9f77bb9d93c8fcbfb63ae617b6b1ee96818df3aa3b151c40658fe38594f
+        tokens.txt             75,756 B; SHA256 59aba8873a2ed1e122c25fee421e25f283b63290efbde85c1f01a853d83cb6e6
+        test_wavs/ of the export repository is never downloaded or redistributed.
+    License texts shown before download (the user must accept both; acceptance is bound to
+        "1.1:<MODEL_LICENSE SHA256>", so a changed text requires re-acceptance):
+        FunASR MODEL_LICENSE v1.1: https://raw.githubusercontent.com/modelscope/FunASR/main/MODEL_LICENSE
+            5,306 B; SHA256 7dba975a2069691db4992b0592d70828b330d2f8a30a71450f4e152a554e84f8
+            (embedded as subtitle/models/FunASR-MODEL_LICENSE.txt)
+        Apache License 2.0: full text embedded from packaging/licenses/asr/sherpa-onnx.LICENSE
+            (SHA256 cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30)
+    Required attribution (MODEL_LICENSE 2.2: credit the source and authors, keep the model name);
+        shown in the license dialog and kept in models.json:
+        流式识别模型：Paraformer（speech_paraformer_asr_nat-zh-cn-16k-common-vocab8404-online），
+        版权所有 © 阿里巴巴集团（达摩院 / 通义实验室 FunASR 团队），依据 FunASR Model Open Source
+        License v1.1 及 Apache License 2.0 提供；ONNX 转换：k2-fsa / csukuangfj
+        （sherpa-onnx-streaming-paraformer-bilingual-zh-en）
+        Runtime: sherpa-onnx (k2-fsa), Apache-2.0, already listed above; no new DLL.
+    NOTICE: the export repository has no LICENSE or NOTICE file, and sherpa-onnx master has no
+        root NOTICE (HTTP 404 when checked, T13 8.1), so there is nothing further to reproduce
+        under Apache-2.0 4(d).
+    Obligations kept: do not modify the ONNX files; keep the model name; do not disparage the
+        model in published comparisons (MODEL_LICENSE 4.2); before each release, check
+        MODEL_LICENSE for revisions (clause 6) by comparing its SHA256 with the value above.
+    Legal review: approved. User decision recorded 2026-12-16 (relayed by the coordinator):
+        「法务复核为批准。推送也批准」. Basis: T13-S1-eval-report-G1.md section 8 (license check;
+        open points were the clause 3 "reference and learning purposes" wording and card
+        Apache-2.0 vs MODEL_LICENSE scope) and the G1 decision (on-demand download, user
+        acceptance, attribution, not bundled). The approval covers this distribution method;
+        bundling the model would need a new decision.
 ```

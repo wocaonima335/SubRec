@@ -113,7 +113,7 @@ Windows CI：`.github/workflows/windows-build.yml` 的 build job 在「Configure
    T19 D runner/client（A1–A4、A7）、T20 W 降级（A5、A6）、T21 E/F 模型条目与设置（A4 `StreamRequest`）。
    `IStreamEngine` 属 C 包内部接口（`tools/asr_host/src/`，不冻结），由 T15 提供，T14 不涉及。
 5. **G1 决议**（用户批准，选项 2）：流式草稿模型选定 `streaming-paraformer-bilingual-zh-en-int8`，按需下载、不随包、默认关闭，
-   下载地址锁定 HF commit `8e40c432…`，许可处理待法务复核后在出包前定稿，其余候选淘汰（zipformer-ctc-zh 仅存档），
+   下载地址锁定 HF commit `8e40c432…`，许可已定稿（2026-12-16 法务复核批准，见 `THIRD_PARTY_LICENSES.md` §8），其余候选淘汰（zipformer-ctc-zh 仅存档），
    T24 必报观测项见 `g1-stream-model-decision.md`。
 6. **伪流式回退路径冻结**（T02，T22 合入本分支）：冻结范围、规则与 187 项回归清单见 `pseudo-stream-freeze.md`。
 7. **T22 整合审查**：冻结头文件在 `89902bd..f4716ee` 内只有 A1–A9 与两处附带追加；T16–T21 落地后的契约更新与

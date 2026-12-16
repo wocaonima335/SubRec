@@ -2,9 +2,10 @@
 
 状态：T23 前本地准备（Claude 终端，2026-12-16）。执行：Linuxdo（CI 与产物核对），Claude 审结果。
 范围：v3 T23「CI 全量构建与 Windows 包；`asr/streamModelId` 默认空时行为与基线一致；流式模型不随包分发」。
-按 G1 决议 §4 与 T22 的 U6 推荐，**本轮只出内部测试包**：不打 tag、不发 release、不改第三方声明。正式发布前的许可定稿另走法务流程。
+**本轮只出内部测试包**：不打 tag、不发 release。U6 已批准（2026-12-16）：法务复核已批准，许可已在 T23 前定稿，`THIRD_PARTY_LICENSES.md` §8 已补 Paraformer 条目（G1 决议 §2、§4）。
+打包材料 `packaging/installer/NOTICE.txt`、`packaging/licenses/asr/NOTICE.txt` 补流式模型说明一行，要另行批准，在正式发布前完成。
 
-## 1. CI 触发（需用户批准 D2 / U7）
+## 1. CI 触发（D2 / U7：推送已有条件批准，按规划「推送方案」经管家核对后另行派单）
 
 - `windows-build.yml` 的 `push` 只对 `main`、`ai-subtitle-m0`、`v*` tag 触发。流式分支推到 GitHub 新分支后，**必须手动** `workflow_dispatch --ref <分支>`。
 - 参数：`fast=false`。`fast=true` 会跳过 asr-msvc 和 autotest 两个作业，T24 要用的 `*-win64-autotest` 产物就不会生成。`test_filter` 留空，跑全量 ci 用例。
@@ -32,7 +33,7 @@ Windows 上已知会因环境失败的用例，CI 本身已经通过 `-LE` 排�
 | P4 | `asr/streamModelId` 缺省为空 | 干净的用户配置首次启动后看设置页：「流式字幕草稿（实验性）」开关为关；注册表 / ini 里没有 `asr/streamModelId`，或值为空 | 关 |
 | P5 | 默认关时与基线一致 | 本地与 CI 用例：`subtitle_d_service_stream_model_settings`（default-off，load 不带 stream）、`host_stream_load_without_stream_baseline`、`stream_load_without_stream_baseline`（宿主逐条一致，hello 只多 `features`）、`subtitle_w_stream_lag_absent_matches_legacy`、`check_off_equivalence.py` 18/18、伪流式回归 187/187（`pseudo-stream-freeze.md` §5、§7） | 全绿 |
 | P6 | 打开开关不会自动下载 | autotest 包手动操作：打开开关后状态为「未下载」，网络上没有请求；点「下载」才弹许可对话框 | 与 T21 一致 |
-| P7 | 第三方声明 | 本轮**不改**（U6）。在产物说明里标注：「流式模型按需下载、不随包；正式发布前补 Paraformer 署名与许可条目」 | 已标注 |
+| P7 | 第三方声明 | 产物里的 `THIRD_PARTY_LICENSES.md` §8 要有「Paraformer 流式草稿模型」表格行和「Streaming draft model」记录（许可已定稿，法务已批准）；打包 NOTICE 两份的补充待另批 | 条目存在 |
 | P8 | 版本与哈希 | 记录 CI 运行链接、分支、HEAD、各产物名与 SHA256 | 写进 T23 回报 |
 
 ## 4. 交给 T24 的输入
