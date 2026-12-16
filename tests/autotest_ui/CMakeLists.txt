@@ -24,6 +24,8 @@ find_package(Python3 QUIET COMPONENTS Interpreter)
 if(Python3_Interpreter_FOUND)
     add_test(NAME autotest_stream_to_cer COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_stream_to_cer.py")
     set_tests_properties(autotest_stream_to_cer PROPERTIES TIMEOUT 15 LABELS "ci;autotest")
+    add_test(NAME autotest_t24_stream_observe COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_t24_stream_observe.py")
+    set_tests_properties(autotest_t24_stream_observe PROPERTIES TIMEOUT 15 LABELS "ci;autotest")
 endif()
 
 if(SUBREC_BUILD_NEW_UI)

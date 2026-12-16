@@ -1,0 +1,11 @@
+2026-12-16 00:00:20.000 [SubDiag:load] utcMs= 1797379220000 job= 1 level= 0 lagSec= 1.5 rtf= 0.4 sysCpu= 50 hostCpuCores= 2 committed= 160000 done= 136000 lineChanges= 4 lineChars= 3
+2026-12-16 00:00:25.000 [SubDiag:streamF8] event=over utcMs=1797379225000 job=1 gen=1 level=0 lag=7.000 why= bandMs=0 overStreak=0 upto=144000 committed=256000 dUpto=0 dCommitted=80000 sinceAdvanceMs=1000 tickGapMs=1000 verdict=ok f8=0 cand=na
+2026-12-16 00:00:25.800 [SubDiag:host] monoMs=25800 job=1 stream slowStep ms=2400 fromPos=144000 toPos=160000 readMs=1000 utt=0 events=1
+2026-12-16 00:00:26.000 [SubDiag:streamF8] event=over utcMs=1797379226000 job=1 gen=1 level=0 lag=7.000 why= bandMs=1000 overStreak=0 upto=160000 committed=272000 dUpto=16000 dCommitted=16000 sinceAdvanceMs=200 tickGapMs=1000 verdict=ok f8=0 cand=na
+2026-12-16 00:00:28.500 [SubDiag:streamF8] event=over utcMs=1797379228500 job=1 gen=1 level=0 lag=9.500 why= bandMs=3500 overStreak=0 upto=160000 committed=312000 dUpto=0 dCommitted=40000 sinceAdvanceMs=2700 tickGapMs=2500 verdict=ok f8=0 cand=na
+2026-12-16 00:00:30.500 [SubDiag:streamF8] event=kill utcMs=1797379230500 job=1 gen=1 level=0 lag=11.500 why= bandMs=5500 overStreak=1 upto=160000 committed=344000 dUpto=0 dCommitted=32000 sinceAdvanceMs=4700 tickGapMs=2000 verdict=ok f8=1 cand=stalled
+2026-12-16 00:00:30.500 [SubDiag:streamF8Trail] job=1 gen=1 samples=[{"c":176000,"dt":-6500,"lag":2,"lv":0,"ok":1,"u":144000,"v":1,"why":""},{"c":256000,"dt":-5500,"lag":7,"lv":0,"ok":1,"u":144000,"v":1,"why":""},{"c":272000,"dt":-4500,"lag":7,"lv":0,"ok":1,"u":160000,"v":1,"why":""},{"c":312000,"dt":-2000,"lag":9.5,"lv":0,"ok":1,"u":160000,"v":1,"why":""},{"c":344000,"dt":0,"lag":11.5,"lv":0,"ok":1,"u":160000,"v":1,"why":""}]
+2026-12-16 00:00:30.501 [SubDiag:stream] fallback utcMs= 1797379230501 job= 1 reason= "kill"
+2026-12-16 00:00:30.502 [SubDiag:stream] kill utcMs= 1797379230502 job= 1 streamLagSec= 11.5 committed= 344000 streamUpto= 160000
+2026-12-16 00:00:31.000 [SubDiag:finish] level utcMs= 1797379231000 job= 1 from= 0 to= 0 reason= "" committed= 344000 done= 328000 lagSec= 1 rtf= 0.4 sysCpu= 50 hostCpuCores= 2 drops10s~= 0 frames10s~= 300
+2026-12-16 00:00:36.000 [SubDiag:stream] streamN=5 streamLagMax=11.5 streamRevisions=2 streamFallbackReason="kill" streamKills=1

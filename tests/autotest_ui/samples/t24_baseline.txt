@@ -1,0 +1,6 @@
+2026-12-16 00:00:00.010 [SubDiag:finish] level utcMs= 1797379200010 job= 1 from= 0 to= 0 reason= "" committed= 0 done= 0 lagSec= 0 rtf= 0 sysCpu= 0 hostCpuCores= 0 drops10s~= 0 frames10s~= 0
+2026-12-16 00:00:05.000 [SubDiag:load] utcMs= 1797379205000 job= 1 level= 0 lagSec= 1 rtf= 0.2 sysCpu= 0 hostCpuCores= 0 committed= 80000 done= 64000 lineChanges= 4 lineChars= 5
+2026-12-16 00:00:05.010 [SubDiag:host] monoMs=5010 job=1 summary windowMs=5000 reader=80000 committed=80000 fedUpto=80000 finishTotal=0 finishing=0 finishApplied=0 paused=0 pendingCmds=0 pendingSplices=0 partialN=2 decodeMs.min/avg/max=2/4/6
+2026-12-16 00:00:10.000 [SubDiag:finish] utcMs= 1797379210000 job= 1 done received decision= accepted activeJob= 1
+2026-12-16 00:00:10.001 [SubDiag:host] monoMs=10001 job=0 control received stopDecodeThread
+2026-12-16 00:00:10.002 [SubDiag:stream] streamN=0 streamLagMax=0 streamRevisions=0 streamFallbackReason="" streamKills=0

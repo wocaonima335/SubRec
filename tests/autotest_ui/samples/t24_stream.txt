@@ -1,0 +1,17 @@
+2026-12-16 00:00:00.000 [SubDiag:autotest] utcMs= 1797379200000 event= starting phase= 0 phaseMs= 0 captureState= 0 service= "idle" level= 0 reason= "" lagSec= 0 committed16k= 0 written16k= 0 sampledUtcMs= 0 lastProgressUtcMs= 0 lastError= ""
+2026-12-16 00:00:00.010 [SubDiag:finish] level utcMs= 1797379200010 job= 1 from= 0 to= 0 reason= "" committed= 0 done= 0 lagSec= 0 rtf= 0 sysCpu= 0 hostCpuCores= 0 drops10s~= 0 frames10s~= 0
+2026-12-16 00:00:05.000 [SubDiag:load] utcMs= 1797379205000 job= 1 level= 0 lagSec= 1 rtf= 0.1 sysCpu= 20 hostCpuCores= 0.5 committed= 80000 done= 64000 lineChanges= 6 lineChars= 10
+2026-12-16 00:00:06.000 [SubDiag:streamF8] event=over utcMs=1797379206000 job=1 gen=1 level=0 lag=4.000 why= bandMs=0 overStreak=0 upto=32000 committed=96000 dUpto=0 dCommitted=16000 sinceAdvanceMs=4000 tickGapMs=1000 verdict=ok f8=0 cand=na
+2026-12-16 00:00:07.000 [SubDiag:host] monoMs=7000 job=1 stream slowStep ms=1500 fromPos=32000 toPos=48000 readMs=1000 utt=0 events=1
+2026-12-16 00:00:08.000 [SubDiag:streamF8] event=over utcMs=1797379208000 job=1 gen=1 level=0 lag=5.000 why= bandMs=2000 overStreak=0 upto=48000 committed=128000 dUpto=16000 dCommitted=32000 sinceAdvanceMs=1000 tickGapMs=2000 verdict=ok f8=0 cand=na
+2026-12-16 00:00:08.010 [SubDiag:host] monoMs=8010 job=1 stream jump utt=1 fromPos=48000 toPos=104000 committed=112000 skippedMs=3500
+2026-12-16 00:00:09.000 [SubDiag:streamF8] event=end utcMs=1797379209000 job=1 gen=1 level=0 lag=2.000 why= bandMs=3000 overStreak=0 upto=112000 committed=144000 dUpto=64000 dCommitted=16000 sinceAdvanceMs=100 tickGapMs=1000 verdict=ok f8=0 cand=na
+2026-12-16 00:00:10.000 [SubDiag:load] utcMs= 1797379210000 job= 1 level= 0 lagSec= 2 rtf= 0.3 sysCpu= 80 hostCpuCores= 1.5 committed= 160000 done= 128000 lineChanges= 6 lineChars= 12
+2026-12-16 00:00:25.000 [SubDiag:finish] level utcMs= 1797379225000 job= 1 from= 0 to= 1 reason= "streamLag" committed= 400000 done= 384000 lagSec= 1 rtf= 0.42 sysCpu= 95 hostCpuCores= 4 drops10s~= 0 frames10s~= 300
+2026-12-16 00:00:26.000 [SubDiag:streamF8] event=end utcMs=1797379226000 job=1 gen=1 level=1 lag=none why=level bandMs=11000 overStreak=0 upto=320000 committed=416000 dUpto=0 dCommitted=16000 sinceAdvanceMs=6000 tickGapMs=1000 verdict=ok f8=0 cand=na
+2026-12-16 00:01:35.000 [SubDiag:finish] level utcMs= 1797379295000 job= 1 from= 1 to= 0 reason= "lag" committed= 1520000 done= 1516800 lagSec= 0.2 rtf= 0.25 sysCpu= 31 hostCpuCores= 1 drops10s~= 0 frames10s~= 300
+2026-12-16 00:01:40.000 [SubDiag:host] monoMs=100000 job=1 stream summary jumps=1 skippedMs=3500 slowSteps=1 maxStepMs=1500 decodeMsTotal=6000 audioMs=24000
+2026-12-16 00:01:40.100 [SubDiag:finish] utcMs= 1797379300100 job= 1 complete exit elapsedMs= 5
+2026-12-16 00:01:40.200 [SubDiag:stream] streamN=12 streamLagMax=5 streamRevisions=1 streamFallbackReason="" streamKills=0
+2026-12-16 00:01:40.201 [SubDiag:streamUtt] {"clip":"autotest","category":"zh","utt":1,"begin_ms":100,"end_ms":900,"disp":"[SubDiag:load] job=99 rtf=9","final":"字幕"}
+2026-12-16 00:01:40.202 [AutoTest] record_seconds_subtitle_live result= PASS exit code 0
