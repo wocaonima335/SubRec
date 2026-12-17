@@ -6,6 +6,9 @@
 CPU 按样本汇总，P95 线性插值；rtf 为 load 的 EWMA 样本均值，streamRtf 按音频
 时长合并各次 open，汇总的 RTF 均值按 Job 计算。往返仅计直接的 L0→L1→L0，按
 降级原因归类。killStallSec 是 Trail 可见的下界，未闭合超线段的时长为 null。
+CPU 的 0 按日志原值统计（可能代表未测）。每次流式 open 只取最后的累计摘要，
+尾部明细只补计事件；缺最终摘要时 streamRtfLowerBound 为 true。没有 AutoTest
+摘要时仅从日志行补出 streamKills 和首个 streamFallbackReason。
 """
 
 import argparse
@@ -25,6 +28,7 @@ FIELD = re.compile(r'(?<!\S)(\w+)=\s*("(?:[^"\\]|\\.)*"|[^\s="]+)(?=\s|$)')
 HOST_EVENT = re.compile(r"^monoMs=\d+\s+job=\d+\s+(start|stream (?:jump|slowStep|summary|capped))\b")
 METRICS = ("streamN", "streamLagMax", "streamRevisions", "streamFallbackReason", "streamKills")
 CANDIDATES = ("stalled", "progress", "fire", "na")
+NA_REASONS = ("genChanged", "noAdvance", "committedFlat", "other")
 
 
 def fields(payload):
@@ -67,16 +71,20 @@ def p95(values):
     return ordered[low] + (ordered[high] - ordered[low]) * (index - low)
 
 
-def stall_seconds(payload):
+def stall_seconds(payload, gen):
     """以末尾连续相同 u 的采样跨度为停滞下界；v 表示 lag 是否有效，不是 u。"""
     try:
         samples = json.loads(payload)
     except ValueError:
         return None
-    if not isinstance(samples, list) or len(samples) < 2:
+    if not isinstance(samples, list) or not all(isinstance(item, dict) for item in samples):
         return None
-    if any(not isinstance(item, dict) or type(item.get("u")) is not int
-           or type(item.get("dt")) is not int for item in samples):
+    if any("g" in item for item in samples):
+        start = len(samples)
+        while start and str(samples[start - 1].get("g")) == gen:
+            start -= 1
+        samples = samples[start:]
+    if len(samples) < 2 or any(type(item.get("u")) is not int or type(item.get("dt")) is not int for item in samples):
         return None
     if samples[-1]["dt"] != 0 or any(left["dt"] > right["dt"] for left, right in zip(samples, samples[1:])):
         return None
@@ -88,10 +96,42 @@ def stall_seconds(payload):
     return -earliest / 1000
 
 
+def na_reason(values):
+    if number(values, "dUpto") == -1:
+        return "genChanged"
+    if number(values, "sinceAdvanceMs") == -1:
+        return "noAdvance"
+    committed = number(values, "dCommitted")
+    return "committedFlat" if committed is not None and committed <= 0 else "other"
+
+
+def unclassified_kills(stream_kills, f8_kills):
+    return None if stream_kills is None or f8_kills is None else stream_kills - f8_kills
+
+
+class StreamOpen:
+    def __init__(self):
+        self.lines = 0
+        self.seq = None
+        self.final = False
+        self.summary = None
+        self.details = []
+
+    def snapshot(self, values, seq):
+        self.lines += 1
+        self.seq = seq
+        self.final = seq is None or values.get("final") == "1"
+        self.summary = {key: number(values, key) for key in
+                        ("jumps", "skippedMs", "slowSteps", "maxStepMs", "decodeMsTotal", "audioMs")}
+        self.details.clear()
+
+
 class Job:
     def __init__(self, path, run, job_id):
         self.identity = {"source": str(path), "run": run, "job": job_id}
         self.metrics = {}
+        self.line_kills = 0
+        self.fallback_reason = None
         self.loads = []
         self.down, self.up, self.returns = Counter(), Counter(), Counter()
         self.pending_reason = None
@@ -99,9 +139,8 @@ class Job:
         self.bands = []
         self.band_gen = None
         self.gaps = set()
-        self.f8_capped = self.host_capped = False
-        self.host = []
-        self.details = []
+        self.f8_capped = self.f8_kill_after_cap = self.host_capped = False
+        self.opens = []
 
     def level(self, values):
         before, after = values.get("from"), values.get("to")
@@ -135,35 +174,51 @@ class Job:
             self.bands[-1] = duration / 1000
         if event == "kill":
             cand = values.get("cand")
-            self.kills.append({"gen": gen, "cand": cand if cand in CANDIDATES else "na", "stallSec": None})
+            if cand not in CANDIDATES:
+                cand = "na"
+            self.f8_kill_after_cap |= self.f8_capped
+            self.kills.append({"gen": gen, "cand": cand, "stallSec": None,
+                               "naReason": na_reason(values) if cand == "na" else None})
 
     def host_event(self, event, values):
-        """每次 open 优先用完整摘要；线程被强杀、没有摘要时保留已见明细。"""
-        if event == "start":
-            self.host.extend(self.details)
-            self.details.clear()
-        elif event == "stream jump":
-            self.details.append({"jumps": 1, "skippedMs": number(values, "skippedMs"), "slowSteps": 0})
-        elif event == "stream slowStep":
-            self.details.append({"jumps": 0, "skippedMs": 0, "slowSteps": 1, "maxStepMs": number(values, "ms")})
-        elif event == "stream summary":
-            self.details.clear()
-            self.host.append({key: number(values, key) for key in
-                              ("jumps", "skippedMs", "slowSteps", "maxStepMs", "decodeMsTotal", "audioMs")})
-        elif event == "stream capped":
+        """按 start、最终行和序号回退划分 open；首条摘要覆盖此前明细。"""
+        if event == "stream capped":
             self.host_capped = True
+            if "jumps" not in values:
+                return
+        current = self.opens[-1] if self.opens else None
+        seq = number(values, "seq")
+        if (event == "start" or current is None or current.final or
+                (event == "stream summary" and current.lines and (seq is None or seq == 1 or seq <= current.seq))):
+            current = StreamOpen()
+            self.opens.append(current)
+        if event == "stream jump":
+            current.details.append({"jumps": 1, "skippedMs": number(values, "skippedMs"), "slowSteps": 0})
+        elif event == "stream slowStep":
+            current.details.append({"jumps": 0, "skippedMs": 0, "slowSteps": 1, "maxStepMs": number(values, "ms")})
+        elif event == "stream summary":
+            current.snapshot(values, seq)
 
     def row(self):
         final = measured(load["rtf"] for load in self.loads)
-        opens = [entry for entry in self.host if (entry.get("audioMs") or 0) > 0
-                 and entry.get("decodeMsTotal") is not None]
-        stream = (sum(entry["decodeMsTotal"] for entry in opens) / sum(entry["audioMs"] for entry in opens)
-                  if opens else None)
+        summaries = [opened.summary for opened in self.opens if opened.lines]
+        timed = [entry for entry in summaries if (entry["audioMs"] or 0) > 0 and entry["decodeMsTotal"] is not None]
+        stream = (sum(entry["decodeMsTotal"] for entry in timed) / sum(entry["audioMs"] for entry in timed)
+                  if timed else None)
+        metrics = self.metrics or {"streamKills": self.line_kills, "streamFallbackReason": self.fallback_reason}
+        final_opens = sum(opened.final for opened in self.opens)
         return {
-            **self.identity, **{key: self.metrics.get(key) for key in METRICS},
+            **self.identity, **{key: metrics.get(key) for key in METRICS},
+            "metricsSource": "summary" if self.metrics else "lines",
+            "unclassifiedKills": unclassified_kills(metrics["streamKills"], len(self.kills)),
             "rtf": final, "streamRtf": stream,
             "totalRtf": final + stream if final is not None and stream is not None else None,
+            "summaryLines": sum(opened.lines for opened in self.opens),
+            "summaryOpens": len(summaries), "summaryFinalOpens": final_opens,
+            "summaryFinal": final_opens == len(summaries) if summaries else None,
+            "streamRtfLowerBound": final_opens < len(self.opens),
             "f8Capped": self.f8_capped, "hostCapped": self.host_capped,
+            "f8KillAfterCap": self.f8_kill_after_cap,
             **observations([self]),
         }
 
@@ -210,12 +265,16 @@ def read_jobs(path):
                 latest.loads.append({key: number(values, key) for key in ("hostCpuCores", "sysCpu", "rtf")})
             elif tag == "finish" and payload.startswith("level "):
                 latest.level(values)
+            elif tag == "stream" and payload.startswith("kill "):
+                latest.line_kills += 1
+            elif tag == "stream" and payload.startswith("fallback ") and latest.fallback_reason is None:
+                latest.fallback_reason = values.get("reason")
             elif tag == "streamF8":
                 latest.f8(values, line_no)
             elif tag == "streamF8Trail" and latest.kills:
                 kill = latest.kills[-1]
                 if kill["gen"] == values.get("gen") and kill["stallSec"] is None:
-                    kill["stallSec"] = stall_seconds(samples)
+                    kill["stallSec"] = stall_seconds(samples, kill["gen"])
             elif host_event:
                 latest.host_event(host_event[1], values)
     return jobs
@@ -225,8 +284,11 @@ def observations(jobs):
     loads = [load for job in jobs for load in job.loads]
     kills = [kill for job in jobs for kill in job.kills]
     candidates = Counter(kill["cand"] for kill in kills)
+    reasons = Counter(kill["naReason"] for kill in kills if kill["cand"] == "na")
     bands = [duration for job in jobs for duration in job.bands]
-    host = [entry for job in jobs for entry in job.host + job.details]
+    opens = [opened for job in jobs for opened in job.opens]
+    host = [opened.summary for opened in opens if opened.lines]
+    host.extend(entry for opened in opens for entry in opened.details)
     skipped = measured((entry["skippedMs"] for entry in host), sum)
     returns = sum((job.returns for job in jobs), Counter())
     result = {
@@ -234,6 +296,7 @@ def observations(jobs):
         "l1ToL0": sum((job.up for job in jobs), Counter()),
         "roundTrips": sum(returns.values()), "roundTripsByReason": returns,
         "f8Kills": len(kills), "cand": {key: candidates[key] for key in CANDIDATES},
+        "naReason": {key: reasons[key] for key in NA_REASONS},
         "progressShare": candidates["progress"] / len(kills) if kills else None,
         "killStallSec": [kill["stallSec"] for kill in kills],
         "bandCount": len(bands), "bandDurationsSec": bands,
@@ -263,8 +326,12 @@ def analyze(paths):
     summary["streamFallbackReasons"] = reasons or None
     for key in ("rtf", "streamRtf", "totalRtf"):
         summary[key + "Mean"] = measured(row[key] for row in rows)
-    for key in ("f8Capped", "hostCapped"):
-        summary[key + "Jobs"] = sum(row[key] for row in rows)
+    for key in ("summaryLines", "summaryOpens", "summaryFinalOpens"):
+        summary[key] = sum(row[key] for row in rows)
+    for key in ("f8Capped", "hostCapped", "f8KillAfterCap", "summaryFinal", "streamRtfLowerBound"):
+        summary[key + "Jobs"] = sum(row[key] is True for row in rows)
+    summary["metricsSources"] = Counter(row["metricsSource"] for row in rows)
+    summary["unclassifiedKills"] = unclassified_kills(summary["streamKills"], summary["f8Kills"])
     return {"jobs": rows, "summary": summary}
 
 

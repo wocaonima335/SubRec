@@ -1,0 +1,9 @@
+[SubDiag:load] utcMs= 1797379225000 job= 1 level= 0 lagSec= 1 rtf= 0.25 sysCpu= 50 hostCpuCores= 2 committed= 256000 done= 240000 lineChanges= 4 lineChars= 3
+[SubDiag:host] monoMs=25000 job=1 stream summary seq=1 final=0 elapsedMs=5010 jumps=1 skippedMs=3500 slowSteps=1 maxStepMs=1200 decodeMsTotal=3000 audioMs=4000
+[SubDiag:host] monoMs=25050 job=1 stream jump utt=2 fromPos=120000 toPos=171200 committed=179200 skippedMs=3200
+[SubDiag:host] monoMs=27150 job=1 stream slowStep ms=2100 fromPos=171200 toPos=187200 readMs=1000 utt=2 events=1
+[SubDiag:streamF8] event=capped utcMs=1797379228000 job=1 gen=2 level=0 lag=8.000 why= bandMs=0 overStreak=0 upto=187200 committed=315200 dUpto=0 dCommitted=64000 sinceAdvanceMs=1000 tickGapMs=1000 verdict=ok f8=0 cand=na
+[SubDiag:streamF8] event=kill utcMs=1797379230000 job=1 gen=2 level=0 lag=11.500 why= bandMs=2000 overStreak=1 upto=187200 committed=371200 dUpto=0 dCommitted=56000 sinceAdvanceMs=3000 tickGapMs=2000 verdict=ok f8=1 cand=stalled
+[SubDiag:streamF8Trail] job=1 gen=2 samples=[{"c":203200,"dt":-9000,"g":1,"lag":1,"lv":0,"ok":1,"u":187200,"v":1,"why":""},{"c":251200,"dt":-3000,"g":2,"lag":null,"lv":0,"ok":1,"u":187200,"v":0,"why":"grace"},{"c":315200,"dt":-2000,"g":2,"lag":8,"lv":0,"ok":1,"u":187200,"v":1,"why":""},{"c":371200,"dt":0,"g":2,"lag":11.5,"lv":0,"ok":1,"u":187200,"v":1,"why":""}]
+[SubDiag:stream] fallback utcMs= 1797379230000 job= 1 reason= "kill"
+[SubDiag:stream] kill utcMs= 1797379230000 job= 1 streamLagSec= 11.5 committed= 371200 streamUpto= 187200

@@ -1,0 +1,6 @@
+[SubDiag:host] monoMs=100 job=1 start engine=fake model= backend=cpu threads=1 partialIntervalMs=120 maxSegmentMs=20000 vad.threshold=0.5 vad.minSpeechMs=250 vad.minSilenceMs=500 vad.speechPadMs=30 vad.maxSegmentMs=20000
+[SubDiag:host] monoMs=5100 job=1 stream summary seq=1 final=0 elapsedMs=5000 jumps=0 skippedMs=0 slowSteps=0 maxStepMs=200 decodeMsTotal=600 audioMs=3000
+[SubDiag:host] monoMs=6200 job=1 stream jump utt=1 fromPos=48000 toPos=96000 committed=104000 skippedMs=3000
+[SubDiag:host] monoMs=7400 job=1 stream slowStep ms=1200 fromPos=96000 toPos=112000 readMs=1000 utt=1 events=1
+[SubDiag:host] monoMs=10150 job=1 stream summary seq=2 final=0 elapsedMs=10050 jumps=1 skippedMs=3000 slowSteps=1 maxStepMs=1200 decodeMsTotal=1800 audioMs=6000
+[SubDiag:host] monoMs=11600 job=1 stream summary seq=3 final=1 elapsedMs=11500 jumps=1 skippedMs=3000 slowSteps=1 maxStepMs=1200 decodeMsTotal=2000 audioMs=8000
