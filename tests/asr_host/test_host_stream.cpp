@@ -3,6 +3,7 @@
 #include "wav_builder.h"
 #include "legacy/asr_protocol_89902bd.h"
 
+#include <cmath>
 #include <functional>
 #include <thread>
 #ifndef _WIN32
@@ -602,16 +603,17 @@ int64_t diagField(const std::string &line, const std::string &name)
 }
 
 struct StreamTrace {
-    std::vector<std::string> jumps, slowSteps, summaries;
+    std::vector<std::string> jumps, slowSteps, summaries, caps;
     std::vector<StreamUpdate> updates;
     size_t firstUpdateAfterJump = 0;
+    int finalCount = 0;
     bool done = false, cancelled = false;
 
-    void poll(HostSession &host)
+    void poll(HostSession &host, int waitMs = 100)
     {
         CHECK(!host.proc.isEof());
         Messages batch;
-        collect(host, 100, batch);
+        collect(host, waitMs, batch);
         for (const auto &message : batch) {
             if (const auto *log = std::get_if<proto::Log>(&message)) {
                 const auto &line = log->text;
@@ -619,12 +621,20 @@ struct StreamTrace {
                     jumps.push_back(line);
                     firstUpdateAfterJump = updates.size();
                 } else if (line.find(" stream slowStep ") != std::string::npos) slowSteps.push_back(line);
-                else if (line.find(" stream summary ") != std::string::npos) summaries.push_back(line);
-                else continue;
+                else if (line.find(" stream capped") != std::string::npos) caps.push_back(line);
+                else if (line.find(" stream summary ") != std::string::npos) {
+                    std::printf("  %s\n", line.c_str());
+                    CHECK(finalCount == 0);
+                    CHECK(diagField(line, "seq") == static_cast<int64_t>(summaries.size()) + 1);
+                    const auto final = diagField(line, "final");
+                    CHECK(final == 0 || final == 1);
+                    if (final) ++finalCount;
+                    summaries.push_back(line);
+                } else continue;
                 CHECK(line.find("[SubDiag:host] monoMs=") == 0);
                 CHECK(diagField(line, "job") == static_cast<int64_t>(host.job));
             } else if (const auto *stream = std::get_if<proto::StreamMsg>(&message)) {
-                if (!stream->seg.fault.empty()) CHECK(summaries.size() == 1);
+                if (!stream->seg.fault.empty()) CHECK(finalCount == 1);
                 updates.push_back(stream->seg);
             } else if (std::holds_alternative<proto::Done>(message)) done = true;
             else if (std::holds_alternative<proto::Cancelled>(message)) cancelled = true;
@@ -637,16 +647,34 @@ struct StreamTrace {
         while (!fixture.host.proc.isEof()) poll(fixture.host);
     }
 
-    void finish(Fixture &fixture)
+    void feedUntilPeriodic(Fixture &fixture, size_t count)
+    {
+        while (summaries.size() < count) {
+            fixture.audio(400);
+            while (updates.empty() || updates.back().upto16k < fixture.wav.writtenSamples()) poll(fixture.host);
+            CHECK(updates.back().upto16k == fixture.wav.writtenSamples());
+            CHECK(finalCount == 0);
+        }
+    }
+
+    const std::string &finishAndClose(Fixture &fixture)
     {
         fixture.host.finishJob(fixture.wav.writtenSamples());
         while (!done || updates.empty() || !updates.back().endpoint) poll(fixture.host);
         close(fixture);
-        CHECK(summaries.size() == 1);
-        const auto &summary = summaries.front();
+        CHECK(finalCount == 1);
+        CHECK(diagField(summaries.back(), "final") == 1);
+        CHECK(diagField(summaries.back(), "seq") == static_cast<int64_t>(summaries.size()));
+        return summaries.back();
+    }
+
+    void finish(Fixture &fixture)
+    {
+        const auto &summary = finishAndClose(fixture);
         CHECK(diagField(summary, "jumps") == static_cast<int64_t>(jumps.size()));
         CHECK(diagField(summary, "slowSteps") == static_cast<int64_t>(slowSteps.size()));
-        int64_t skippedMs = 0, maxSlowMs = 0, decodeMs = 0;
+        int64_t skippedMs = 0, maxSlowMs = 0;
+        double decodeMs = 0;
         for (const auto &jump : jumps) skippedMs += diagField(jump, "skippedMs");
         for (const auto &step : slowSteps) {
             const auto duration = diagField(step, "ms");
@@ -655,12 +683,12 @@ struct StreamTrace {
         }
         for (const auto &update : updates) {
             CHECK(update.fault.empty());
-            decodeMs += static_cast<int64_t>(update.decodeMs);
+            decodeMs += update.decodeMs;
         }
         CHECK(updates.back().upto16k == fixture.wav.writtenSamples());
         CHECK(diagField(summary, "skippedMs") == skippedMs);
         CHECK(diagField(summary, "audioMs") == fixture.wav.writtenSamples() / 16 - skippedMs);
-        CHECK(diagField(summary, "decodeMsTotal") == decodeMs);
+        CHECK(diagField(summary, "decodeMsTotal") == std::llround(decodeMs));
         if (!slowSteps.empty()) CHECK(diagField(summary, "maxStepMs") == maxSlowMs);
     }
 };
@@ -742,7 +770,7 @@ TEST(host_stream_diag_summary)
         StreamTrace trace;
         while (!trace.cancelled) trace.poll(fixture.host);
         trace.close(fixture);
-        CHECK(trace.summaries.size() == 1 && diagField(trace.summaries.front(), "audioMs") == 0);
+        CHECK(trace.finalCount == 1 && diagField(trace.summaries.back(), "audioMs") == 0);
     }
     {
         Fixture fixture;
@@ -752,7 +780,7 @@ TEST(host_stream_diag_summary)
         StreamTrace trace;
         while (trace.updates.empty() || trace.updates.back().fault.empty()) trace.poll(fixture.host);
         trace.close(fixture);
-        CHECK(trace.summaries.size() == 1);
+        CHECK(trace.finalCount == 1);
     }
     {
         Fixture fixture;
@@ -766,5 +794,67 @@ TEST(host_stream_diag_summary)
         while (!trace.done) trace.poll(fixture.host);
         trace.close(fixture);
         CHECK(trace.jumps.empty() && trace.slowSteps.empty() && trace.summaries.empty());
+        CHECK(trace.caps.empty());
     }
+}
+
+TEST(host_stream_diag_summary_periodic)
+{
+    Fixture fixture;
+    load(fixture.host, request("streamRtf=0.5"));
+    fixture.host.openJob(fixture.path, 0, 0);
+    StreamTrace trace;
+    trace.feedUntilPeriodic(fixture, 2);
+    trace.poll(fixture.host);
+    trace.finish(fixture);
+    CHECK(trace.summaries.size() >= 3);
+    int64_t elapsed = 0;
+    for (size_t index = 0; index < trace.summaries.size(); ++index) {
+        const auto &line = trace.summaries[index];
+        const auto current = diagField(line, "elapsedMs");
+        CHECK(current > elapsed);
+        if (!diagField(line, "final")) CHECK(current - elapsed >= 5000);
+        elapsed = current;
+        if (index > 0) {
+            for (const auto *key : {"jumps", "skippedMs", "slowSteps", "maxStepMs", "decodeMsTotal", "audioMs"})
+                CHECK(diagField(line, key) >= diagField(trace.summaries[index - 1], key));
+        }
+    }
+}
+
+TEST(host_stream_diag_summary_killed)
+{
+    Fixture fixture;
+    load(fixture.host, request("streamRtf=0.5"));
+    fixture.host.openJob(fixture.path, 0, 0);
+    StreamTrace trace;
+    trace.feedUntilPeriodic(fixture, 1);
+    fixture.host.proc.kill();
+    trace.poll(fixture.host);
+    CHECK(trace.finalCount == 0);
+    CHECK(diagField(trace.summaries.back(), "audioMs") > 0);
+}
+
+TEST(host_stream_diag_cap)
+{
+    Fixture fixture;
+    load(fixture.host, request("streamRtf=0"));
+    fixture.host.openJob(fixture.path, 0, 0);
+    StreamTrace trace;
+    while (trace.caps.empty()) {
+        const auto previous = trace.jumps.size();
+        fixture.audio(3200, false);
+        while (trace.jumps.size() == previous && trace.caps.empty()) trace.poll(fixture.host, 5);
+    }
+    CHECK(trace.jumps.size() + trace.slowSteps.size() == 600);
+    const auto cappedJumps = diagField(trace.caps.front(), "jumps");
+    const auto cappedSlowSteps = diagField(trace.caps.front(), "slowSteps");
+    CHECK(cappedJumps + cappedSlowSteps == 601);
+    fixture.audio(3200, false);
+    const auto &summary = trace.finishAndClose(fixture);
+    CHECK(trace.caps.size() == 1);
+    CHECK(trace.jumps.size() + trace.slowSteps.size() == 600);
+    CHECK(diagField(summary, "jumps") > cappedJumps);
+    CHECK(diagField(summary, "slowSteps") >= cappedSlowSteps);
+    CHECK(diagField(summary, "skippedMs") + diagField(summary, "audioMs") == fixture.wav.writtenSamples() / 16);
 }

@@ -27,6 +27,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <deque>
@@ -53,6 +54,8 @@
 namespace asrhost {
 
 namespace {
+
+constexpr int64_t kStreamSummaryPeriodMs = 5000;
 
 enum HostState { kStateIdle = 0, kStateLoading = 1, kStateDecoding = 2, kStatePaused = 3 };
 
@@ -481,35 +484,51 @@ void HostRuntime::streamLoopLive(JobInfo job)
 {
     auto closeReader = [](SpoolTailReader *reader) { reader->close(); delete reader; };
     std::unique_ptr<SpoolTailReader, decltype(closeReader)> reader(nullptr, closeReader);
+    int64_t audio16k = 0;
     std::unique_ptr<StreamChannel> channel;
     const char *fault = "engine";
     try {
         struct StreamStats {
             HostRuntime &host;
             subtitle::JobId jobId;
+            const int64_t &audio16k;
+            const int64_t startMs = nowMs();
+            int64_t lastSummaryMs = startMs, seq = 0;
             int64_t jumps = 0, skippedMs = 0, slowSteps = 0, maxStepMs = 0;
-            int64_t decodeMsTotal = 0, audio16k = 0;
+            double decodeMsTotal = 0;
 
-            bool capped() const { return jumps + slowSteps >= 600; }
+            bool shouldLogDetail() const
+            {
+                constexpr int64_t limit = 600;
+                const auto count = jumps + slowSteps;
+                if (count == limit + 1)
+                    host.diag(jobId, "stream capped jumps=", jumps, " slowSteps=", slowSteps);
+                return count <= limit;
+            }
+
+            void summary(int64_t atMs, bool final)
+            {
+                host.diag(jobId, "stream summary seq=", ++seq, " final=", int(final), " elapsedMs=", atMs - startMs,
+                          " jumps=", jumps, " skippedMs=", skippedMs, " slowSteps=", slowSteps, " maxStepMs=", maxStepMs,
+                          " decodeMsTotal=", std::llround(decodeMsTotal), " audioMs=", audio16k / 16);
+                lastSummaryMs = atMs;
+            }
 
             ~StreamStats()
             {
                 try {
-                    host.diag(jobId, "stream summary jumps=", jumps, " skippedMs=", skippedMs,
-                              " slowSteps=", slowSteps, " maxStepMs=", maxStepMs,
-                              " decodeMsTotal=", decodeMsTotal, " audioMs=", audio16k / 16);
-                    if (capped()) host.diag(jobId, "stream capped");
+                    summary(nowMs(), true);
                 } catch (...) {}
             }
-        } stats{*this, job.id};
+        } stats{*this, job.id, audio16k};
         if (!job.streamLoadFault.empty()) throw std::runtime_error("stream reload failed");
         reader.reset(new SpoolTailReader);
         auto st = reader->open(job.spoolPath);
         if (!st.ok()) { fault = "reader"; throw std::runtime_error("stream reader open failed"); }
         channel = std::make_unique<StreamChannel>(*m_streamEngine,
-            [&](int64_t begin, int64_t end, std::vector<float> &pcm) {
+            [&reader, &audio16k](int64_t begin, int64_t end, std::vector<float> &pcm) {
                 auto status = reader->read(begin, end, pcm);
-                if (status.ok()) stats.audio16k += end - begin;
+                if (status.ok()) audio16k += end - begin;
                 return status;
             }, job.resumeFrom16k, job.committed16k);
         uint64_t revision = 0;
@@ -543,24 +562,27 @@ void HostRuntime::streamLoopLive(JobInfo job)
             st = channel->step(input, events);
             const auto pos1 = channel->position16k();
             const auto utt1 = channel->utterance();
-            const auto stepMs = nowMs() - startedMs;
+            const auto afterMs = nowMs();
+            const auto stepMs = afterMs - startedMs;
             const auto movedMs = (pos1 - pos0) / 16;
             stats.maxStepMs = std::max(stats.maxStepMs, stepMs);
             for (const auto &event : events)
-                stats.decodeMsTotal += static_cast<int64_t>(event.decodeMs);
+                stats.decodeMsTotal += event.decodeMs;
             if (committed - pos0 > 48000 && utt1 == utt0 + 1 && pos1 == committed - 8000 && events.empty()) {
                 ++stats.jumps;
                 stats.skippedMs += movedMs;
-                if (!stats.capped())
+                if (stats.shouldLogDetail())
                     diag(job.id, "stream jump utt=", utt1, " fromPos=", pos0, " toPos=", pos1,
                          " committed=", committed, " skippedMs=", movedMs);
             }
             if (stepMs >= 1000) {
                 ++stats.slowSteps;
-                if (!stats.capped())
+                if (stats.shouldLogDetail())
                     diag(job.id, "stream slowStep ms=", stepMs, " fromPos=", pos0, " toPos=", pos1,
                          " readMs=", movedMs, " utt=", utt1, " events=", events.size());
             }
+            if (afterMs - stats.lastSummaryMs >= kStreamSummaryPeriodMs)
+                stats.summary(afterMs, false);
             if (!st.ok()) { fault = "reader"; throw std::runtime_error("stream step failed"); }
             splices.erase(std::remove_if(splices.begin(), splices.end(), [&](int64_t at) {
                 return at < channel->position16k();
