@@ -206,6 +206,7 @@ class Job:
         stream = (sum(entry["decodeMsTotal"] for entry in timed) / sum(entry["audioMs"] for entry in timed)
                   if timed else None)
         metrics = self.metrics or {"streamKills": self.line_kills, "streamFallbackReason": self.fallback_reason}
+        active_opens = sum(1 for opened in self.opens if opened.lines > 0 or opened.details)
         final_opens = sum(opened.final for opened in self.opens)
         return {
             **self.identity, **{key: metrics.get(key) for key in METRICS},
@@ -216,7 +217,7 @@ class Job:
             "summaryLines": sum(opened.lines for opened in self.opens),
             "summaryOpens": len(summaries), "summaryFinalOpens": final_opens,
             "summaryFinal": final_opens == len(summaries) if summaries else None,
-            "streamRtfLowerBound": final_opens < len(self.opens),
+            "streamRtfLowerBound": final_opens < active_opens if active_opens else None,
             "f8Capped": self.f8_capped, "hostCapped": self.host_capped,
             "f8KillAfterCap": self.f8_kill_after_cap,
             **observations([self]),

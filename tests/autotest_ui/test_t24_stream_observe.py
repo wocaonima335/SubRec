@@ -199,10 +199,33 @@ class T24StreamObserveTests(unittest.TestCase):
         self.assertEqual((unfinished["summaryLines"], unfinished["summaryOpens"], unfinished["summaryFinalOpens"]), (0, 0, 0))
         self.assertIsNone(unfinished["summaryFinal"])
         self.assertIsNone(unfinished["streamRtf"])
-        self.assertTrue(unfinished["streamRtfLowerBound"])
+        self.assertIsNone(unfinished["streamRtfLowerBound"])
         reopened = self.analyze_text(start + PERIODIC.read_text(encoding="utf-8"))["jobs"][0]
-        self.assertTrue(reopened["summaryFinal"] and reopened["streamRtfLowerBound"])
+        self.assertTrue(reopened["summaryFinal"])
+        self.assertIs(reopened["streamRtfLowerBound"], False)
         self.assertEqual(reopened["summaryOpens"], 1)
+
+    def test_non_streaming_baseline_with_host_start(self):
+        start = "[SubDiag:host] monoMs=1 job=1 start engine=fake\n"
+        report = self.analyze_text(start + BASELINE.read_text(encoding="utf-8"))
+        job, = report["jobs"]
+        self.assertEqual(job["summaryOpens"], 0)
+        self.assertIsNone(job["summaryFinal"])
+        self.assertIsNone(job["streamRtf"])
+        self.assertIsNone(job["streamRtfLowerBound"])
+        self.assertEqual(report["summary"]["streamRtfLowerBoundJobs"], 0)
+
+    def test_complete_stream_then_non_streaming_reopen(self):
+        report = self.analyze_text(PERIODIC.read_text(encoding="utf-8") + '''[SubDiag:streamF8] event=kill utcMs=12000 job=1 gen=1 cand=stalled
+[SubDiag:stream] kill utcMs= 12000 job= 1 streamLagSec= 11.5 committed= 344000 streamUpto= 160000
+[SubDiag:host] monoMs=13000 job=1 start engine=fake
+''')
+        job, = report["jobs"]
+        self.assertEqual((job["summaryOpens"], job["summaryFinalOpens"]), (1, 1))
+        self.assertTrue(job["summaryFinal"])
+        self.assertIs(job["streamRtfLowerBound"], False)
+        self.assertEqual(job["streamRtf"], 0.25)
+        self.assertEqual(report["summary"]["streamRtfLowerBoundJobs"], 0)
 
     def test_missing_kill_and_summary_precedence(self):
         text = CAPPED_KILL.read_text(encoding="utf-8") + '[SubDiag:stream] fallback utcMs= 1 job= 1 reason= "fault"\n'
