@@ -154,7 +154,8 @@ struct Job {
             const auto &sample = f8Ring[(f8Next + f8Ring.size() - offset) % f8Ring.size()];
             samples.append(QJsonObject{{"dt", sample.nowMs - latest.nowMs}, {"v", int(sample.valid)},
                                        {"why", QLatin1String(sample.why)}, {"lag", sample.valid ? QJsonValue(sample.lagSec) : QJsonValue::Null},
-                                       {"u", sample.upto}, {"c", sample.committed}, {"ok", int(sample.verdictOk)}, {"lv", sample.level}});
+                                       {"u", sample.upto}, {"c", sample.committed}, {"ok", int(sample.verdictOk)}, {"lv", sample.level},
+                                       {"g", qint64(sample.gen)}});
         }
         qInfo().nospace().noquote() << "[SubDiag:streamF8Trail] job=" << id << " gen=" << latest.gen
                                     << " samples=" << QJsonDocument(samples).toJson(QJsonDocument::Compact);
@@ -537,9 +538,11 @@ struct RunnerState : QObject {
         job.f8OverStreak = high ? (sameGen ? job.f8OverStreak + 1 : 1) : 0;
         const bool kill = high && !job.streamKilled;
         auto logEvent = [&](const char *event, bool killEvent) {
-            if (job.f8Capped) return;
-            job.f8Capped = job.f8Lines == 600;
-            if (!job.f8Capped) ++job.f8Lines;
+            const bool capped = !killEvent && job.f8Lines == 600;
+            if (capped) {
+                if (job.f8Capped) return;
+                job.f8Capped = true;
+            } else if (!killEvent) ++job.f8Lines;
             const qint64 dUpto = sameGen ? sample.upto - previous.upto : -1;
             const qint64 dCommitted = sameGen ? sample.committed - previous.committed : -1;
             const qint64 sinceAdvanceMs = streamMessageUpto ? sample.nowMs - streamUptoAdvanceMs : -1;
@@ -550,15 +553,15 @@ struct RunnerState : QObject {
                 else if ((dUpto > 0 && streamMessageUpto > previous.upto)
                          || (sinceAdvanceMs >= 0 && sinceAdvanceMs < tickGapMs)) cand = "progress";
             }
-            qInfo().nospace().noquote() << "[SubDiag:streamF8] event=" << (job.f8Capped ? "capped" : event)
+            qInfo().nospace().noquote() << "[SubDiag:streamF8] event=" << (capped ? "capped" : event)
                 << " utcMs=" << QDateTime::currentMSecsSinceEpoch()
                 << " job=" << job.id << " gen=" << sample.gen << " level=" << sample.level
-                << " lag=" << (lag ? QString::number(*lag, 'f', 3) : QStringLiteral("none")) << " why=" << (job.f8Capped ? "" : sample.why)
+                << " lag=" << (lag ? QString::number(*lag, 'f', 3) : QStringLiteral("none")) << " why=" << (capped ? "" : sample.why)
                 << " bandMs=" << sample.nowMs - job.f8BandStartMs << " overStreak=" << job.f8OverStreak
                 << " upto=" << sample.upto << " committed=" << sample.committed << " dUpto=" << dUpto << " dCommitted=" << dCommitted
                 << " sinceAdvanceMs=" << sinceAdvanceMs << " tickGapMs=" << tickGapMs << " verdict=" << f8Verdict(checked, verdict)
                 << " f8=" << int(kill) << " cand=" << cand;
-            if (killEvent && !job.f8Capped) job.logF8Trail(sample);
+            if (killEvent) job.logF8Trail(sample);
         };
         if (job.f8InBand && (!over || !sameGen)) {
             job.f8InBand = false;

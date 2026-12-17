@@ -729,6 +729,7 @@ private slots:
             QCOMPARE(sample["u"].toInteger(), 16000);
             QCOMPARE(sample["ok"].toInt(), 1);
             QCOMPARE(sample["lv"].toInt(), 0);
+            QCOMPARE(sample["g"].toInteger(), fields["gen"].toLongLong());
         }
         const auto last = samples.last().toObject();
         QCOMPARE(last["dt"].toInteger(), 0);
@@ -845,16 +846,35 @@ private slots:
         fixture.runner.notifyCommitted(1, 200000);
         QVERIFY(QMetaObject::invokeMethod(poll, "timeout", Qt::DirectConnection));
         const auto events = log.captured.filter("[SubDiag:streamF8]");
-        QCOMPARE(events.size(), 601);
+        QCOMPARE(events.size(), 602);
         QCOMPARE(events.filter("event=over").size(), 600);
         QCOMPARE(events.filter("event=capped").size(), 1);
-        const auto capped = f8Fields(events.last());
+        QCOMPARE(events.filter("event=kill").size(), 1);
+        const auto capped = f8Fields(events[600]);
         QCOMPARE(capped["event"], QString("capped"));
         QCOMPARE(capped["job"], QString("1"));
         QCOMPARE(capped["gen"], QString("1"));
         QCOMPARE(capped["lag"], QString("5.000"));
-        QCOMPARE(log.count("[SubDiag:streamF8Trail]"), 0);
+        QVERIFY(capped.contains("why") && capped["why"].isEmpty());
+        const auto kill = f8Fields(events.last());
+        QCOMPARE(kill["event"], QString("kill"));
+        QCOMPARE(kill["f8"], QString("1"));
+        QCOMPARE(kill["dUpto"], QString("0"));
+        QCOMPARE(kill["dCommitted"], QString("104000"));
+        const auto trails = log.captured.filter("[SubDiag:streamF8Trail]");
+        QCOMPARE(trails.size(), 1);
+        const auto trailIndex = log.captured.indexOf(trails.first());
+        QCOMPARE(trailIndex, log.captured.indexOf(events.last()) + 1);
+        const auto samples = QJsonDocument::fromJson(trails.first().section(" samples=", 1).toUtf8()).array();
+        QCOMPARE(samples.size(), 16);
+        for (const auto &entry : samples) QVERIFY(entry.toObject()["g"].isDouble());
+        QCOMPARE(samples.last().toObject()["g"].toInteger(), kill["gen"].toLongLong());
+        QCOMPARE(samples.last().toObject()["c"].toInteger(), 200000);
+        QCOMPARE(log.count("[SubDiag:stream] fallback"), 1);
         QCOMPARE(log.count("[SubDiag:stream] kill"), 1);
+        const auto fallback = log.captured.indexOf(log.captured.filter("[SubDiag:stream] fallback").first());
+        QVERIFY(trailIndex < fallback && fallback < log.captured.indexOf(log.captured.filter("[SubDiag:stream] kill").first()));
+        QCOMPARE(runnerProgressDiagnostics(&fixture.runner)->streamKills.load(), uint64_t(1));
         QCOMPARE(fixture.factory.launches, 2);
     }
     void stream_d6_oom() {
