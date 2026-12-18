@@ -1,4 +1,85 @@
 #pragma once
+#include "subtitle/core/subtitle_writers.h"
+
+#include <QDebug>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QProcessEnvironment>
+
+namespace capture::test {
+
+struct SubtitleAutoTestHistory {
+    bool started = false;
+    bool recL3 = false;
+
+    void observe(const QString &state, int level, const QString &reason)
+    {
+        if (state != "off" && state != "idle" && state != "unavailable") started = true;
+        if (started && level == 3 && (reason == "rec" || reason == QStringLiteral("优先保证录制流畅")))
+            recL3 = true;
+    }
+};
+
+struct SubtitleOutput {
+    QString state;
+    QString srtPath;
+    quint64 splices;
+    bool recL3;
+};
+
+inline bool autoTestSubtitleOutputCheck(const SubtitleOutput &output, int expectSplices, QString *why,
+                                        const QProcessEnvironment &env = QProcessEnvironment::systemEnvironment())
+{
+    const QFileInfo info(output.srtPath);
+    QFile srt(output.srtPath);
+    std::vector<subtitle::Cue> cues;
+    const bool parsed = output.state == "done" && info.isFile() && srt.open(QIODevice::ReadOnly)
+        && subtitle::parseSrt(srt.readAll().toStdString(), cues);
+    const qint64 lastEndMs = parsed && !cues.empty() ? cues.back().endMs : 0;
+    const bool part = !output.srtPath.isEmpty() && QFileInfo::exists(output.srtPath + ".part");
+    QFile sidecar(info.dir().filePath(info.completeBaseName() + ".subrec.json"));
+    QJsonValue flag;
+    if (!output.srtPath.isEmpty() && sidecar.open(QIODevice::ReadOnly))
+        flag = QJsonDocument::fromJson(sidecar.readAll()).object().value("incomplete");
+    const int incomplete = flag.isBool() ? int(flag.toBool()) : -1;
+
+    const auto minEnd = env.value("SUBREC_AUTOTEST_SRT_MIN_END_MS").trimmed();
+    const auto expected = env.value("SUBREC_AUTOTEST_EXPECT_SPLICES").trimmed();
+    bool validEnd = false, validSplices = false;
+    const auto minEndMs = minEnd.toLongLong(&validEnd);
+    const auto envSplices = expected.toLongLong(&validSplices);
+    QString error;
+    if (output.state != "done")
+        error = QStringLiteral("Subtitle state is '%1', expected done").arg(output.state);
+    else if (!parsed || cues.empty())
+        error = QStringLiteral("Missing, empty or invalid SRT: %1").arg(output.srtPath);
+    else if (part)
+        error = QStringLiteral("Leftover subtitle file: %1.part").arg(output.srtPath);
+    else if (incomplete < 0)
+        error = QStringLiteral("Missing or invalid sidecar (boolean incomplete required): %1").arg(sidecar.fileName());
+    else if (incomplete)
+        error = QStringLiteral("Subtitle sidecar has incomplete=true: %1").arg(sidecar.fileName());
+    else if (expectSplices > 0 && output.splices != quint64(expectSplices))
+        error = QStringLiteral("Expected %1 splices, got %2").arg(expectSplices).arg(output.splices);
+    else if (!expected.isEmpty() && (!validSplices || envSplices < 0 || output.splices != quint64(envSplices)))
+        error = QStringLiteral("SUBREC_AUTOTEST_EXPECT_SPLICES=%1, got %2 splices").arg(expected).arg(output.splices);
+    else if (!minEnd.isEmpty() && (!validEnd || minEndMs < 0 || lastEndMs < minEndMs))
+        error = QStringLiteral("SUBREC_AUTOTEST_SRT_MIN_END_MS=%1, last cue ends at %2 ms").arg(minEnd).arg(lastEndMs);
+    else if (output.recL3 && env.value("SUBREC_AUTOTEST_FAIL_ON_REC_L3") == "1")
+        error = QStringLiteral("Recording entered L3 (rec) with SUBREC_AUTOTEST_FAIL_ON_REC_L3=1");
+
+    qInfo().nospace() << "[AutoTest] subtitle check ok=" << int(error.isEmpty()) << " cues=" << cues.size()
+                      << " lastEndMs=" << lastEndMs << " part=" << int(part) << " incomplete=" << incomplete
+                      << " splices=" << output.splices << " recL3=" << int(output.recL3);
+    if (why) *why = error;
+    return error.isEmpty();
+}
+
+}
+
 // G: hardware scenario. Included only by the subtitle-enabled application.
 #if defined(SUBREC_HAS_SUBTITLE)
 #include "capture/autotest_result.h"
@@ -6,24 +87,48 @@
 #include "capture/test_hook_gate.h"
 #include "recorder/capture_scheduler.h"
 #include "recorder/ffrecorder.h"
-#include "subtitle/core/subtitle_writers.h"
 #include "subtitle/service/subtitle_service.h"
 #include "subtitle/service/subtitle_diagnostics.h"
 #include "thread/failure_cleanup_deadline.h"
 
 #include <QCoreApplication>
 #include <QDateTime>
-#include <QDebug>
 #include <QElapsedTimer>
-#include <QFile>
-#include <QFileInfo>
 #include <QPointer>
 #include <QTimer>
+#include <algorithm>
 #include <functional>
 #include <memory>
 
+inline constexpr int autoTestSubtitleFinishMs = 30000;
+
+inline bool autoTestSubtitleTerminal(const QString &state)
+{
+    return state == "done" || state == "failed" || state == "unavailable";
+}
+
+inline auto trackAutoTestSubtitles(QObject *owner, SubtitleService *service)
+{
+    auto history = std::make_shared<capture::test::SubtitleAutoTestHistory>();
+    if (service) {
+        QObject::connect(service, &SubtitleService::changed, owner, [history, service] {
+            history->observe(service->state(), service->degradeLevel(), service->degradeReason());
+        });
+    }
+    return history;
+}
+
+inline bool autoTestSubtitleOutputCheck(SubtitleService *service, const FFRecorder &recorder,
+                                        int expectSplices, QString *why, bool recL3 = false)
+{
+    return capture::test::autoTestSubtitleOutputCheck(
+        {service ? service->state() : QStringLiteral("unavailable"), service ? service->lastSrtPath() : QString{},
+         recorder.captureScheduler().subtitleSplices(), recL3}, expectSplices, why);
+}
+
 inline void runSubtitleAutoTest(QObject *owner, SubtitleService *service,
-                                std::function<void()> start, std::function<void()> stop)
+                                std::function<void()> start, std::function<void()> stop,
+                                std::function<void()> pause, std::function<void()> ready)
 {
     if (!capture::test::hooksEnabled() || !service || !service->available()
         || service->state() == QLatin1String("off")) {
@@ -35,15 +140,41 @@ inline void runSubtitleAutoTest(QObject *owner, SubtitleService *service,
         enum Phase { Starting, Recording, Finishing } phase = Starting;
         QElapsedTimer elapsed;
         bool sawLine = false;
+        int cycles = 0, pauseMs = 0, interval = 0, stopAfterMs = 0;
         QElapsedTimer streamElapsed;
         capture::test::StreamDisplayRecorder streamDisplay;
         capture::test::StreamDiagOptions streamOptions = capture::test::streamDiagOptions();
         bool streamReported = false;
     };
     const auto state = std::make_shared<State>();
+    const auto history = trackAutoTestSubtitles(owner, service);
     state->elapsed.start();
     const int requested = qEnvironmentVariableIntValue("SUBREC_AUTOTEST_RECORD_MS");
     const int recordMs = requested > 0 ? requested : 15000;
+    state->cycles = std::max(0, qEnvironmentVariableIntValue("SUBREC_AUTOTEST_PAUSE_CYCLES"));
+    const int pauseMs = qEnvironmentVariableIntValue("SUBREC_AUTOTEST_PAUSE_MS");
+    state->pauseMs = pauseMs > 0 ? pauseMs : 10000;
+    state->interval = std::max(1, recordMs / (state->cycles + 1));
+    state->stopAfterMs = state->cycles > 0
+        ? std::max(recordMs, state->interval * state->cycles + state->pauseMs + 100) : recordMs;
+    const auto schedulePauses = [state, owner, pause, ready] {
+        for (int cycle = 1; cycle <= state->cycles; ++cycle) {
+            QTimer::singleShot(state->interval * cycle, Qt::PreciseTimer, owner, [state, owner, pause, ready, cycle] {
+                auto &recorder = FFRecorder::getInstance();
+                if (state->phase != State::Recording || recorder.captureScheduler().state() != CaptureSchedulerState::Running) return;
+                qInfo() << "[AutoTest] pause" << cycle << "at mediaUs/wall"
+                        << recorder.mediaClock().nowMediaUs() << av_gettime_relative();
+                pause();
+                QTimer::singleShot(state->pauseMs, Qt::PreciseTimer, owner, [state, ready, cycle] {
+                    auto &recorder = FFRecorder::getInstance();
+                    if (state->phase != State::Recording || recorder.captureScheduler().state() != CaptureSchedulerState::Paused) return;
+                    qInfo() << "[AutoTest] resume" << cycle << "at mediaUs/wall"
+                            << recorder.mediaClock().nowMediaUs() << av_gettime_relative();
+                    ready();
+                });
+            });
+        }
+    };
     auto *timer = new QTimer(owner);
     timer->setInterval(100);
     // 独立诊断时钟：首次观察到 Running 为零点，收尾时不重置，不改变原有阶段超时。
@@ -74,6 +205,8 @@ inline void runSubtitleAutoTest(QObject *owner, SubtitleService *service,
                 for (const auto &cue : cues)
                     finalCues.push_back({cue.beginMs, cue.endMs, QString::fromStdString(cue.text)});
             }
+            qInfo() << "[AutoTest] subtitle currentLine=" << state->sawLine << "cues=" << cues.size()
+                    << "dropped=" << FFRecorder::getInstance().captureScheduler().subtitleDroppedBlocks();
         }
         std::vector<QJsonObject> rows;
         for (const auto &utt : state->streamDisplay.rows()) {
@@ -106,12 +239,13 @@ inline void runSubtitleAutoTest(QObject *owner, SubtitleService *service,
     };
     logPhase("starting");
     QObject::connect(timer, &QTimer::timeout, owner,
-                     [state, service = QPointer<SubtitleService>(service), stop, exitWith, recordMs, logPhase, observeStream] {
+                     [state, service = QPointer<SubtitleService>(service), stop, exitWith, schedulePauses,
+                      history, logPhase, observeStream] {
         if (!service) { exitWith(AutoTestBadEnvironment); return; }
         auto &recorder = FFRecorder::getInstance();
         const auto captureState = recorder.captureScheduler().state();
         if (!recorder.captureError().isEmpty() || captureState == CaptureSchedulerState::Failed
-            || service->state() == QLatin1String("failed") || service->state() == QLatin1String("unavailable")) {
+            || (state->phase != State::Finishing && (service->state() == "failed" || service->state() == "unavailable"))) {
             exitWith(AutoTestCaptureError); return;
         }
         switch (state->phase) {
@@ -120,31 +254,29 @@ inline void runSubtitleAutoTest(QObject *owner, SubtitleService *service,
                 observeStream();
                 state->phase = State::Recording;
                 state->elapsed.restart(); logPhase("recording");
+                schedulePauses();
             } else if (state->elapsed.elapsed() > 20000) exitWith(AutoTestNotRunning);
             break;
         case State::Recording:
             state->sawLine |= !service->currentLine().isEmpty();
-            if (state->elapsed.elapsed() >= recordMs) {
+            if (state->elapsed.elapsed() >= state->stopAfterMs) {
                 state->phase = State::Finishing;
                 state->elapsed.restart(); logPhase("finishing");
                 stop(); // existing shell stop action and its watchdog
             }
             break;
         case State::Finishing:
-            if (captureState == CaptureSchedulerState::Idle && service->state() == QLatin1String("done")) {
-                logPhase("done");
-                QFile srt(service->lastSrtPath());
-                std::vector<subtitle::Cue> cues;
-                const bool hasCues = srt.open(QIODevice::ReadOnly)
-                    && subtitle::parseSrt(srt.readAll().toStdString(), cues) && !cues.empty();
-                const QFileInfo video(recorder.outputPath() + "/" + recorder.outputFileName());
-                const bool ok = state->sawLine && hasCues && video.exists() && video.size() > 0
-                    && recorder.captureScheduler().subtitleDroppedBlocks() == 0;
-                qInfo() << "[AutoTest] subtitle currentLine=" << state->sawLine << "cues=" << cues.size()
-                        << "dropped=" << recorder.captureScheduler().subtitleDroppedBlocks();
-                exitWith(ok ? AutoTestOk : AutoTestNoOutput);
-            } else if (state->elapsed.elapsed() > 30000) {
+            if (state->elapsed.elapsed() >= autoTestSubtitleFinishMs) {
                 logPhase("timeout"); exitWith(AutoTestStopTimeout);
+            } else if (captureState == CaptureSchedulerState::Idle && autoTestSubtitleTerminal(service->state())) {
+                logPhase(service->state() == "done" ? "done" : "failed");
+                QString why;
+                const bool valid = autoTestSubtitleOutputCheck(service, recorder, 2 * state->cycles, &why, history->recL3);
+                if (!valid) qWarning().noquote() << "[AutoTest] subtitle output:" << why;
+                const QFileInfo video(recorder.outputPath() + "/" + recorder.outputFileName());
+                const bool ok = state->sawLine && valid && video.exists() && video.size() > 0
+                    && recorder.captureScheduler().subtitleDroppedBlocks() == 0;
+                exitWith(ok ? AutoTestOk : AutoTestNoOutput);
             }
             break;
         }

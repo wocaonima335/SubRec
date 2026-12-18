@@ -20,6 +20,17 @@ foreach(case IN ITEMS metrics splitting time_boundaries final_matching json_and_
     set_tests_properties(autotest_stream_${case} PROPERTIES TIMEOUT 10 LABELS "ci;autotest")
 endforeach()
 
+add_executable(autotest_subtitle_tests autotest_subtitle_tests.cpp)
+set_target_properties(autotest_subtitle_tests PROPERTIES AUTOMOC ON)
+target_link_libraries(autotest_subtitle_tests PRIVATE subtitle_core Qt6::Core Qt6::Test)
+if(MSVC)
+    target_compile_options(autotest_subtitle_tests PRIVATE /W4 /utf-8)
+endif()
+foreach(case IN ITEMS clean_done leftover_part incomplete splice_mismatch min_end_ms rec_l3 invalid_output)
+    add_test(NAME autotest_subtitle_${case} COMMAND autotest_subtitle_tests ${case})
+    set_tests_properties(autotest_subtitle_${case} PROPERTIES TIMEOUT 10 LABELS "ci;autotest")
+endforeach()
+
 find_package(Python3 QUIET COMPONENTS Interpreter)
 if(Python3_Interpreter_FOUND)
     add_test(NAME autotest_stream_to_cer COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_stream_to_cer.py")

@@ -366,7 +366,7 @@ void runAutoScenario(QObject *root)
 
 #if defined(SUBREC_HAS_SUBTITLE)
   if (scenario == QLatin1String("record_seconds_subtitle_live")) {
-    runSubtitleAutoTest(root, g_subtitleService, startRecording, stopRecording);
+    runSubtitleAutoTest(root, g_subtitleService, startRecording, stopRecording, pauseRecording, readyRecording);
     return;
   }
 #endif
@@ -879,12 +879,59 @@ void runAutoScenario(QObject *root)
       };
       QTimer::singleShot(100, [poller] { (*poller)(); });
     };
+    const auto checkRecording = [exitWith](bool subtitlesOk) {
+      auto &recorder = FFRecorder::getInstance();
+      const QFileInfo file(recorder.outputPath() + "/" + recorder.outputFileName());
+      auto result = autoTestRecordingResult(file.exists(), file.size(), recorder.captureError().isEmpty());
+      if (result == AutoTestOk && !subtitlesOk) result = AutoTestNoOutput;
+      logAutoTestRecordingResult(result);
+      exitWith(result);
+    };
+#if defined(SUBREC_HAS_SUBTITLE)
+    const auto subtitleHistory = trackAutoTestSubtitles(root, g_subtitleService);
+#endif
+    const auto stopAndCheck = [=] {
+      QElapsedTimer finishing;
+      finishing.start();
+      stopRecording();
+      pollUntil(
+          [state] { return state() == CaptureSchedulerState::Idle; },
+          20000,
+          [=] {
+#if defined(SUBREC_HAS_SUBTITLE)
+            if (g_subtitleService && subtitleHistory->started) {
+              const auto terminal = [] {
+                return !g_subtitleService || autoTestSubtitleTerminal(g_subtitleService->state());
+              };
+              const auto timeout = [exitWith] {
+                qWarning() << "[AutoTest] subtitle timeout after" << autoTestSubtitleFinishMs << "ms";
+                exitWith(AutoTestStopTimeout);
+              };
+              const auto checkSubtitles = [=] {
+                if (finishing.elapsed() >= autoTestSubtitleFinishMs) { timeout(); return; }
+                QString why;
+                const bool valid = autoTestSubtitleOutputCheck(g_subtitleService, FFRecorder::getInstance(),
+                                                               2 * cycles, &why, subtitleHistory->recL3);
+                if (!valid) qWarning().noquote() << "[AutoTest] subtitle output:" << why;
+                checkRecording(valid);
+              };
+              const auto remaining = autoTestSubtitleFinishMs - finishing.elapsed();
+              if (remaining <= 0) timeout();
+              else if (terminal()) checkSubtitles();
+              else pollUntil(terminal, int(remaining), checkSubtitles, timeout);
+              return;
+            }
+#endif
+            checkRecording(true);
+          },
+          [exitWith] { exitWith(AutoTestStopTimeout); });
+    };
     schedule(200, [] { startRecording(); });
     pollUntil(
         [state] { return state() == CaptureSchedulerState::Running
                        || state() == CaptureSchedulerState::Failed; },
         20000,
-        [state, schedule, pollUntil, exitWith, cycles, pauseMs, interval, stopAfterMs] {
+        [state, schedule, stopAndCheck, exitWith, cycles, pauseMs, interval, stopAfterMs] {
           if (state() != CaptureSchedulerState::Running) {
             qWarning() << "[AutoTest] result=FAIL stage=start";
             exitWith(AutoTestNotRunning);
@@ -909,22 +956,15 @@ void runAutoScenario(QObject *root)
               });
             });
           }
-          schedule(stopAfterMs, [state, pollUntil, exitWith] {
-            stopRecording();
-            pollUntil(
-                [state] { return state() == CaptureSchedulerState::Idle; },
-                20000,
-                [exitWith] {
-                  auto &recorder = FFRecorder::getInstance();
-                  const QFileInfo file(recorder.outputPath() + "/" + recorder.outputFileName());
-                  const auto result = autoTestRecordingResult(file.exists(), file.size(), recorder.captureError().isEmpty());
-                  logAutoTestRecordingResult(result);
-                  exitWith(result);
-                },
-                [exitWith] { exitWith(AutoTestStopTimeout); });
-          });
+          schedule(stopAfterMs, stopAndCheck);
         },
         [exitWith] { exitWith(AutoTestNotRunning); });
+#if defined(SUBREC_HAS_SUBTITLE)
+    schedule(finalQuitDelay, [subtitleHistory, requestQuit] {
+      if (!subtitleHistory->started) requestQuit();
+    });
+    return;
+#endif
 #else
     qDebug() << "[AutoTest] pause_cycles is disabled in SUBREC_STRIP_TEST_HOOKS builds";
     QTimer::singleShot(0, [quitIssued] {
