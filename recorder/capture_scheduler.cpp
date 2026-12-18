@@ -45,6 +45,11 @@ uint64_t CaptureScheduler::subtitleDroppedBlocks() const
     return m_recordingTap ? m_recordingTap->stats().droppedBlocks : m_subtitleDroppedBlocks;
 }
 
+uint64_t CaptureScheduler::subtitleSplices() const
+{
+    return m_recordingTap ? m_recordingTap->stats().splices : m_subtitleSplices;
+}
+
 void CaptureScheduler::endSubtitleRecording(bool finalized)
 {
     if (!m_subtitleRecording) return;
@@ -56,6 +61,7 @@ void CaptureScheduler::endSubtitleRecording(bool finalized)
     if (m_recordingTap) {
         const auto stats = m_recordingTap->stats();
         m_subtitleDroppedBlocks = stats.droppedBlocks;
+        m_subtitleSplices = stats.splices;
         qInfo() << "[SubtitleTap] dropped=" << stats.droppedBlocks
                 << "maxPushNs=" << stats.maxPushNs << "splices=" << stats.splices;
     }
@@ -177,6 +183,7 @@ bool CaptureScheduler::start()
 
 #if defined(SUBREC_HAS_SUBTITLE)
     m_subtitleDroppedBlocks = 0;
+    m_subtitleSplices = 0;
     if (m_audioHook && config.audioEnabled) {
         const auto path = QDir(config.outputPath).filePath(config.outputFileName);
         m_recordingTap = m_audioHook->beginRecording(std::filesystem::u8path(path.toUtf8().toStdString()));
@@ -270,6 +277,9 @@ void CaptureScheduler::pause()
         return;
     }
     m_recorder.applyPauseState(true, av_gettime_relative());
+#if defined(SUBREC_HAS_SUBTITLE)
+    if (m_recordingTap) m_recordingTap->markSplice();
+#endif
     setStateLocked(CaptureSchedulerState::Paused, QStringLiteral("pause requested"));
 }
 
@@ -282,6 +292,9 @@ void CaptureScheduler::resume()
         return;
     }
     m_recorder.applyPauseState(false, av_gettime_relative());
+#if defined(SUBREC_HAS_SUBTITLE)
+    if (m_recordingTap) m_recordingTap->markSplice();
+#endif
     setStateLocked(CaptureSchedulerState::Running, QStringLiteral("resume requested"));
 }
 

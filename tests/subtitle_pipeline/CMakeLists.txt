@@ -36,12 +36,20 @@ add_executable(subtitle_scheduler_hook_tests scheduler_hooks.cpp)
 set_target_properties(subtitle_scheduler_hook_tests PROPERTIES AUTOMOC ON)
 target_compile_features(subtitle_scheduler_hook_tests PRIVATE cxx_std_17)
 target_include_directories(subtitle_scheduler_hook_tests PRIVATE ../.. "${FFMPEG_ROOT}/include")
+target_compile_definitions(subtitle_scheduler_hook_tests PRIVATE ASR_EXE="$<TARGET_FILE:subrec-asr>")
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_compile_definitions(subtitle_scheduler_hook_tests PRIVATE SUBREC_TEST_LEGACY_AUDIO_SINK=1)
+    target_link_options(subtitle_scheduler_hook_tests PRIVATE "LINKER:--wrap=av_opt_set_array")
+endif()
+add_dependencies(subtitle_scheduler_hook_tests subrec-asr)
 target_link_libraries(subtitle_scheduler_hook_tests PRIVATE
     recorder_module capture_module queue_module muxer_module demuxer_module decoder_module
     resampler_module filter_module thread_module event_module encoder_module
-    subtitle_tap Qt6::Test Qt6::Gui Qt6::Widgets ${FFMPEG_LIBRARIES})
-add_test(NAME subtitle_pipeline_scheduler_hooks COMMAND subtitle_scheduler_hook_tests)
-set_tests_properties(subtitle_pipeline_scheduler_hooks PROPERTIES TIMEOUT 20 LABELS "subtitle;pipeline;G")
+    subtitle_tap subtitle_audio subtitle_host subtitle_live Qt6::Test Qt6::Gui Qt6::Widgets ${FFMPEG_LIBRARIES})
+add_test(NAME subtitle_pipeline_scheduler_hooks COMMAND subtitle_scheduler_hook_tests lifecycle)
+add_test(NAME subtitle_pipeline_scheduler_pause_splices COMMAND subtitle_scheduler_hook_tests scheduler_pause_splices)
+set_tests_properties(subtitle_pipeline_scheduler_hooks subtitle_pipeline_scheduler_pause_splices
+    PROPERTIES TIMEOUT 20 LABELS "subtitle;pipeline;G")
 
 include("${CMAKE_CURRENT_LIST_DIR}/../../cmake/SubRecTests.cmake")
 subrec_configure_tests()

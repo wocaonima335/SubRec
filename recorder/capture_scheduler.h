@@ -42,6 +42,7 @@ public:
     // Borrowed hook; control thread only. Detach before destroying the service.
     void setRecordingAudioHook(subtitle::RecordingAudioHook *hook);
     uint64_t subtitleDroppedBlocks() const;
+    uint64_t subtitleSplices() const;
     bool subtitleFloatingLineSafe() const;
 #endif
     void initialize();
@@ -108,6 +109,7 @@ private:
     std::shared_ptr<subtitle::AudioTap> m_recordingTap;
     bool m_subtitleRecording = false;
     uint64_t m_subtitleDroppedBlocks = 0;
+    uint64_t m_subtitleSplices = 0;
 #endif
     FFRecorder &m_recorder;
     mutable std::mutex m_mutex;
