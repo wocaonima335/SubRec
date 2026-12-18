@@ -15,6 +15,7 @@ set(cases realtime_finalize rtf_l1 rtf_l2 crash_recovery hang_recovery poison_se
 list(APPEND cases service_health_l3 service_engine_request_provider)
 list(APPEND cases rec_startup_baseline)
 list(APPEND cases rec_evidence)
+list(APPEND cases rec_probe_clear rec_probe_confirmed rec_probe_capture_paused rec_probe_finishing rec_probe_restore_live)
 list(APPEND cases stream_stub_forwarding)   # T14 (A7/A8/A9)
 list(APPEND cases stream_features_missing_baseline stream_load_with_feature stream_loaded_fallback_reason
     stream_fault_disables stream_d5_stuck_restart stream_d6_oom stream_d6_reload_keeps_disabled

@@ -31,6 +31,7 @@
 #include <deque>
 #include <map>
 #include <mutex>
+#include <string_view>
 #ifdef Q_OS_WIN
 #include <windows.h>
 #endif
@@ -134,6 +135,9 @@ struct Job {
     std::optional<RecorderHealth> recBase; // O2：rec 计数基线（host 已打开且录制已连续出帧后建立）
     uint64_t recPrevFrames = 0;            // O2：上一 tick 看到的原始 videoFrames
     qint64 recWindowLogAt = 0;
+    bool recProbe = false;
+    qint64 recProbeEffMs = 0, recProbeLastMs = 0;
+    bool recProbeLossy = false, recSuppressed = false;
     double rtf = 0, decodeTotal = 0, partialDecodeMs = 0;
     qint64 busyAt = 0, loadLogAt = 0;      // O8：loadLogAt = 上次 [SubDiag:load] 的时刻
     quint64 lineChanges = 0;               // O8：两次 [SubDiag:load] 之间当前句显示变化次数
@@ -255,6 +259,7 @@ struct RunnerState : QObject {
     }
     void fail(Job &j, int code, QString message) {
         if (j.terminal) return;
+        j.recProbe = false;
         j.terminal = true; j.unavailable = unavailableCode(code);
         j.degrade.forceLevel(DegradeLevel::L4Failed, "failure"); j.merger.onLevelChanged(DegradeLevel::L4Failed);
         j.merger.flushPart(srtPartPath(j.srt), {});
@@ -264,6 +269,7 @@ struct RunnerState : QObject {
     }
     void level(Job &j, DegradeLevel l, const std::string &reason, std::optional<DegradeLevel> from = {}) {
         const auto prev = from.value_or(j.degrade.level());
+        if (l == DegradeLevel::L4Failed) j.recProbe = false;
         const auto &s = j.lastSample, &w = j.windowStartSample;
         qInfo() << "[SubDiag:finish] level utcMs=" << QDateTime::currentMSecsSinceEpoch()
                 << "job=" << j.id << "from=" << int(prev) << "to=" << int(l)
@@ -285,6 +291,28 @@ struct RunnerState : QObject {
             }
         }
         emit q->levelChanged(j.id, int(l), QString::fromStdString(reason)); display(j); report(j);
+    }
+    void advanceRecProbe(Job &j, const std::optional<RecordingHealthDecision> &decision) {
+        if (!j.recProbe || j.degrade.level() != DegradeLevel::L3Deferred) return;
+        if (j.paused || !decision || std::string_view(decision->reason) == "ineligible") {
+            j.recProbeLastMs = 0;
+            return;
+        }
+        const auto nowMs = j.lastSample.nowMs;
+        if (j.recProbeLastMs) j.recProbeEffMs += nowMs - j.recProbeLastMs;
+        j.recProbeLastMs = nowMs;
+        if (j.recProbeEffMs < testDuration(20000)) {
+            if (j.recProbeEffMs >= testDuration(10000) && decision->mature && std::string_view(decision->reason) == "cpu")
+                j.recProbeLossy = true;
+            return;
+        }
+        j.recProbe = false;
+        if (j.recProbeLossy) {
+            j.recSuppressed = true;
+            level(j, DegradeLevel::L2CatchUp, "recClear", DegradeLevel::L3Deferred);
+        }
+        qInfo() << (j.recProbeLossy ? "[SubDiag:rec] probe result=clear utcMs=" : "[SubDiag:rec] probe result=confirmed utcMs=")
+                << QDateTime::currentMSecsSinceEpoch() << "job=" << j.id << "effectiveMs=" << j.recProbeEffMs;
     }
     void finishCommand(Job &j) {
         FinishTrace trace(j.id, "finishCommand");
@@ -690,7 +718,11 @@ struct RunnerState : QObject {
                         << "largestBurst=" << decision->largestBurst << "averageHostCpuCores=" << decision->averageCpu
                         << "qualification=" << decision->reason;
             }
-            const auto changed = decision ? j.degrade.tick(fed, *decision) : j.degrade.tick(fed);
+            const std::string_view qualification = decision ? decision->reason : "";
+            auto controllerDecision = decision;
+            if (j.recSuppressed && controllerDecision && controllerDecision->unhealthy && qualification != "burst")
+                controllerDecision->unhealthy = false;
+            const auto changed = controllerDecision ? j.degrade.tick(fed, *controllerDecision) : j.degrade.tick(fed);
             if (changed) {
                 if (decision && changed->second == "rec") {
                     qInfo() << "[SubDiag:rec] decision utcMs=" << QDateTime::currentMSecsSinceEpoch()
@@ -705,9 +737,16 @@ struct RunnerState : QObject {
                             << "job=" << j.id << "phaseSlipPairs=" << decision->phaseSlipPairs
                             << "rateLimitedPairs=" << decision->rateLimitedPairs
                             << "nominalFrames=" << double(decision->nominalFrames);
+                    if (qualification == "sustained_loss" || qualification == "pair_rate") {
+                        j.recProbe = true;
+                        j.recProbeEffMs = 0; j.recProbeLastMs = s.nowMs; j.recProbeLossy = false;
+                        qInfo() << "[SubDiag:rec] probe start utcMs=" << QDateTime::currentMSecsSinceEpoch()
+                                << "job=" << j.id << "qualification=" << decision->reason;
+                    }
                 }
                 level(j, changed->first, changed->second, before);
             }
+            advanceRecProbe(j, decision);
         }
         display(j); report(j);
         if (j.merger.shouldFlushPart(clock.nowMs())) {
@@ -758,6 +797,7 @@ void SubtitleJobRunner::finishJob(quint64 id, qint64 total, bool writeSrt) {
     FinishTrace trace(id, "finishJob");
     auto s = state(this); auto j = s->find(id); if (!j || j->terminal) return;
     finishLog(id, "finishing set") << "total16k=" << total << "writeSrt=" << writeSrt;
+    j->recProbe = false;
     j->paused = false; j->finishing = true; j->writeSrt = writeSrt; j->total = std::max<qint64>(0, total); j->committed = j->total; s->report(*j);
     if (!writeSrt) { if (j == s->active) s->complete(*j); else { j->terminal = true; j->merger.flushPart(srtPartPath(j->srt), {}); emit jobFailed(id, int(ErrorCode::JobCancelled), "Recording was not finalized"); } return; }
     if (j != s->active) return;
@@ -770,7 +810,11 @@ void SubtitleJobRunner::setLiveConfig(LiveConfig c) {
     auto s = state(this);
     const bool reload = c.maxSegmentMs != s->config.maxSegmentMs || c.endpointSilenceMs != s->config.endpointSilenceMs || c.appendThrottleMs != s->config.appendThrottleMs;
     s->config = c;
-    for (auto &[id, j] : s->jobs) if (!j->terminal) { j->merger.setLiveConfig(c); if (j.get() == s->active) s->level(*j, j->degrade.level(), j->degrade.reason()); }
+    for (auto &[id, j] : s->jobs) if (!j->terminal) {
+        j->merger.setLiveConfig(c);
+        if (j.get() == s->active && !(j->recProbe && j->degrade.level() == DegradeLevel::L3Deferred))
+            s->level(*j, j->degrade.level(), j->degrade.reason());
+    }
     if (reload && s->active && s->opened) s->launch();
 }
 void SubtitleJobRunner::onHealthSample(RecorderHealth h) { state(this)->health = h; }
@@ -781,6 +825,7 @@ void SubtitleJobRunner::onPauseSplice(JobId id) { auto s = state(this); if (auto
 void SubtitleJobRunner::restoreLive(JobId id) {
     auto s = state(this); auto j = s->find(id);
     if (!j || j->terminal || j->finishing || j->restored || j->degrade.level() != DegradeLevel::L3Deferred) return;
+    j->recProbe = false;
     j->restored = true; s->level(*j, DegradeLevel::L2CatchUp, "manual");
     if (j == s->active && (!s->host || !s->host->isRunning())) s->launch();
 }

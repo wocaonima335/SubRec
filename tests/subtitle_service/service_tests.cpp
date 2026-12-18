@@ -23,6 +23,7 @@
 #include <cstdlib>
 #include <functional>
 #include <iostream>
+#include <mutex>
 #include <thread>
 #if SUBREC_TAP_HAS_FFMPEG
 extern "C" {
@@ -48,14 +49,21 @@ struct ScopedEnvironment {
 struct LogCapture {
     static inline QStringList *lines = nullptr;
     static inline QtMessageHandler previous = nullptr;
+    static inline std::mutex mutex;
     QStringList captured;
     LogCapture() { lines = &captured; previous = qInstallMessageHandler(handler); }
     ~LogCapture() { qInstallMessageHandler(previous); lines = nullptr; }
     static void handler(QtMsgType type, const QMessageLogContext &context, const QString &message) {
-        if (lines) lines->append(message);
+        {
+            std::lock_guard lock(mutex);
+            if (lines) lines->append(message);
+        }
         if (previous) previous(type, context, message);
     }
-    int count(const QString &text) const { int n = 0; for (const auto &line : captured) n += line.contains(text); return n; }
+    int count(const QString &text) const {
+        std::lock_guard lock(mutex);
+        int n = 0; for (const auto &line : captured) n += line.contains(text); return n;
+    }
 };
 const QByteArray f8Hello = "expect hello\nsend {\"type\":\"hello\",\"protocol\":2,\"backends\":[\"cpu\"],\"features\":[\"stream\"]}\n";
 const QByteArray f8PlainLoad = "hb 50\nexpect load\nsend {\"type\":\"loaded\",\"backend\":\"cpu\",\"loadMs\":0}\nexpect open\n";
@@ -211,6 +219,55 @@ struct Fixture {
         LiveConfig config; config.partialIntervalMs = partialIntervalMs; runner.setLiveConfig(config);
         EngineRequest request; request.engineId = "fake"; request.vad.minSpeechMs = 64; request.vad.minSilenceMs = 64; request.vad.speechPadMs = 0;
         runner.submit(1, video, wav, request, {}, true);
+    }
+};
+struct RecProbeFixture {
+    static constexpr int windowMs = 1250, probeMs = 2 * windowMs;
+    ScopedEnvironment scale{"SUBREC_TEST_ASR_TIME_SCALE", "0.125"};
+    ScopedEnvironment cpu{"SUBREC_TEST_ASR_HOST_CPU_CORES", "0.5"};
+    LogCapture log;
+    SubtitleService service;
+    RecordingEvidenceCollector collector;
+    RecorderHealth health;
+    QTimer sampler;
+    QElapsedTimer elapsed;
+    int64_t tick = 0;
+    bool running = true, lossy = true, pairRate = false;
+
+    void sample(int skipped) {
+        const auto now = SteadyClock{}.nowMs();
+        if (running) {
+            health.videoFrames += 15;
+            tick += 15 + skipped;
+            if (skipped) {
+                const auto last = tick - skipped - 1, lastUs = last * 1000000 / 30, mediaUs = tick * 1000000 / 30;
+                if (pairRate && skipped == 1) {
+                    collector.observe(now, lastUs, RecordingSlot::Early, last, 0, {last, lastUs - 16000, lastUs, 33333});
+                    ++health.videoTickDrops;
+                }
+                collector.observe(now, mediaUs, RecordingSlot::Lagged, tick, skipped, {last, lastUs, mediaUs, 33333});
+                health.videoTickDrops += skipped;
+            }
+        }
+        collector.advance(now, health.videoFrames, health.videoTickDrops, running);
+        service.onRecorderHealth(health, collector.snapshot());
+    }
+    void start(const QString &video) {
+        auto tap = service.beginRecording(pathOf(video)); QVERIFY(tap);
+        collector.reset(1);
+        QObject::connect(&sampler, &QTimer::timeout, &service, [this] { sample(lossy ? (pairRate ? 1 : 2) : 0); });
+        sampler.start(50);
+        QTRY_COMPARE_WITH_TIMEOUT(service.degradeLevel(), 3, 5000);
+        elapsed.start();
+        qputenv("SUBREC_TEST_ASR_HOST_CPU_CORES", "0");
+        QCOMPARE(service.degradeReason(), QStringLiteral("优先保证录制流畅"));
+        QCOMPARE(log.count("[SubDiag:rec] probe start"), 1);
+        QVERIFY(log.count(pairRate ? "qualification= pair_rate" : "qualification= sustained_loss") > 0);
+    }
+    ~RecProbeFixture() {
+        sampler.stop();
+        if (service.state() != "done") service.endRecording(false);
+        service.shutdown(100);
     }
 };
 }
@@ -1310,6 +1367,94 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(samples >= burstAt + 30, 3000);
         QCOMPARE(service.degradeLevel(), 3);
         sampler.stop(); service.endRecording(false); service.shutdown(100);
+    }
+    void rec_probe_clear_data() {
+        QTest::addColumn<bool>("pairRate");
+        QTest::newRow("lagged_only") << false;
+        QTest::newRow("pair_rate") << true;
+    }
+    void rec_probe_clear() {
+        QFETCH(bool, pairRate);
+        serviceSettings();
+        RecProbeFixture probe; probe.pairRate = pairRate;
+        probe.start(settingsDir.filePath("clear.mp4"));
+        QTRY_COMPARE_WITH_TIMEOUT(probe.service.degradeLevel(), 2, 5000);
+        QVERIFY(probe.elapsed.elapsed() >= probe.probeMs - 125);
+        QCOMPARE(probe.service.degradeReason(), QStringLiteral("字幕正在追赶"));
+        QCOMPARE(probe.log.count("from= 3 to= 2 reason= \"recClear\""), 1);
+        QTRY_COMPARE_WITH_TIMEOUT(probe.log.count("[SubDiag:rec] probe result=clear"), 1, 1000);
+        qputenv("SUBREC_TEST_ASR_HOST_CPU_CORES", "0.5");
+        QTest::qWait(probe.windowMs + 250);
+        QCOMPARE(probe.service.degradeLevel(), 2);
+        probe.sample(4);
+        QTRY_COMPARE_WITH_TIMEOUT(probe.service.degradeLevel(), 3, 1000);
+        QVERIFY(probe.log.count("qualification= burst") > 0);
+        QCOMPARE(probe.log.count("[SubDiag:rec] probe start"), 1);
+    }
+    void rec_probe_confirmed() {
+        serviceSettings();
+        RecProbeFixture probe; probe.start(settingsDir.filePath("confirmed.mp4"));
+        probe.lossy = false;
+        QTRY_COMPARE_WITH_TIMEOUT(probe.log.count("[SubDiag:rec] probe result=confirmed"), 1, 5000);
+        QVERIFY(probe.elapsed.elapsed() >= probe.probeMs - 125);
+        QCOMPARE(probe.service.degradeLevel(), 3);
+        QCOMPARE(probe.log.count("recClear"), 0);
+    }
+    void rec_probe_capture_paused() {
+        serviceSettings();
+        RecProbeFixture probe; probe.start(settingsDir.filePath("paused.mp4"));
+        QTest::qWait(probe.windowMs / 2);
+        probe.running = false;
+        QTest::qWait(probe.windowMs);
+        probe.running = true;
+        QTest::qWait(probe.windowMs);
+        QCOMPARE(probe.service.degradeLevel(), 3);
+        QCOMPARE(probe.log.count("[SubDiag:rec] probe result="), 0);
+        QTRY_COMPARE_WITH_TIMEOUT(probe.service.degradeLevel(), 2, 2500);
+        QVERIFY(probe.elapsed.elapsed() >= probe.probeMs + probe.windowMs - 250);
+        QTRY_COMPARE_WITH_TIMEOUT(probe.log.count("[SubDiag:rec] probe result=clear"), 1, 1000);
+    }
+    void rec_probe_finishing() {
+        serviceSettings();
+        const auto script = replay("expect hello\nreply-hello\nhb 50\nexpect load\nsend {\"type\":\"loaded\",\"backend\":\"cpu\",\"loadMs\":0}\nexpect open\n"
+            "send {\"type\":\"final\",\"jobId\":1,\"id\":0,\"b16k\":0,\"e16k\":16000,\"text\":\"first\",\"decodeMs\":10}\n"
+            "expect pause\nexpect resume\nexpect setLevel\nexpect finish\nsleep 2800\n"
+            "send {\"type\":\"final\",\"jobId\":1,\"id\":1,\"b16k\":48000,\"e16k\":64000,\"text\":\"last\",\"decodeMs\":10}\n"
+            "send {\"type\":\"done\",\"jobId\":1}\n");
+        ScopedEnvironment executable("SUBREC_TEST_ASR_EXE", QCoreApplication::applicationFilePath().toUtf8());
+        ScopedEnvironment replayScript("SUBREC_D_REPLAY_SCRIPT", script.toUtf8());
+        RecProbeFixture probe; probe.start(settingsDir.filePath("finishing.mp4"));
+        const auto srt = settingsDir.filePath("finishing.srt");
+        QTest::qWait(probe.windowMs / 2);
+        QVERIFY(read(srt + ".part").contains("first"));
+        probe.service.endRecording(true);
+        QTRY_COMPARE_WITH_TIMEOUT(probe.service.state(), QString("done"), 6000);
+        QCOMPARE(probe.log.count("[SubDiag:rec] probe result="), 0);
+        QCOMPARE(probe.log.count("recClear"), 0);
+        std::vector<Cue> cues; QVERIFY(parseSrt(read(srt).toStdString(), cues));
+        QCOMPARE(cues.size(), size_t(2));
+        QCOMPARE(cues.front().text, std::string("first"));
+        QCOMPARE(cues.back().text, std::string("last"));
+        QVERIFY(!QFileInfo::exists(srt + ".part"));
+    }
+    void rec_probe_restore_live() {
+        serviceSettings();
+        RecProbeFixture probe; probe.start(settingsDir.filePath("manual.mp4"));
+        probe.lossy = false;
+        QTest::qWait(probe.windowMs);
+        probe.service.restoreLive();
+        QTRY_COMPARE_WITH_TIMEOUT(probe.service.degradeLevel(), 2, 1000);
+        QCOMPARE(probe.log.count("from= 3 to= 2 reason= \"manual\""), 1);
+        qputenv("SUBREC_TEST_ASR_HOST_CPU_CORES", "0.5");
+        QTest::qWait(probe.windowMs);
+        probe.sample(4);
+        QTRY_COMPARE_WITH_TIMEOUT(probe.service.degradeLevel(), 3, 1000);
+        probe.service.restoreLive();
+        QTest::qWait(probe.probeMs + 250);
+        QCOMPARE(probe.service.degradeLevel(), 3);
+        QCOMPARE(probe.log.count("from= 3 to= 2 reason= \"manual\""), 1);
+        QCOMPARE(probe.log.count("[SubDiag:rec] probe start"), 1);
+        QCOMPARE(probe.log.count("[SubDiag:rec] probe result="), 0);
     }
     void service_engine_request_provider() {
         // Exercise both the live resource limits and the unmodified after-mode
