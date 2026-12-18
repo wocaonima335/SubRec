@@ -133,6 +133,7 @@ struct Job {
     LoadSample windowStartSample;          // 诊断：约 10 s 前的样本（rec 窗口起点的近似）
     std::optional<RecorderHealth> recBase; // O2：rec 计数基线（host 已打开且录制已连续出帧后建立）
     uint64_t recPrevFrames = 0;            // O2：上一 tick 看到的原始 videoFrames
+    qint64 recWindowLogAt = 0;
     double rtf = 0, decodeTotal = 0, partialDecodeMs = 0;
     qint64 busyAt = 0, loadLogAt = 0;      // O8：loadLogAt = 上次 [SubDiag:load] 的时刻
     quint64 lineChanges = 0;               // O8：两次 [SubDiag:load] 之间当前句显示变化次数
@@ -680,6 +681,15 @@ struct RunnerState : QObject {
             const auto before = j.degrade.level();   // change() 会先改 m_level，需在 tick 前取 from
             std::optional<RecordingHealthDecision> decision;
             if (evidence) decision = j.recordingWindow.evaluate(fed, *evidence, opened && j.recBase.has_value());
+            if (decision && decision->mature && s.nowMs - j.recWindowLogAt >= 10000) {
+                j.recWindowLogAt = s.nowMs;
+                qInfo() << "[SubDiag:rec] window utcMs=" << QDateTime::currentMSecsSinceEpoch()
+                        << "job=" << j.id << "level=" << int(before) << "frames=" << double(decision->frames)
+                        << "validatedDrops=" << decision->validatedDrops << "matchedPairs=" << decision->matchedPairs
+                        << "phaseSlipPairs=" << decision->phaseSlipPairs << "lossBuckets=" << decision->lossBuckets
+                        << "largestBurst=" << decision->largestBurst << "averageHostCpuCores=" << decision->averageCpu
+                        << "qualification=" << decision->reason;
+            }
             const auto changed = decision ? j.degrade.tick(fed, *decision) : j.degrade.tick(fed);
             if (changed) {
                 if (decision && changed->second == "rec") {

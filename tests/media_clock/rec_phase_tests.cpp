@@ -2,6 +2,8 @@
 #include "subtitle/live/recording_health.h"
 #include "subtitle/live/degrade_controller.h"
 
+#include <algorithm>
+#include <cstdlib>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -39,6 +41,41 @@ int main(int argc, char **argv)
             if (change) CHECK(change->first == DegradeLevel::L3Deferred && change->second == "rec");
             return d;
         };
+        if (std::string(argv[1]) == "beat") {
+            int64_t nearestUs = usAt(1), farthestUs = 0;
+            for (int64_t frame = 0; frame <= 30 * 30; ++frame) {
+                const auto cycle = frame / 30, phase = frame % 30;
+                int64_t vsync = frame * 2, jitterUs = 0;
+                switch (phase) {
+                case 1: case 5: --vsync; break;
+                case 2: vsync -= 2; jitterUs = 1000; break;
+                case 3:
+                    vsync -= 2 + cycle % 2;
+                    jitterUs = (cycle % 2 ? 1 : -1) * (100 + 7900 * (cycle / 2) / 14);
+                    break;
+                case 4: vsync -= 2; break;
+                case 6: jitterUs = 1000; break;
+                }
+                const auto captureUs = av_rescale_q(vsync, AVRational{1, 60}, AVRational{1, 1000000}) + jitterUs;
+                const auto decision = feed(captureUs);
+                if (decision.kind == TickDecision::Kind::SlotCollision) {
+                    const auto distanceUs = usAt(decision.tick) - captureUs;
+                    CHECK(distanceUs >= 0 && distanceUs <= usAt(1) / 2);
+                    nearestUs = std::min(nearestUs, distanceUs);
+                    farthestUs = std::max(farthestUs, distanceUs);
+                }
+                const auto received = frame + 1, used = scheduler.lastTick() + 1;
+                CHECK(std::abs(received - used) <= 1);
+                if (phase == 0) {
+                    const auto health = sample(captureUs, .25);
+                    CHECK(!health.unhealthy && controller.level() == DegradeLevel::L0Live);
+                    if (frame >= 300) CHECK(health.mature && health.phaseSlipPairs > 0 && health.validatedDrops == 0);
+                }
+            }
+            CHECK(nearestUs <= 100 && farthestUs >= usAt(1) / 2 - 100);
+            CHECK(scheduler.counters().earlySlot == 30 && scheduler.counters().laggedTicks == 30);
+            return 0;
+        }
         for (int n = 0; n <= 283; ++n) {
             CHECK(feed(usAt(n)).accepted());
             if (n % 30 == 0) CHECK(!sample(usAt(n)).unhealthy);

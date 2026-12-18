@@ -11,6 +11,9 @@ constexpr int64_t pairHorizonMs = 500;
 // between exceptional events. Only a proven filled-slot boundary candidate
 // can wait this long; any intervening loss breaks that cycle.
 constexpr int64_t phaseHorizonMs = 2250;
+// PC3 T24: early stamps were 0–16.4 ms from the slot boundary; median
+// early-to-lagged intervals ranged from 0.22 to 0.96 s across runs.
+constexpr int64_t pairWindowMs = 5000;
 constexpr int64_t retainedMs = 12000; // 10 s window plus transport/pairing margin.
 constexpr uint64_t minimumFrames = 240;
 }
@@ -29,7 +32,7 @@ RecordingLoss &RecordingEvidenceCollector::loss(int64_t atMs)
 void RecordingEvidenceCollector::expire(int64_t nowMs)
 {
     for (auto it = m_pending.begin(); it != m_pending.end();) {
-        if (nowMs - it->atMs > (it->phaseSlip ? phaseHorizonMs : pairHorizonMs)) {
+        if (nowMs - it->atMs > (it->phaseSlip ? pairWindowMs : pairHorizonMs)) {
             ++loss(it->atMs).validated;
             it = m_pending.erase(it);
         } else ++it;
@@ -59,6 +62,49 @@ void RecordingEvidenceCollector::observeImpl(int64_t nowMs, int64_t mediaUs,
     if (context && context->periodUs > 0) m_snapshot.nominalPeriodUs = context->periodUs;
     if (kind == RecordingSlot::Accept) return;
     auto &entry = loss(nowMs);
+    if (context) {
+        const bool early = kind == RecordingSlot::Early;
+        if (early || kind == RecordingSlot::Stale) {
+            ++entry.raw;
+            const bool forgivable = early && context->periodUs > 0 && tick == context->lastTick &&
+                context->lastCaptureUs >= 0 && mediaUs > context->lastCaptureUs &&
+                mediaUs - context->lastCaptureUs <= context->periodUs;
+            if (!forgivable) {
+                ++entry.validated;
+                return;
+            }
+        } else {
+            entry.raw += skipped;
+            entry.largestBurst = std::max(entry.largestBurst, skipped);
+            const bool consecutiveSlotGap = skipped == 1 && context->periodUs > 0 &&
+                tick == context->lastTick + 2 && context->lastCaptureUs >= 0 && mediaUs > context->lastCaptureUs &&
+                mediaUs - context->lastCaptureUs <= 2 * context->periodUs + context->periodUs / 16;
+            if (!consecutiveSlotGap) {
+                entry.validated += skipped;
+                if (skipped >= 2) {
+                    for (const auto &pending : m_pending) ++loss(pending.atMs).validated;
+                    m_pending.clear();
+                }
+                return;
+            }
+        }
+        const auto match = std::find_if(m_pending.begin(), m_pending.end(), [&](const Pending &pending) {
+            if (!pending.phaseSlip || pending.early == early || pending.atMs > nowMs) return false;
+            return early ? pending.tick <= tick : pending.tick < tick && pending.mediaUs < mediaUs;
+        });
+        if (match != m_pending.end()) {
+            ++entry.pairs;
+            ++entry.phaseSlipPairs;
+            m_pending.erase(match);
+            return;
+        }
+        if (m_pending.size() == 512) {
+            ++loss(m_pending.front().atMs).validated;
+            m_pending.pop_front();
+        }
+        m_pending.push_back({nowMs, mediaUs, tick, early, true});
+        return;
+    }
     if (kind == RecordingSlot::Early || kind == RecordingSlot::Stale) {
         if (context) {
             // A second rejection is another loss, not an ordinary accept in
