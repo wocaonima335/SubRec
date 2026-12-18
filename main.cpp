@@ -879,6 +879,7 @@ void runAutoScenario(QObject *root)
       };
       QTimer::singleShot(100, [poller] { (*poller)(); });
     };
+#if defined(SUBREC_HAS_SUBTITLE)
     const auto checkRecording = [exitWith](bool subtitlesOk) {
       auto &recorder = FFRecorder::getInstance();
       const QFileInfo file(recorder.outputPath() + "/" + recorder.outputFileName());
@@ -887,9 +888,7 @@ void runAutoScenario(QObject *root)
       logAutoTestRecordingResult(result);
       exitWith(result);
     };
-#if defined(SUBREC_HAS_SUBTITLE)
     const auto subtitleHistory = trackAutoTestSubtitles(root, g_subtitleService);
-#endif
     const auto stopAndCheck = [=] {
       QElapsedTimer finishing;
       finishing.start();
@@ -898,7 +897,6 @@ void runAutoScenario(QObject *root)
           [state] { return state() == CaptureSchedulerState::Idle; },
           20000,
           [=] {
-#if defined(SUBREC_HAS_SUBTITLE)
             if (g_subtitleService && subtitleHistory->started) {
               const auto terminal = [] {
                 return !g_subtitleService || autoTestSubtitleTerminal(g_subtitleService->state());
@@ -921,17 +919,21 @@ void runAutoScenario(QObject *root)
               else pollUntil(terminal, int(remaining), checkSubtitles, timeout);
               return;
             }
-#endif
             checkRecording(true);
           },
           [exitWith] { exitWith(AutoTestStopTimeout); });
     };
+#endif
     schedule(200, [] { startRecording(); });
     pollUntil(
         [state] { return state() == CaptureSchedulerState::Running
                        || state() == CaptureSchedulerState::Failed; },
         20000,
+#if defined(SUBREC_HAS_SUBTITLE)
         [state, schedule, stopAndCheck, exitWith, cycles, pauseMs, interval, stopAfterMs] {
+#else
+        [state, schedule, pollUntil, exitWith, cycles, pauseMs, interval, stopAfterMs] {
+#endif
           if (state() != CaptureSchedulerState::Running) {
             qWarning() << "[AutoTest] result=FAIL stage=start";
             exitWith(AutoTestNotRunning);
@@ -956,7 +958,24 @@ void runAutoScenario(QObject *root)
               });
             });
           }
+#if defined(SUBREC_HAS_SUBTITLE)
           schedule(stopAfterMs, stopAndCheck);
+#else
+          schedule(stopAfterMs, [state, pollUntil, exitWith] {
+            stopRecording();
+            pollUntil(
+                [state] { return state() == CaptureSchedulerState::Idle; },
+                20000,
+                [exitWith] {
+                  auto &recorder = FFRecorder::getInstance();
+                  const QFileInfo file(recorder.outputPath() + "/" + recorder.outputFileName());
+                  const auto result = autoTestRecordingResult(file.exists(), file.size(), recorder.captureError().isEmpty());
+                  logAutoTestRecordingResult(result);
+                  exitWith(result);
+                },
+                [exitWith] { exitWith(AutoTestStopTimeout); });
+          });
+#endif
         },
         [exitWith] { exitWith(AutoTestNotRunning); });
 #if defined(SUBREC_HAS_SUBTITLE)
