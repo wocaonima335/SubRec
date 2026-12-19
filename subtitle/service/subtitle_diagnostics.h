@@ -30,6 +30,9 @@ struct ServiceDiagnostics {
     uint64_t streamRevisions = 0;
     uint64_t streamKills = 0;
     std::string streamFallbackReason;           // empty = no fallback; e.g. license / stale / load / fault
+    int64_t received16k = 0, fed16k = 0, backlogSamples48k = 0;
+    uint64_t splices = 0, lagDropEvents = 0, lagDroppedSamples16k = 0, tapEmergencyDrops = 0;
+    double lagSec = 0, rtfEwma = 0;
 };
 // GUI-thread snapshot. sampledUtcMs identifies stale worker observations.
 ServiceDiagnostics serviceDiagnostics(const SubtitleService *service);

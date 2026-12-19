@@ -14,7 +14,7 @@ target_compile_features(subtitle_pipeline_tests PRIVATE cxx_std_17)
 target_include_directories(subtitle_pipeline_tests BEFORE PRIVATE fakes ../.. "${FFMPEG_ROOT}/include")
 target_compile_definitions(subtitle_pipeline_tests PRIVATE SUBREC_HAS_SUBTITLE=1
     ASR_EXE="$<TARGET_FILE:subrec-asr>" FAKEHOST_EXE="$<TARGET_FILE:subrec-asr-fakehost>")
-target_link_libraries(subtitle_pipeline_tests PRIVATE subtitle_audio subtitle_host subtitle_live Qt6::Test Threads::Threads)
+target_link_libraries(subtitle_pipeline_tests PRIVATE subtitle_audio subtitle_host subtitle_live subtitle_service Qt6::Test Threads::Threads)
 foreach(component IN ITEMS avcodec avutil)
     find_library(pipeline_${component} NAMES ${component} PATHS "${FFMPEG_ROOT}/lib" NO_DEFAULT_PATH REQUIRED)
     target_link_libraries(subtitle_pipeline_tests PRIVATE "${pipeline_${component}}")
@@ -25,6 +25,12 @@ foreach(case IN ITEMS cue_timing_splices pause_final_latency hung_host_throughpu
     set_tests_properties(subtitle_pipeline_${case} PROPERTIES TIMEOUT 30 LABELS "subtitle;pipeline;G")
 endforeach()
 set_tests_properties(subtitle_pipeline_hung_host_throughput PROPERTIES TIMEOUT 180 RUN_SERIAL TRUE)
+foreach(case IN ITEMS obs_cue_start_error_le_30ms obs_no_cue_crosses_splice obs_final_within_1s_after_pause
+        obs_encoder_throughput_unaffected_by_slow_backend)
+    add_test(NAME ${case} COMMAND subtitle_pipeline_tests ${case})
+    set_tests_properties(${case} PROPERTIES TIMEOUT 30 LABELS "subtitle;pipeline;obs")
+endforeach()
+set_tests_properties(obs_encoder_throughput_unaffected_by_slow_backend PROPERTIES TIMEOUT 180 RUN_SERIAL TRUE)
 # Registered for PC3 only. CTest's ci label must never include real capture/model work.
 add_test(NAME record_seconds_subtitle_live COMMAND "$<TARGET_FILE:appSubRec>")
 set_tests_properties(record_seconds_subtitle_live PROPERTIES TIMEOUT 90

@@ -12,6 +12,7 @@ set(subrec_subtitle_qt_headers
     subtitle/host/asr_host_client_factory.h
     subtitle/host/subtitle_metatypes.h
     subtitle/service/subtitle_service.h
+    subtitle/service/subtitle_session.h
     subtitle/service/subtitle_job_runner.h
     subtitle/service/refine_scheduler.h
     subtitle/models/model_manager.h)

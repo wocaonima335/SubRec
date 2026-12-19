@@ -7,6 +7,7 @@
 #include "subtitle/service/subtitle_diagnostics.h"
 #include <atomic>
 #include "subtitle/service/subtitle_job_runner.h"
+#include "subtitle/service/subtitle_session.h"
 #include "subtitle/live/recording_health.h"
 #include "subtitle/host/asr_host_client_factory.h"
 #include "subtitle/audio/ingest_worker.h"
@@ -17,6 +18,7 @@
 #include <QDateTime>
 #include <QDebug>
 #include <QDir>
+#include <QEventLoop>
 #include <QFileInfo>
 #include <QProcess>
 #include <QSettings>
@@ -24,6 +26,7 @@
 #include <QTimer>
 #include <QElapsedTimer>
 #include <QVariant>
+#include <algorithm>
 #include <map>
 
 namespace subtitle::detail {
@@ -74,6 +77,12 @@ struct Ingest {
     std::shared_ptr<IngestDiagnostics> diagnostic;
     QElapsedTimer joinElapsed;
 };
+struct ServiceState;
+struct ObsConfig {
+    AsrBackendFactory *factory = nullptr;
+    AsrExecutor executor = AsrExecutor::InProcess;
+    LagPolicy lag;
+};
 // Created and destroyed on the subtitle thread. All disk and ingest joins happen here.
 struct ServiceWorker : QObject {
     ServiceWorker(SubtitleJobRunner *runner) : QObject(runner), runner(runner), timer(this) {
@@ -84,6 +93,14 @@ struct ServiceWorker : QObject {
     SteadyClock clock;
     QTimer timer;
     std::map<JobId, Ingest> ingests;
+    std::map<JobId, SubtitleSession *> sessions;
+    JobId recordingSession = 0;
+    void beginObs(ServiceState *receiver, JobId id, QString video, std::shared_ptr<AudioTap> tap,
+                  EngineRequest request, LiveConfig live, ObsConfig config, bool realtime);
+    void cancel(JobId id) {
+        if (auto it = sessions.find(id); it != sessions.end()) it->second->cancel();
+        else runner->cancelJob(id);
+    }
     void begin(JobId id, QString video, std::shared_ptr<AudioTap> tap, EngineRequest request, LiveConfig live, bool realtime, std::shared_ptr<IngestDiagnostics> diagnostic) {
         Ingest in; in.diagnostic = std::move(diagnostic); in.tap = tap; in.spool = std::make_shared<PcmSpool>();
         auto path = std::filesystem::u8path(video.toUtf8().toStdString()); path.replace_extension(".subtitle.wav");
@@ -94,6 +111,11 @@ struct ServiceWorker : QObject {
         runner->submit(id, video, QString::fromStdString(path.u8string()), request, {}, realtime);
     }
     void poll() {
+        for (auto it = sessions.begin(); it != sessions.end();) {
+            if (!it->second->isStopped()) { ++it; continue; }
+            it->second->deleteLater();
+            it = sessions.erase(it);
+        }
         for (auto it = ingests.begin(); it != ingests.end();) {
             auto &[id, in] = *it;
             in.diagnostic->deliveredSplices.store(in.worker->stats().splices, std::memory_order_relaxed);
@@ -129,6 +151,11 @@ struct ServiceWorker : QObject {
         }
     }
     void end(JobId id, bool finalized) {
+        if (auto it = sessions.find(id); it != sessions.end()) {
+            recordingSession = 0;
+            it->second->endRecording(finalized);
+            return;
+        }
         FinishTrace trace(id, "ServiceWorker end");
         auto it = ingests.find(id); if (it == ingests.end()) return;
         it->second.ended = true; it->second.finalized = finalized;
@@ -139,6 +166,16 @@ struct ServiceWorker : QObject {
     }
     void shutdown(int timeoutMs) {
         QElapsedTimer elapsed; elapsed.start();
+        if (auto it = sessions.find(recordingSession); it != sessions.end()) it->second->cancel();
+        while (!sessions.empty() && elapsed.elapsed() < timeoutMs) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+            QThread::msleep(1);
+        }
+        for (auto &[id, session] : sessions) {
+            session->cancel();
+            delete session;
+        }
+        sessions.clear();
         // An active recording has no successful MP4 finalization yet. Drain it
         // without inventing endRecording(false), so Runner marks it incomplete.
         for (auto &[id, in] : ingests) in.tap->finish();
@@ -176,11 +213,7 @@ struct ServiceState : QObject {
             if (state == 5) available = false;
             emit this->q->changed();
         });
-        connect(runner, &SubtitleJobRunner::jobFinished, this, [this](quint64 id, QString srt) {
-            emit this->q->jobProgress(videos[id], "done", 100);
-            if (id != current) return;
-            lastSrt = srt; state = "done"; progress = 1; lag = 0; pendingConfirmed.clear(); pendingTentative.clear(); emit this->q->changed();
-        });
+        connect(runner, &SubtitleJobRunner::jobFinished, this, &ServiceState::finished);
         connect(runner, &SubtitleJobRunner::jobFailed, this, [this](quint64 id, int code, const QString &) {
             if (id != current) return;
             if (code == int(ErrorCode::JobPoisonSegment)) { error = QStringLiteral("有一段音频识别失败，已跳过"); emit this->q->changed(); return; }
@@ -218,6 +251,43 @@ struct ServiceState : QObject {
             thread.wait(); // teardown only; endRecording/shutdown never wait on the GUI thread
         }
     }
+    void finished(JobId id, QString srt) {
+        emit q->jobProgress(videos[id], "done", 100);
+        if (id != current) return;
+        lastSrt = srt; state = "done"; progress = 1; lag = 0;
+        if (currentObs) reason.clear();
+        pendingConfirmed.clear(); pendingTentative.clear(); emit q->changed();
+    }
+    void obsProgress(JobId id, const QString &name, const ServiceDiagnostics &snapshot) {
+        if (id != current) return;
+        obsDiagnostic = snapshot;
+        q->setProperty("subrecDeliveredSplices", QVariant::fromValue<qulonglong>(snapshot.splices));
+        if (name == "done" || name == "failed" || (!recording && name != "finishing") || state == "idle") return;
+        const double total = snapshot.received16k + snapshot.backlogSamples48k / 3.0;
+        const double fraction = total > 0 ? std::clamp(1.0 - snapshot.lagSec * kAsrSampleRate / total, 0.0, 1.0) : 0;
+        if (state == name && lag == snapshot.lagSec && progress == fraction) return;
+        state = name;
+        lag = snapshot.lagSec;
+        reason = name == "lagging" ? QStringLiteral("识别跟不上，已跳过部分音频") : QString{};
+        progress = fraction;
+        emit q->jobProgress(videos[id], state, int(progress * 100));
+        emit q->changed();
+    }
+    void obsFailed(JobId id, int code, const QString &message) {
+        const auto failure = ErrorCode(code);
+        const bool cancelled = failure == ErrorCode::JobCancelled || failure == ErrorCode::Cancelled;
+        const bool unavailable = failure == ErrorCode::NotSupported || failure == ErrorCode::VadLoadFailed ||
+            failure == ErrorCode::VadUnavailable || (code >= int(ErrorCode::EngineUnknown) && code <= int(ErrorCode::EngineCpuUnsupported));
+        const auto name = cancelled ? "idle" : unavailable ? "unavailable" : "failed";
+        emit q->jobProgress(videos[id], name, id == current ? int(progress * 100) : 0);
+        if (id != current) return;
+        if (!cancelled) qWarning() << "[SubDiag:obs] job=" << id << "code=" << code << message;
+        if (unavailable) available = false;
+        state = name; level = cancelled ? 0 : 4;
+        error = cancelled ? QString{} : QStringLiteral("字幕处理失败（%1）").arg(code);
+        reason = error;
+        pendingConfirmed.clear(); pendingTentative.clear(); emit q->changed();
+    }
     SubtitleService *q;
     std::unique_ptr<DefaultAsrHostClientFactory> factory;
     QThread thread; SubtitleJobRunner *runner = nullptr; ServiceWorker *worker = nullptr;
@@ -226,6 +296,9 @@ struct ServiceState : QObject {
     std::map<JobId, QString> videos;
     std::map<JobId, std::string> serviceStreamReason;
     bool available = false, closing = false, recording = false;
+    bool useObs = true, currentObs = false;
+    ObsConfig obs;
+    ServiceDiagnostics obsDiagnostic;
     QString mode = "off", state = "off", lastSrt, error, video, confirmed, tentative, pendingConfirmed, pendingTentative, reason;
     double progress = 0, lag = 0; int level = 0;
     std::shared_ptr<IngestDiagnostics> diagnostic = std::make_shared<IngestDiagnostics>();
@@ -233,6 +306,46 @@ struct ServiceState : QObject {
     EngineRequest request; LiveConfig live;
     SubtitleService::EngineRequestProvider engineRequestProvider;
 };
+void ServiceWorker::beginObs(ServiceState *receiver, JobId id, QString video, std::shared_ptr<AudioTap> tap,
+                             EngineRequest request, LiveConfig live, ObsConfig config, bool realtime)
+{
+    SubtitleSessionDeps deps;
+    deps.lag = config.lag;
+    Status status;
+    try {
+        deps.backend = config.factory->create(config.executor, &status);
+    } catch (const std::bad_alloc &) {
+        status = Status::error(ErrorCode::OutOfMemory);
+    } catch (...) {
+        status = Status::error(ErrorCode::EngineLoadFailed);
+    }
+    if (!deps.backend) {
+        tap->abort();
+        QMetaObject::invokeMethod(receiver, [receiver, id, status] {
+            receiver->obsFailed(id, int(status.ok() ? ErrorCode::EngineLoadFailed : status.code),
+                                QString::fromStdString(status.message));
+        }, Qt::QueuedConnection);
+        return;
+    }
+    auto *session = new SubtitleSession(id, std::move(deps), this);
+    sessions.emplace(id, session);
+    recordingSession = id;
+    connect(session, &SubtitleSession::stateChanged, session, [session, receiver](JobId job, QString name, double) {
+        QMetaObject::invokeMethod(receiver, [receiver, job, name, snapshot = session->diagnostics()] {
+            receiver->obsProgress(job, name, snapshot);
+        }, Qt::QueuedConnection);
+    });
+    connect(session, &SubtitleSession::finished, receiver, &ServiceState::finished);
+    connect(session, &SubtitleSession::failed, receiver, &ServiceState::obsFailed);
+    if (realtime) {
+        connect(session, &SubtitleSession::currentSplitChanged, receiver, [receiver](JobId job, QString solid, QString draft) {
+            if (job != receiver->current || !receiver->recording) return;
+            receiver->pendingConfirmed = solid;
+            receiver->pendingTentative = draft;
+        });
+    }
+    session->start(video, std::move(tap), std::move(request), {}, live);
+}
 ServiceState *stateOf(const SubtitleService *q) { for (auto c : q->children()) if (auto s = dynamic_cast<ServiceState *>(c)) return s; Q_UNREACHABLE(); }
 }
 SubtitleService::SubtitleService(QObject *parent) : QObject(parent) { new ServiceState(this); reloadSettings(); }
@@ -251,7 +364,13 @@ void SubtitleService::reloadSettings() {
     s->live.agreementN = std::clamp(cfg->value("asr/agreementN", 3).toInt(), 2, 3);
     s->live.confirmGuardMs = std::max(0, cfg->value("asr/confirmGuardMs", 300).toInt());
     s->live.threadsWhileRecording = std::min(s->request.threads, QThread::idealThreadCount() > 4 ? 2 : 1);
-    s->available = QFileInfo::exists(hostPath());
+    const bool injectedHostOnly = !s->obs.factory && (!hook("SUBREC_TEST_ASR_EXE").isEmpty() || !hook("SUBREC_TEST_ASR_FAKE").isEmpty());
+    s->useObs = cfg->value("asr/pipeline", injectedHostOnly ? "legacy" : "obs").toString() != "legacy";
+    s->obs.executor = cfg->value("asr/executor", "inproc").toString() == "child" ? AsrExecutor::ChildProcess : AsrExecutor::InProcess;
+    auto &lag = s->obs.lag;
+    lag.maxLagMs = std::max(0, cfg->value("asr/maxLagMs", LagPolicy{}.maxLagMs).toInt());
+    lag.keepMs = std::clamp(cfg->value("asr/keepMs", LagPolicy{}.keepMs).toInt(), 0, lag.maxLagMs);
+    s->available = s->useObs ? s->obs.factory != nullptr : QFileInfo::exists(hostPath());
     if (!s->recording && s->state != "finishing") s->state = s->mode == "off" ? "off" : s->available ? "idle" : "unavailable";
     auto runner = s->runner; auto live = s->live;
     QMetaObject::invokeMethod(runner, [runner, live] { runner->setLiveConfig(live); }, Qt::QueuedConnection);
@@ -273,6 +392,8 @@ std::shared_ptr<AudioTap> SubtitleService::beginRecording(const std::filesystem:
             }
         }
         auto tap = std::make_shared<AudioTap>(); const auto id = ++s->current;
+        s->currentObs = s->useObs;
+        if (s->currentObs && (s->mode != "live" || request.language != "zh")) request.stream.reset();
         if (request.stream && s->engineRequestProvider
             && !s->engineRequestProvider(QString::fromStdString(request.stream->modelId))) {
             request.stream.reset();
@@ -299,14 +420,21 @@ std::shared_ptr<AudioTap> SubtitleService::beginRecording(const std::filesystem:
             }
         }
         s->video = QString::fromStdString(path.u8string()); s->videos[id] = s->video;
-        s->recording = true; s->state = "live"; s->level = s->mode == "after" ? 3 : 0;
+        s->recording = true; s->state = "live"; s->level = !s->currentObs && s->mode == "after" ? 3 : 0;
         s->diagnostic = std::make_shared<IngestDiagnostics>();
         setProperty("subrecDeliveredSplices", QVariant::fromValue<qulonglong>(0));
         s->progress = s->lag = 0; s->error.clear(); s->lastSrt.clear(); s->reason.clear();
         s->pendingConfirmed.clear(); s->pendingTentative.clear();
         auto w = s->worker; auto video = s->video; auto live = s->live; const bool realtime = s->mode == "live";
-        auto diagnostic = s->diagnostic;
-        QMetaObject::invokeMethod(s->runner, [w, id, video, tap, request, live, realtime, diagnostic] { w->begin(id, video, tap, request, live, realtime, diagnostic); }, Qt::QueuedConnection);
+        if (s->currentObs) {
+            s->obsDiagnostic = {};
+            QMetaObject::invokeMethod(w, [w, s, id, video, tap, request, live, realtime, config = s->obs] {
+                w->beginObs(s, id, video, tap, request, live, config, realtime);
+            }, Qt::QueuedConnection);
+        } else {
+            auto diagnostic = s->diagnostic;
+            QMetaObject::invokeMethod(s->runner, [w, id, video, tap, request, live, realtime, diagnostic] { w->begin(id, video, tap, request, live, realtime, diagnostic); }, Qt::QueuedConnection);
+        }
         emit changed(); return tap;
     } catch (...) { return {}; }
 }
@@ -316,24 +444,34 @@ void SubtitleService::endRecording(bool finalized) noexcept {
         FinishTrace trace(s->current, "SubtitleService endRecording");
         finishLog(s->current, "endRecording request") << "finalized=" << finalized << "recording=" << s->recording << "closing=" << s->closing;
         if (!s->recording || s->closing) return;
-        s->recording = false; s->state = finalized ? "finishing" : "idle";
+        s->recording = false;
+        if (!s->currentObs || s->level != 4) s->state = finalized ? "finishing" : "idle";
+        if (s->currentObs) {
+            s->pendingConfirmed.clear(); s->pendingTentative.clear();
+            if (s->level != 4) s->reason.clear();
+        }
         auto w = s->worker; auto id = s->current;
         QMetaObject::invokeMethod(s->runner, [w, id, finalized] { w->end(id, finalized); }, Qt::QueuedConnection); emit changed();
     } catch (...) {}
 }
 void SubtitleService::onRecorderHealth(const subtitle::RecorderHealth &health) {
-    auto s = stateOf(this); if (s->closing) return;
+    auto s = stateOf(this); if (s->closing || s->currentObs) return;
     auto runner = s->runner;
     QMetaObject::invokeMethod(runner, [runner, health] { runner->onHealthSample(health); }, Qt::QueuedConnection);
 }
 void SubtitleService::onRecorderHealth(const subtitle::RecorderHealth &health, const subtitle::RecordingEvidence &evidence) {
-    auto s = stateOf(this); if (s->closing) return;
+    auto s = stateOf(this); if (s->closing || s->currentObs) return;
     auto runner = s->runner;
     QMetaObject::invokeMethod(runner, [runner, health, evidence] { runner->onHealthSample(health, evidence); }, Qt::QueuedConnection);
 }
 void SubtitleService::setEngineRequestProvider(EngineRequestProvider provider) {
     auto s = stateOf(this); if (s->closing) return;
     s->engineRequestProvider = std::move(provider);
+}
+void SubtitleService::setBackendFactory(subtitle::AsrBackendFactory *factory) {
+    auto s = stateOf(this); if (s->closing) return;
+    s->obs.factory = factory;
+    reloadSettings();
 }
 bool SubtitleService::available() const { return stateOf(this)->available; }
 QString SubtitleService::state() const { return stateOf(this)->state; }
@@ -361,11 +499,16 @@ void SubtitleService::openLastSrtFolder() {
 }
 bool SubtitleService::regenerate(const QString &) { return false; } // M3
 void SubtitleService::cancelRefine() {} // M2
-void SubtitleService::cancelCurrent() { auto s = stateOf(this); if (s->closing) return; auto r = s->runner; auto id = s->current; QMetaObject::invokeMethod(r, [r, id] { r->cancelJob(id); }, Qt::QueuedConnection); }
-void SubtitleService::restoreLive() { auto s = stateOf(this); if (s->closing) return; auto r = s->runner; auto id = s->current; QMetaObject::invokeMethod(r, [r, id] { r->restoreLive(id); }, Qt::QueuedConnection); }
+void SubtitleService::cancelCurrent() {
+    auto s = stateOf(this); if (s->closing) return;
+    if (s->currentObs) s->recording = false;
+    auto w = s->worker; auto id = s->current;
+    QMetaObject::invokeMethod(w, [w, id] { w->cancel(id); }, Qt::QueuedConnection);
+}
+void SubtitleService::restoreLive() { auto s = stateOf(this); if (s->closing || s->currentObs) return; auto r = s->runner; auto id = s->current; QMetaObject::invokeMethod(r, [r, id] { r->restoreLive(id); }, Qt::QueuedConnection); }
 void SubtitleService::shutdown(int timeoutMs) {
     auto s = stateOf(this); if (s->closing) return;
-    if (s->current && s->serviceStreamReason[s->current].empty()) {
+    if (!s->currentObs && s->current && s->serviceStreamReason[s->current].empty()) {
         auto r = detail::runnerStreamFallbackReason(s->runner, s->current);
         if (!r.empty()) s->serviceStreamReason[s->current] = std::move(r);
     }
@@ -377,6 +520,11 @@ void SubtitleService::shutdown(int timeoutMs) {
 subtitle::ServiceDiagnostics subtitle::serviceDiagnostics(const SubtitleService *service)
 {
     const auto s = stateOf(service);
+    if (s->currentObs) {
+        auto result = s->obsDiagnostic;
+        if (auto it = s->serviceStreamReason.find(s->current); it != s->serviceStreamReason.end()) result.streamFallbackReason = it->second;
+        return result;
+    }
     ServiceDiagnostics result;
     result.committed16k = s->diagnostic->committed.load(std::memory_order_relaxed);
     result.written16k = s->diagnostic->written.load(std::memory_order_relaxed);

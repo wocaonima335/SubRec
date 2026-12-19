@@ -925,6 +925,24 @@ signals:
 - 会话状态仅 `Live` / `Finishing` / `Done` / `Failed`，不使用 L0–L4、rec 证据链、宿主重启或毒段。§1.5 D4 的 `lagging` 是服务层短暂提示，
   不是新增会话状态。P3 将 `subtitle_session.h` 登记到 `subtitle/m0_check/CMakeLists.txt` 的 Qt 头列表，其余 runtime 头按纯 C++ 检查。
 
+### 17.5 P3 接入与兼容（2026-12-19）
+
+- `SubtitleService::setBackendFactory(subtitle::AsrBackendFactory *factory)` 借用工厂，不接管所有权。工厂须活到服务析构完成；
+  `create` 在 `"subtitle"` 线程执行，`open` 在 worker 线程执行。主程序注入指向 `{app}/asr` 的 `DefaultAsrBackendFactory`。
+  没有工厂的 OBS 服务不可用；加载 DLL / 模型失败为 `unavailable`、`available=false`、级别 4，不自动回退旧宿主。
+- `asr/mode=off` 不创建任务。显式 `asr/pipeline=legacy` 走 `IngestWorker` + `SubtitleJobRunner`，`obs` 走 `SubtitleSession`，默认 `obs`。
+  唯一兼容例外：未写 `asr/pipeline`、没有注入后端工厂且通过既有测试门控指定了 `SUBREC_TEST_ASR_EXE` 或 `SUBREC_TEST_ASR_FAKE`，
+  视为仅注入旧宿主，走 legacy。每次 `beginRecording` 固定本次路由，重载设置不切换在途任务的 tap 消费者。
+- OBS 的 `asr/executor=inproc|child` 默认 `inproc`（`child` 仍为预留）。`asr/maxLagMs`、`asr/keepMs` 覆盖 `LagPolicy` 初值，
+  保证 `0 <= keepMs <= maxLagMs`。仅 `live` 中文录制按 `asr/streamModelId` 请求草稿；`after` 不显示实时行、不启用草稿，
+  OBS 仍由 worker 消费音频，收尾时定稿。流式结果仅进 `onStream`，`subtitle::AsrResult` 追加注册为 Qt 元类型。
+- 第一个 final 立即写 `.srt.part`，后续变更按 `LiveConfig::partFlushIntervalMs` 合并重写。正常 EOF 与 MP4 成功收尾缺一不可；
+  成功写出 `.srt` 和带 `incomplete=false` 的 `.subrec.json` 后清除 `.part`。录制失败只保留 `.part`，主动取消停止识别。
+- `SubtitleSession::diagnostics()` 与 `isStopped()` 只在会话线程读取。GUI 经 `serviceDiagnostics()` 获取按任务隔离的值快照，
+  OBS 字段为 `received16k`、`fed16k`、`backlogSamples48k`、`splices`、`lagSec`、`rtfEwma`、`lagDropEvents`、
+  `lagDroppedSamples16k`、`tapEmergencyDrops`。每次丢旧另以 `[SubDiag:obs]` 记录 `job`、`begin16k`、`end16k`、`archived`；
+  全部区间交给 `FinalizeContext::dropped`，不计入真实暂停次数。
+
 ---
 
 ## 附录 A：`design-live-v2.md` §10 迁入原文（2026-11-21 v2，第 554–892 行）

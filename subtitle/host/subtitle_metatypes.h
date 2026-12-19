@@ -4,6 +4,7 @@
 // 需要 Qt Core。
 
 #include "subtitle/subtitle_types.h"
+#include "subtitle/runtime/asr_backend.h"
 
 #include <QMetaType>
 
@@ -16,6 +17,7 @@ Q_DECLARE_METATYPE(subtitle::CueConfig)
 Q_DECLARE_METATYPE(subtitle::LiveConfig)
 Q_DECLARE_METATYPE(subtitle::DegradeLevel)
 Q_DECLARE_METATYPE(subtitle::StreamUpdate)      // T14 追加（G2 批准的附带追加，AsrHostClient::streamReady 载荷）
+Q_DECLARE_METATYPE(subtitle::AsrResult)
 
 namespace subtitle {
 
@@ -30,6 +32,7 @@ inline void qRegisterSubtitleMetaTypes()
     qRegisterMetaType<subtitle::LiveConfig>();
     qRegisterMetaType<subtitle::DegradeLevel>();
     qRegisterMetaType<subtitle::StreamUpdate>();   // T14 追加
+    qRegisterMetaType<subtitle::AsrResult>();
 }
 
 } // namespace subtitle

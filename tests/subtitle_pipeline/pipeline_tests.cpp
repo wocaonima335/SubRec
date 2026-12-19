@@ -11,10 +11,14 @@
 #include "subtitle/live/local_agreement.h"
 #include "subtitle/live/sentence_fixer.h"
 #include "subtitle/live/subtitle_merger.h"
+#include "subtitle/service/subtitle_diagnostics.h"
+#include "subtitle/service/subtitle_service.h"
 #include "subtitle/tap/audio_tap.h"
+#include "tests/subtitle_runtime/fake_asr_backend.h"
 
 #include <QtTest>
 #include <QFile>
+#include <QSettings>
 #include <QTemporaryDir>
 #include <QTimer>
 #include <algorithm>
@@ -51,7 +55,7 @@ AVFrame *audioFrame(bool speech)
     return frame;
 }
 struct AudioPipeline {
-    std::shared_ptr<AudioTap> tap = std::make_shared<AudioTap>();
+    std::shared_ptr<AudioTap> tap;
     FFAFrameQueue frames;
     FFAPacketQueue packets;
     RecorderSyncQueue sync;
@@ -63,7 +67,7 @@ struct AudioPipeline {
     AVFrame *speech = audioFrame(true), *silence = audioFrame(false);
     int64_t submitted = 0;
 
-    AudioPipeline()
+    explicit AudioPipeline(std::shared_ptr<AudioTap> input = std::make_shared<AudioTap>()) : tap(std::move(input))
     {
         frames.start(); packets.start(); sync.reset(); encoder.init(&packets);
         worker.init(nullptr, &encoder, &muxer, &frames, &sync);
@@ -198,6 +202,76 @@ struct LivePipeline {
         audio.worker.onPauseChanged(true, av_gettime_relative());
     }
 };
+
+struct SpeechOnsetBackend final : IAsrBackend {
+    FakeAsrBackend fake;
+    Status open(const EngineRequest &request, AsrBackendInfo *info) override { return fake.open(request, info); }
+    Status accept(const float *pcm, size_t count, int64_t first) override { return fake.accept(pcm, count, first); }
+    Status markBoundary(int64_t at) override { return fake.markBoundary(at); }
+    void requestCancel() noexcept override { fake.requestCancel(); }
+    void close() noexcept override { fake.close(); }
+    Status poll(std::vector<AsrResult> &out) override { return collect(out, false); }
+    Status flush(std::vector<AsrResult> &out) override { return collect(out, true); }
+    Status collect(std::vector<AsrResult> &out, bool flush)
+    {
+        std::vector<AsrResult> results;
+        auto status = flush ? fake.flush(results) : fake.poll(results);
+        for (auto &result : results) {
+            if (result.end16k > int64_t(fake.pcm.size())) return Status::error(ErrorCode::InvalidArgument);
+            while (result.begin16k < result.end16k && std::abs(fake.pcm[size_t(result.begin16k)]) < 0.1f)
+                ++result.begin16k;
+            if (result.begin16k < result.end16k) out.push_back(std::move(result));
+        }
+        return status;
+    }
+};
+
+struct ObsPipeline final : AsrBackendFactory {
+    QTemporaryDir dir;
+    std::unique_ptr<IAsrBackend> backend;
+    std::unique_ptr<SubtitleService> service;
+    std::unique_ptr<AudioPipeline> audio;
+
+    explicit ObsPipeline(std::unique_ptr<IAsrBackend> engine = std::make_unique<SpeechOnsetBackend>())
+        : backend(std::move(engine))
+    {
+        QSettings settings(dir.filePath("asr.ini"), QSettings::IniFormat);
+        settings.setValue("asr/mode", "live");
+        settings.setValue("asr/pipeline", "obs");
+        settings.sync();
+        qputenv("SUBREC_TEST_ASR_SETTINGS", settings.fileName().toUtf8());
+        service = std::make_unique<SubtitleService>();
+        service->setBackendFactory(this);
+        auto tap = service->beginRecording(std::filesystem::u8path(dir.filePath("audio.mp4").toStdString()));
+        if (!tap) qFatal("OBS tap unavailable");
+        audio = std::make_unique<AudioPipeline>(std::move(tap));
+    }
+
+    std::unique_ptr<IAsrBackend> create(AsrExecutor, Status *) override { return std::move(backend); }
+
+    std::vector<Cue> cues(bool part = false) const
+    {
+        QFile file(dir.filePath(part ? "audio.srt.part" : "audio.srt"));
+        std::vector<Cue> result;
+        if (!file.open(QIODevice::ReadOnly) || !parseSrt(file.readAll().toStdString(), result)) return {};
+        return result;
+    }
+
+    bool beforePause()
+    {
+        audio->feed(30, false);
+        audio->feed(60, true);
+        return until([this] { return audio->tap->stats().pushed == 90 &&
+            serviceDiagnostics(service.get()).fed16k >= 30710; }, 3000);
+    }
+
+    bool finish()
+    {
+        if (!audio->finish()) return false;
+        service->endRecording(true);
+        return until([this] { return service->state() == "done"; }, 3000);
+    }
+};
 }
 
 class PipelineTests : public QObject {
@@ -270,6 +344,99 @@ private slots:
         QCOMPARE(f.audio.tap->stats().pushed, uint64_t(90));
         QVERIFY(!f.document.cues().empty());
         qInfo() << "[SubtitlePipeline] pause-to-final ms=" << f.finalAfterPauseMs;
+    }
+    void obs_cue_start_error_le_30ms()
+    {
+        ObsPipeline pipeline;
+        pipeline.audio->feed(30, false);
+        pipeline.audio->feed(60, true);
+        QVERIFY(pipeline.finish());
+        const auto result = pipeline.cues();
+        QCOMPARE(result.size(), size_t(1));
+        const auto error = std::abs(result.front().beginMs - 640);
+        qInfo() << "[SubtitlePipeline:obs] start error ms=" << error;
+        QVERIFY(error <= 30);
+        QCOMPARE(result.front().endMs, 1920);
+        QCOMPARE(pipeline.audio->tap->stats().droppedBlocks, uint64_t(0));
+    }
+    void obs_no_cue_crosses_splice()
+    {
+        ObsPipeline pipeline;
+        QVERIFY(pipeline.beforePause());
+        auto &audio = *pipeline.audio;
+        audio.worker.onPauseChanged(true, av_gettime_relative());
+        QVERIFY(until([&] { return !pipeline.cues(true).empty(); }, 1000));
+        audio.feed(12, true);
+        QVERIFY(until([&] { return audio.frames.peekEmpty(); }, 1000));
+        QTest::qWait(30);
+        QCOMPARE(audio.tap->stats().pushed, uint64_t(90));
+        audio.worker.onPauseChanged(false, av_gettime_relative());
+        audio.feed(60, true);
+        QVERIFY(pipeline.finish());
+        const auto result = pipeline.cues();
+        QCOMPARE(result.size(), size_t(2));
+        QCOMPARE(result[0].endMs, 1920);
+        QVERIFY(std::abs(result[1].beginMs - 1920) <= 30);
+        for (const auto &cue : result) {
+            QVERIFY(cue.beginMs < cue.endMs);
+            QVERIFY(cue.endMs <= 1920 || cue.beginMs >= 1920);
+        }
+        QCOMPARE(audio.tap->stats().splices, uint64_t(2));
+        QCOMPARE(pipeline.service->property("subrecDeliveredSplices").toULongLong(), 2ULL);
+        QCOMPARE(audio.tap->stats().droppedBlocks, uint64_t(0));
+    }
+    void obs_final_within_1s_after_pause()
+    {
+        ObsPipeline pipeline;
+        QVERIFY(pipeline.beforePause());
+        QVERIFY(!QFileInfo::exists(pipeline.dir.filePath("audio.srt.part")));
+        QElapsedTimer elapsed;
+        elapsed.start();
+        pipeline.audio->worker.onPauseChanged(true, av_gettime_relative());
+        QVERIFY(until([&] { return !pipeline.cues(true).empty(); }, 1000));
+        const auto latency = elapsed.elapsed();
+        qInfo() << "[SubtitlePipeline:obs] pause-to-final ms=" << latency;
+        QVERIFY(latency <= 1000);
+        QCOMPARE(pipeline.cues(true).front().endMs, 1920);
+        QCOMPARE(pipeline.audio->tap->stats().pushed, uint64_t(90));
+        QVERIFY(pipeline.finish());
+    }
+    void obs_encoder_throughput_unaffected_by_slow_backend()
+    {
+        constexpr int blocks = 60000;
+        std::vector<double> baseline, delayed;
+        for (bool slow : {false, true, true, false, false, true}) {
+            auto backend = std::make_unique<FakeAsrBackend>();
+            auto *probe = backend.get();
+            if (slow) backend->delay = 500ms;
+            ObsPipeline pipeline(std::move(backend));
+            auto &audio = *pipeline.audio;
+            audio.feed(256, false);
+            QVERIFY(until([&] { return audio.tap->stats().pushed == 256 && probe->accepts > 0; }, 3000));
+            const auto before = audio.tap->stats();
+            QElapsedTimer elapsed;
+            elapsed.start();
+            audio.feedAsync(blocks);
+            QVERIFY(until([&] { return audio.feedDone && audio.worker.waitFor(0ms); }, 24000));
+            const double seconds = elapsed.nsecsElapsed() / 1e9;
+            audio.feeder.join();
+            const auto stats = audio.tap->stats();
+            QCOMPARE(stats.pushed - before.pushed + stats.droppedBlocks - before.droppedBlocks, uint64_t(blocks));
+            QCOMPARE(stats.formatRejects, uint64_t(0));
+            QVERIFY(!audio.badPacket);
+            QVERIFY(audio.muxer.writtenPackets() >= uint64_t(blocks));
+            QVERIFY(pipeline.service->lastError().isEmpty());
+            (slow ? delayed : baseline).push_back(blocks / seconds);
+            qInfo() << "[SubtitlePipeline:obs] slow=" << slow << "blocks/s=" << blocks / seconds
+                    << "accepts=" << probe->accepts.load() << "tapDrops=" << stats.droppedBlocks;
+            pipeline.service->cancelCurrent();
+        }
+        std::sort(baseline.begin(), baseline.end());
+        std::sort(delayed.begin(), delayed.end());
+        const double regression = 1.0 - delayed[1] / baseline[1];
+        qInfo() << "[SubtitlePipeline:obs] median baseline=" << baseline[1] << "slow=" << delayed[1]
+                << "regression=" << regression;
+        QVERIFY2(regression < 0.05, "Slow ASR must not reduce median encoder throughput by 5% or more");
     }
     void hung_host_throughput()
     {

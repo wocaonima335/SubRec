@@ -71,6 +71,7 @@ Q_IMPORT_QML_PLUGIN(SubRec_UiPlugin)
 #include "capture/autotest_ui_policy.h"
 #include "capture/autotest_ui_adapter.h"
 #include "subtitle/service/subtitle_service.h"
+#include "subtitle/runtime/asr_backend.h"
 #include "subtitle/models/model_manager.h"
 #include "capture/autotest_subtitle.h"
 #include <QSettings>
@@ -1134,7 +1135,10 @@ int main(int argc, char *argv[])
   init();
 
 #if defined(SUBREC_HAS_SUBTITLE)
+  subtitle::DefaultAsrBackendFactory subtitleBackends(
+      std::filesystem::u8path(QCoreApplication::applicationDirPath().toStdString()) / "asr");
   SubtitleService subtitleService;
+  subtitleService.setBackendFactory(&subtitleBackends);
   ModelManager subtitleModels;
   subtitleService.setEngineRequestProvider([&subtitleModels](const QString &id) {
     return subtitleModels.engineRequestFor(id);

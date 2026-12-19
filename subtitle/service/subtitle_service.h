@@ -25,6 +25,7 @@
 namespace subtitle {
 class AudioTap;
 struct RecordingEvidence;
+class AsrBackendFactory;
 }
 
 class SubtitleService : public QObject, public subtitle::RecordingAudioHook {   // GUI 线程
@@ -85,6 +86,7 @@ public:
 
     // Internal recorder integration, additive to the raw health API.
     void onRecorderHealth(const subtitle::RecorderHealth &, const subtitle::RecordingEvidence &);
+    void setBackendFactory(subtitle::AsrBackendFactory *factory);
 
 signals:
     void changed();

@@ -238,6 +238,9 @@ inline void runSubtitleAutoTest(QObject *owner, SubtitleService *service,
             << "service=" << service->state() << "level=" << service->degradeLevel()
             << "reason=" << service->degradeReason() << "lagSec=" << service->lagSeconds()
             << "committed16k=" << d.committed16k << "written16k=" << d.written16k
+            << "received16k=" << d.received16k << "fed16k=" << d.fed16k << "rtfEwma=" << d.rtfEwma
+            << "lagDropEvents=" << d.lagDropEvents << "lagDroppedSamples16k=" << d.lagDroppedSamples16k
+            << "tapEmergencyDrops=" << d.tapEmergencyDrops << "backlogSamples48k=" << d.backlogSamples48k
             << "sampledUtcMs=" << d.sampledUtcMs << "lastProgressUtcMs=" << d.lastProgressUtcMs
             << "lastError=" << service->lastError();
     };
