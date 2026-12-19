@@ -316,6 +316,16 @@ constexpr Event pc3A4b[]{
     {50, RecordingSlot::Lagged, 151174917, 151108449, 4535, 4533, 1},
 };
 
+struct PauseWindow {
+    int64_t pauseUs, resumeUs;
+};
+
+constexpr PauseWindow pc3A4bPauseWindows[] = {
+    {60008624, 60008792},
+    {112010468, 112010708},
+    {164008860, 164008975},
+};
+
 struct Replay {
     static constexpr int64_t clockOffsetMs = 100000;
     RecordingEvidenceCollector collector;
@@ -326,7 +336,13 @@ struct Replay {
     int64_t tick = 0, us = 0, nextSampleUs = 1000000, firstTransitionUs = -1;
     bool baseline = false, o8 = true;
     double cpu = .4;
+    const PauseWindow *pauseWindows = nullptr;
+    std::size_t nextPause = 0, pauseWindowCount = 0;
     Replay() { collector.reset(1); }
+    void setPauseWindows(const PauseWindow *windows, std::size_t count)
+    {
+        pauseWindows = windows; pauseWindowCount = count;
+    }
     void sample(int64_t atUs) {
         const auto now = clockOffsetMs + atUs / 1000;
         collector.advance(now, frames, drops, true);
@@ -349,7 +365,21 @@ struct Replay {
     }
     void before(int64_t atUs) {
         CHECK(atUs >= us);
-        while (nextSampleUs <= atUs) { sample(nextSampleUs); nextSampleUs += 1000000; }
+        while (true) {
+            const bool pauseDue = nextPause < pauseWindowCount && pauseWindows[nextPause].resumeUs <= atUs;
+            if (nextSampleUs <= atUs && (!pauseDue || nextSampleUs <= pauseWindows[nextPause].pauseUs)) {
+                sample(nextSampleUs); nextSampleUs += 1000000;
+            } else if (pauseDue) {
+                const auto pauseUs = pauseWindows[nextPause].pauseUs;
+                CHECK(pauseUs >= us);
+                const auto now = clockOffsetMs + pauseUs / 1000;
+                collector.advance(now, frames, drops, false);
+                LoadSample s; s.nowMs = now; s.hostCpuCores = cpu;
+                s.health.videoFrames = frames; s.health.videoTickDrops = drops;
+                window.evaluate(s, collector.snapshot(), false);
+                ++nextPause;
+            } else break;
+        }
     }
     void accept(int64_t atUs, int64_t atTick) {
         before(atUs);
@@ -396,6 +426,8 @@ struct Pc3Run {
     const char *name;
     const Event (&events)[50];
     uint64_t immediateLagged;
+    const PauseWindow *pauseWindows = nullptr;
+    std::size_t pauseWindowCount = 0;
 };
 
 void pc3Replay(std::initializer_list<Pc3Run> runs)
@@ -404,6 +436,7 @@ void pc3Replay(std::initializer_list<Pc3Run> runs)
     bool stayedLive = true;
     for (const auto &run : runs) {
         Replay replay; replay.o8 = false; replay.cpu = .25;
+        replay.setPauseWindows(run.pauseWindows, run.pauseWindowCount);
         for (const auto &event : run.events) replay.event(event);
         replay.tail();
         std::cout << run.name << " immediateSingleLagged=" << replay.immediateLagged
@@ -434,7 +467,7 @@ void burstReplay(double cpu)
     r.event(initialO8.front());
     for (const auto &e : burstO8) r.event(e);
     r.tail();
-    CHECK(r.drops == 32 && r.immediateLagged == 1 && r.peakLoss == 31); // startup + 29 large + 1 small + 1 early.
+    CHECK(r.drops == 32 && r.immediateLagged == 0 && r.peakLoss == 31); // startup + 29 large + 1 small + 1 early.
     CHECK(r.peakPairs == 0);
     CHECK((r.firstTransitionUs > 0) == (cpu > .2));
     if (cpu > .2) CHECK(r.firstTransitionUs == 91000000); // First four-slot burst, no sustain delay.
@@ -634,9 +667,10 @@ int main(int argc, char **argv) {
         if (name == "o8_full") fullReplay();
         else if (name == "o8_burst") burstReplay(.4);
         else if (name == "cpu_gate") { burstReplay(.2); burstReplay(.1); burstReplay(0); }
-        else if (name == "pc3_t24_b1") pc3Replay({{"b1-t2-baseline-30m", pc3B1, 9}});
-        else if (name == "pc3_t24_multi") pc3Replay({{"a5-t1-stream-10m", pc3A5, 10}, {"c-zh01", pc3Zh01, 8},
-                                                   {"d2-u2-1core-5m", pc3D2, 7}, {"a4b-u3-pause", pc3A4b, 10}});
+        else if (name == "pc3_t24_b1") pc3Replay({{"b1-t2-baseline-30m", pc3B1, 0}});
+        else if (name == "pc3_t24_multi") pc3Replay({{"a5-t1-stream-10m", pc3A5, 0}, {"c-zh01", pc3Zh01, 0},
+                                                   {"d2-u2-1core-5m", pc3D2, 0},
+                                                   {"a4b-u3-pause", pc3A4b, 0, pc3A4bPauseWindows, 3}});
         else if (name == "lagged_only") laggedOnly();
         else if (name == "bidirectional_pair") bidirectionalPair();
         else if (name == "stale_not_forgiven") staleNotForgiven();

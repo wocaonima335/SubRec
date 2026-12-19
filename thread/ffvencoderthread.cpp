@@ -212,7 +212,9 @@ void FFVEncoderThread::run()
             prevLastTick, prevCaptureUs,
             av_rescale_q(decision.tick, av_inv_q(kRecordFrameRate), AVRational{1, 1000000}),
             av_rescale_q(1, av_inv_q(kRecordFrameRate), AVRational{1, 1000000})};
-        publishHealth(&decision, mediaUs, ticks.counters().staleStamp != staleBefore, &evidenceContext);
+        const TickDecision healthDecision = resumed
+            ? TickDecision{TickDecision::Kind::Accept, decision.tick, 0} : decision;
+        publishHealth(&healthDecision, mediaUs, ticks.counters().staleStamp != staleBefore, &evidenceContext);
 #endif
         if (decision.kind == TickDecision::Kind::SlotCollision || decision.kind == TickDecision::Kind::Lagged) {
             // Diagnostics only (no behaviour change). Rate limit: first 50 events,

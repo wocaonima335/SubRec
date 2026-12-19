@@ -7,10 +7,6 @@
 namespace subtitle {
 namespace {
 constexpr int64_t pairHorizonMs = 500;
-// o8's otherwise ordinary phase cycles include 634 ms and 2100.292 ms gaps
-// between exceptional events. Only a proven filled-slot boundary candidate
-// can wait this long; any intervening loss breaks that cycle.
-constexpr int64_t phaseHorizonMs = 2250;
 // PC3 T24: early stamps were 0–16.4 ms from the slot boundary; median
 // early-to-lagged intervals ranged from 0.22 to 0.96 s across runs.
 constexpr int64_t pairWindowMs = 5000;
@@ -76,9 +72,12 @@ void RecordingEvidenceCollector::observeImpl(int64_t nowMs, int64_t mediaUs,
         } else {
             entry.raw += skipped;
             entry.largestBurst = std::max(entry.largestBurst, skipped);
+            // 60 Hz vsync quantization plus decidePaced's lastCaptureUs update and
+            // next-slot snapping bound a single-slot lagged gap below 3.5P; an
+            // early_slot keeps it <= 3.0P, and PC3 measured at most 2.548P.
             const bool consecutiveSlotGap = skipped == 1 && context->periodUs > 0 &&
                 tick == context->lastTick + 2 && context->lastCaptureUs >= 0 && mediaUs > context->lastCaptureUs &&
-                mediaUs - context->lastCaptureUs <= 2 * context->periodUs + context->periodUs / 16;
+                mediaUs - context->lastCaptureUs <= 3 * context->periodUs + context->periodUs / 16;
             if (!consecutiveSlotGap) {
                 entry.validated += skipped;
                 if (skipped >= 2) {
@@ -106,12 +105,6 @@ void RecordingEvidenceCollector::observeImpl(int64_t nowMs, int64_t mediaUs,
         return;
     }
     if (kind == RecordingSlot::Early || kind == RecordingSlot::Stale) {
-        if (context) {
-            // A second rejection is another loss, not an ordinary accept in
-            // the same phase cycle. Never pair through it.
-            for (const auto &p : m_pending) ++loss(p.atMs).validated;
-            m_pending.clear();
-        }
         ++entry.raw;
         // Bound memory even for a pathological burst of duplicate timestamps.
         // Overflow is charged conservatively, never discarded or cancelled.
@@ -119,15 +112,7 @@ void RecordingEvidenceCollector::observeImpl(int64_t nowMs, int64_t mediaUs,
             ++loss(m_pending.front().atMs).validated;
             m_pending.pop_front();
         }
-        // Some o8 early events arrive nearly one period
-        // after their predecessors. They still sit just before the already
-        // occupied slot boundary (within 1/32 period), so a short delta alone
-        // is not the criterion. Never forgive a stale or backwards-slot stamp.
-        const bool phase = context && kind == RecordingSlot::Early && context->periodUs > 0 &&
-            tick == context->lastTick && context->lastCaptureUs >= 0 && mediaUs > context->lastCaptureUs &&
-            mediaUs - context->lastCaptureUs <= context->periodUs && context->slotUs >= mediaUs &&
-            context->slotUs - mediaUs <= context->periodUs / 32;
-        m_pending.push_back({nowMs, mediaUs, tick, kind == RecordingSlot::Early, phase});
+        m_pending.push_back({nowMs, mediaUs, tick, kind == RecordingSlot::Early, false});
         return;
     }
     entry.raw += skipped;
@@ -135,32 +120,18 @@ void RecordingEvidenceCollector::observeImpl(int64_t nowMs, int64_t mediaUs,
     entry.largestBurst = std::max(entry.largestBurst, skipped);
     if (skipped == 1) {
         const auto match = std::find_if(m_pending.begin(), m_pending.end(), [&](const Pending &p) {
-            const auto horizon = p.phaseSlip ? phaseHorizonMs : pairHorizonMs;
-            const bool consecutiveSlotGap = !p.phaseSlip || (context && context->periodUs > 0 &&
-                tick == context->lastTick + 2 && context->lastCaptureUs >= 0 && mediaUs > context->lastCaptureUs &&
-                mediaUs - context->lastCaptureUs <= 2 * context->periodUs + context->periodUs / 16);
-            return p.early && mediaUs > p.mediaUs && mediaUs - p.mediaUs <= horizon * 1000 &&
-                   tick > p.tick && nowMs >= p.atMs && nowMs - p.atMs <= horizon && consecutiveSlotGap;
+            return !p.phaseSlip && p.early && mediaUs > p.mediaUs &&
+                   mediaUs - p.mediaUs <= pairHorizonMs * 1000 && tick > p.tick &&
+                   nowMs >= p.atMs && nowMs - p.atMs <= pairHorizonMs;
         });
         if (match != m_pending.end()) {
-            // Without source-side phase evidence, preserve the conservative case:
-            // The skipped slot remains one real residual loss. Only the duplicate
-            // charge for its early candidate is removed; no coverage is invented.
-            if (match->phaseSlip) {
-                // For rec attribution, the extra candidate and empty slot form
-                // one bounded capture-clock phase cycle, not ASR starvation.
-                // Raw drops and pair diagnostics remain intact. Dense cycles
-                // are charged back by the window's nominal-rate guard below.
-                --entry.validated;
-                ++entry.phaseSlipPairs;
-            }
             ++entry.pairs;
             m_pending.erase(match);
         }
     }
     // A large gap is never paired. Close any earlier candidates so they cannot
     // later match an unrelated one-slot gap on the far side of this disturbance.
-    if (skipped >= 2 || context) {
+    if (skipped >= 2) {
         for (const auto &p : m_pending) ++loss(p.atMs).validated;
         m_pending.clear();
     }

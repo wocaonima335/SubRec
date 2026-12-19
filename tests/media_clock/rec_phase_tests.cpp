@@ -42,7 +42,7 @@ int main(int argc, char **argv)
             return d;
         };
         if (std::string(argv[1]) == "beat") {
-            int64_t nearestUs = usAt(1), farthestUs = 0;
+            int64_t nearestUs = usAt(1), farthestUs = 0, maxSingleLagGapUs = 0;
             for (int64_t frame = 0; frame <= 30 * 30; ++frame) {
                 const auto cycle = frame / 30, phase = frame % 30;
                 int64_t vsync = frame * 2, jitterUs = 0;
@@ -56,8 +56,21 @@ int main(int argc, char **argv)
                 case 4: vsync -= 2; break;
                 case 6: jitterUs = 1000; break;
                 }
+                if (cycle == 10) {
+                    if (phase == 2) {
+                        --vsync; jitterUs = 100;
+                    } else if (phase == 3) {
+                        vsync += 2; jitterUs = 100;
+                    } else if (phase == 4) {
+                        vsync += 2;
+                    }
+                }
                 const auto captureUs = av_rescale_q(vsync, AVRational{1, 60}, AVRational{1, 1000000}) + jitterUs;
+                const auto previousCaptureUs = scheduler.lastCaptureUs();
                 const auto decision = feed(captureUs);
+                if (decision.kind == TickDecision::Kind::Lagged && decision.skippedTicks == 1 &&
+                    previousCaptureUs != AV_NOPTS_VALUE)
+                    maxSingleLagGapUs = std::max(maxSingleLagGapUs, captureUs - previousCaptureUs);
                 if (decision.kind == TickDecision::Kind::SlotCollision) {
                     const auto distanceUs = usAt(decision.tick) - captureUs;
                     CHECK(distanceUs >= 0 && distanceUs <= usAt(1) / 2);
@@ -73,6 +86,8 @@ int main(int argc, char **argv)
                 }
             }
             CHECK(nearestUs <= 100 && farthestUs >= usAt(1) / 2 - 100);
+            CHECK(maxSingleLagGapUs > 2 * usAt(1) + usAt(1) / 16 &&
+                  maxSingleLagGapUs <= 3 * usAt(1) + usAt(1) / 16);
             CHECK(scheduler.counters().earlySlot == 30 && scheduler.counters().laggedTicks == 30);
             return 0;
         }
