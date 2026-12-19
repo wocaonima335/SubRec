@@ -4,9 +4,9 @@
 #include "ffthread.h"
 
 #include <condition_variable>
-#include <deque>
 #include <mutex>
 #if defined(SUBREC_HAS_SUBTITLE)
+#include <deque>
 #include <memory>
 namespace subtitle { class AudioTap; }
 #endif
@@ -40,8 +40,8 @@ public:
 #if defined(SUBREC_HAS_SUBTITLE)
     // Set before start, clear only after the audio worker has joined.
     void setAudioTap(std::shared_ptr<subtitle::AudioTap> tap);
-#endif
     void requestSpliceAt(int64_t pts48k, bool isPause);
+#endif
     void requestDrainStop();
     void requestAbort();
     void close();

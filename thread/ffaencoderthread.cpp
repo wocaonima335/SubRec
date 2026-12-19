@@ -26,17 +26,14 @@ FFAEncoderThread::FFAEncoderThread() {}
 
 FFAEncoderThread::~FFAEncoderThread() {}
 
+#if defined(SUBREC_HAS_SUBTITLE)
 void FFAEncoderThread::requestSpliceAt(int64_t pts48k, bool isPause)
 {
-#if defined(SUBREC_HAS_SUBTITLE)
     if (!m_audioTap) return;
     std::lock_guard<std::mutex> lock(m_spliceMutex);
     m_spliceRequests.push_back({pts48k, isPause});
-#else
-    (void)pts48k;
-    (void)isPause;
-#endif
 }
+#endif
 
 void FFAEncoderThread::init(FFAFilter *aFilter_,
                             FFAEncoder *aEncoder_,
