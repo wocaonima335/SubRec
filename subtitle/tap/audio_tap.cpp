@@ -16,8 +16,20 @@ extern "C" {
 
 namespace subtitle {
 
+static int64_t capacitySamples(const AudioTap &tap) noexcept;
+
 struct AudioTap::Impl {
     struct Entry { int64_t pts; uint64_t start; int count; bool splice; };
+    struct SingleWriterCursor {
+        uint64_t producer = 0;
+        std::atomic<uint64_t> published{0};
+        operator uint64_t() const noexcept { return producer; }
+        void operator+=(uint64_t count) noexcept
+        {
+            producer += count;
+            published.store(producer, std::memory_order_release);
+        }
+    };
     // Mirrored sample storage makes even a wrapped block contiguous until release.
     // Descriptors are independently bounded: at most 4096 outstanding frames.
     explicit Impl(size_t n) : capacity(n), pcm(2 * n), entries(std::min(n, size_t{4096})) {}
@@ -25,9 +37,11 @@ struct AudioTap::Impl {
     std::vector<float> pcm;
     std::vector<Entry> entries;
     alignas(64) std::atomic<uint64_t> head{0};
-    uint64_t written = 0; // producer only
+    SingleWriterCursor written;
     alignas(64) std::atomic<uint64_t> tail{0}, released{0};
     bool held = false; // consumer only
+    bool spliceAfterDrop = false;
+    std::atomic<uint64_t> droppedOldestSamples{0}, dropOldestEvents{0};
     std::atomic<bool> finished{false}, aborted{false};
     // Separate acknowledgements prevent a delayed consumer clear from erasing a
     // newer mark. Only the producer writes carried, only the consumer writes consumed.
@@ -35,6 +49,9 @@ struct AudioTap::Impl {
     mutable uint64_t observedRequest = 0; // consumer only
     std::atomic<uint64_t> pushed{0}, droppedBlocks{0}, droppedSamples{0};
     std::atomic<uint64_t> formatRejects{0}, maxPushNs{0};
+
+    static const Impl &of(const AudioTap &tap) noexcept { return *tap.m_impl; }
+    friend int64_t capacitySamples(const AudioTap &tap) noexcept { return int64_t(of(tap).capacity); }
 };
 
 static_assert(std::atomic<uint64_t>::is_always_lock_free, "AudioTap requires lock-free counters");
@@ -122,7 +139,8 @@ AudioTap::Pop AudioTap::pop(Block &out) noexcept
     const bool finished = s.finished.load(std::memory_order_acquire);
     if (tail == s.head.load(std::memory_order_acquire)) return finished ? Pop::Eof : Pop::Empty;
     const auto &entry = s.entries[tail % s.entries.size()];
-    out = {entry.pts, entry.count, entry.splice, s.pcm.data() + entry.start % s.capacity};
+    out = {entry.pts, entry.count, entry.splice || s.spliceAfterDrop, s.pcm.data() + entry.start % s.capacity};
+    s.spliceAfterDrop = false;
     s.held = true;
     return Pop::Data;
 }
@@ -151,11 +169,41 @@ void AudioTap::consumeSpliceRequest() noexcept
     s.consumed.store(std::max(request, s.consumed.load(std::memory_order_relaxed)), std::memory_order_release);
     s.observedRequest = 0;
 }
+int64_t AudioTap::backlogSamples() const noexcept
+{
+    const auto &state = *m_impl;
+    const auto released = state.released.load(std::memory_order_acquire);
+    return int64_t(state.written.published.load(std::memory_order_acquire) - released);
+}
+int64_t dropTapOnPressure(AudioTap &tap, int percent, int64_t keepSamples) noexcept
+{
+    if (tap.backlogSamples() * 100 <= capacitySamples(tap) * percent) return 0;
+    return tap.dropOldest(keepSamples);
+}
+int64_t AudioTap::dropOldest(int64_t keepSamples) noexcept
+{
+    auto &state = *m_impl;
+    if (state.held) return 0;
+    const int64_t excess = backlogSamples() - std::max<int64_t>(0, keepSamples);
+    int64_t dropped = 0;
+    Block block{};
+    while (dropped < excess && pop(block) == Pop::Data) {
+        dropped += block.samples;
+        release();
+    }
+    if (dropped) {
+        state.spliceAfterDrop = true;
+        state.droppedOldestSamples.fetch_add(uint64_t(dropped), std::memory_order_relaxed);
+        state.dropOldestEvents.fetch_add(1, std::memory_order_relaxed);
+    }
+    return dropped;
+}
 AudioTap::Stats AudioTap::stats() const noexcept
 {
     const auto &s = *m_impl;
     return {s.pushed.load(std::memory_order_relaxed), s.droppedBlocks.load(std::memory_order_relaxed),
             s.droppedSamples.load(std::memory_order_relaxed), s.formatRejects.load(std::memory_order_relaxed),
-            s.maxPushNs.load(std::memory_order_relaxed), s.requested.load(std::memory_order_relaxed)};
+            s.maxPushNs.load(std::memory_order_relaxed), s.requested.load(std::memory_order_relaxed),
+            s.droppedOldestSamples.load(std::memory_order_relaxed), s.dropOldestEvents.load(std::memory_order_relaxed)};
 }
 } // namespace subtitle

@@ -54,6 +54,7 @@ endif()
 # 纯 C++17 目标
 add_subdirectory(tap)
 add_subdirectory(audio)
+add_subdirectory(runtime)
 add_subdirectory(core)
 add_subdirectory(live)
 add_subdirectory(host)        # subtitle_protocol 总是构建；subtitle_host 仅在有 Qt 时
@@ -64,7 +65,7 @@ endif()
 
 add_library(subtitle_pure INTERFACE)
 target_link_libraries(subtitle_pure INTERFACE
-    subtitle_tap subtitle_audio subtitle_core subtitle_live subtitle_protocol)
+    subtitle_tap subtitle_audio subtitle_runtime subtitle_core subtitle_live subtitle_protocol)
 
 if(SUBREC_SUBTITLE_M0_CHECKS)
     add_subdirectory(m0_check)
@@ -79,6 +80,7 @@ if((SUBREC_SUBTITLE_STANDALONE AND BUILD_TESTING) OR
     enable_testing()
     add_subdirectory("${SUBREC_SUBTITLE_INCLUDE_ROOT}/tests/subtitle_tap" "tests/subtitle_tap")
     add_subdirectory("${SUBREC_SUBTITLE_INCLUDE_ROOT}/tests/subtitle_audio" "tests/subtitle_audio")
+    add_subdirectory("${SUBREC_SUBTITLE_INCLUDE_ROOT}/tests/subtitle_runtime" "tests/subtitle_runtime")
     # Package B: synthetic subtitle core tests.
     add_subdirectory("${SUBREC_SUBTITLE_INCLUDE_ROOT}/tests/subtitle_core" "tests/subtitle_core")
     add_subdirectory("${SUBREC_SUBTITLE_INCLUDE_ROOT}/tests/subtitle_rules" "tests/subtitle_rules")

@@ -62,9 +62,13 @@ public:
     bool spliceRequested() const noexcept;
     void consumeSpliceRequest() noexcept;
 
+    int64_t backlogSamples() const noexcept;
+    int64_t dropOldest(int64_t keepSamples) noexcept;
+
     struct Stats {
         uint64_t pushed = 0, droppedBlocks = 0, droppedSamples = 0, formatRejects = 0, maxPushNs = 0;
         uint64_t splices = 0;   // markSplice 次数
+        uint64_t droppedOldestSamples = 0, dropOldestEvents = 0;
     };
     Stats stats() const noexcept;
 
