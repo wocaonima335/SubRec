@@ -4,6 +4,7 @@
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
+#include <atomic>
 #include <string>
 #ifdef _WIN32
 // Keep this Qt-free header safe after `using namespace std`: windows.h pulls
@@ -91,6 +92,30 @@ inline bool autoTestScenarioActive()
 #else
     return utf8ScenarioHasNonSpace(std::getenv("SUBREC_AUTOTEST_SCENARIO"));
 #endif
+}
+
+inline std::atomic<double> &testAsrHostCpuCoresOverrideStorage()
+{
+    static std::atomic<double> value{-1.0};
+    return value;
+}
+
+inline void setTestAsrHostCpuCoresOverride(double cores)
+{
+    testAsrHostCpuCoresOverrideStorage().store(cores, std::memory_order_release);
+}
+
+inline void clearTestAsrHostCpuCoresOverride()
+{
+    testAsrHostCpuCoresOverrideStorage().store(-1.0, std::memory_order_release);
+}
+
+inline bool readTestAsrHostCpuCoresOverride(double &cores)
+{
+    const double value = testAsrHostCpuCoresOverrideStorage().load(std::memory_order_acquire);
+    if (!(value >= 0.0)) return false;
+    cores = value;
+    return true;
 }
 
 #if defined(SUBREC_STRIP_TEST_HOOKS) && SUBREC_STRIP_TEST_HOOKS

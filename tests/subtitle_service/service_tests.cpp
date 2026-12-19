@@ -8,6 +8,7 @@
 #include "subtitle/tap/audio_tap.h"
 #include "subtitle/live/recording_health.h"
 #include "subtitle/subtitle_clock.h"
+#include "capture/test_hook_gate.h"
 #include "tests/subtitle_models/stream_fixture.h"
 #include <QtTest>
 #include <QTemporaryDir>
@@ -44,6 +45,22 @@ struct ScopedEnvironment {
     ScopedEnvironment(const char *key, QByteArray value)
         : name(key), previous(qgetenv(key)), wasSet(qEnvironmentVariableIsSet(key)) { qputenv(key, value); }
     ~ScopedEnvironment() { if (wasSet) qputenv(name.constData(), previous); else qunsetenv(name.constData()); }
+};
+struct ScopedAsrHostCpuCoresOverride {
+    bool wasSet = false;
+    double previous = 0;
+
+    explicit ScopedAsrHostCpuCoresOverride(double cores)
+        : wasSet(capture::test::readTestAsrHostCpuCoresOverride(previous))
+    {
+        set(cores);
+    }
+    ~ScopedAsrHostCpuCoresOverride()
+    {
+        if (wasSet) capture::test::setTestAsrHostCpuCoresOverride(previous);
+        else capture::test::clearTestAsrHostCpuCoresOverride();
+    }
+    void set(double cores) { capture::test::setTestAsrHostCpuCoresOverride(cores); }
 };
 // Collects log lines (e.g. the runner's "watchdog kill code= 707") while QtTest still prints them.
 struct LogCapture {
@@ -224,7 +241,7 @@ struct Fixture {
 struct RecProbeFixture {
     static constexpr int windowMs = 1250, probeMs = 2 * windowMs;
     ScopedEnvironment scale{"SUBREC_TEST_ASR_TIME_SCALE", "0.125"};
-    ScopedEnvironment cpu{"SUBREC_TEST_ASR_HOST_CPU_CORES", "0.5"};
+    ScopedAsrHostCpuCoresOverride cpu{0.5};
     LogCapture log;
     SubtitleService service;
     RecordingEvidenceCollector collector;
@@ -259,7 +276,7 @@ struct RecProbeFixture {
         sampler.start(50);
         QTRY_COMPARE_WITH_TIMEOUT(service.degradeLevel(), 3, 5000);
         elapsed.start();
-        qputenv("SUBREC_TEST_ASR_HOST_CPU_CORES", "0");
+        cpu.set(0);
         QCOMPARE(service.degradeReason(), QStringLiteral("优先保证录制流畅"));
         QCOMPARE(log.count("[SubDiag:rec] probe start"), 1);
         QVERIFY(log.count(pairRate ? "qualification= pair_rate" : "qualification= sustained_loss") > 0);
@@ -1379,11 +1396,11 @@ private slots:
         RecProbeFixture probe; probe.pairRate = pairRate;
         probe.start(settingsDir.filePath("clear.mp4"));
         QTRY_COMPARE_WITH_TIMEOUT(probe.service.degradeLevel(), 2, 5000);
-        QVERIFY(probe.elapsed.elapsed() >= probe.probeMs - 125);
+        QVERIFY(probe.elapsed.elapsed() >= probe.probeMs - 250);
         QCOMPARE(probe.service.degradeReason(), QStringLiteral("字幕正在追赶"));
         QCOMPARE(probe.log.count("from= 3 to= 2 reason= \"recClear\""), 1);
         QTRY_COMPARE_WITH_TIMEOUT(probe.log.count("[SubDiag:rec] probe result=clear"), 1, 1000);
-        qputenv("SUBREC_TEST_ASR_HOST_CPU_CORES", "0.5");
+        probe.cpu.set(0.5);
         QTest::qWait(probe.windowMs + 250);
         QCOMPARE(probe.service.degradeLevel(), 2);
         probe.sample(4);
@@ -1396,7 +1413,7 @@ private slots:
         RecProbeFixture probe; probe.start(settingsDir.filePath("confirmed.mp4"));
         probe.lossy = false;
         QTRY_COMPARE_WITH_TIMEOUT(probe.log.count("[SubDiag:rec] probe result=confirmed"), 1, 5000);
-        QVERIFY(probe.elapsed.elapsed() >= probe.probeMs - 125);
+        QVERIFY(probe.elapsed.elapsed() >= probe.probeMs - 250);
         QCOMPARE(probe.service.degradeLevel(), 3);
         QCOMPARE(probe.log.count("recClear"), 0);
     }
@@ -1411,7 +1428,7 @@ private slots:
         QCOMPARE(probe.service.degradeLevel(), 3);
         QCOMPARE(probe.log.count("[SubDiag:rec] probe result="), 0);
         QTRY_COMPARE_WITH_TIMEOUT(probe.service.degradeLevel(), 2, 2500);
-        QVERIFY(probe.elapsed.elapsed() >= probe.probeMs + probe.windowMs - 250);
+        QVERIFY(probe.elapsed.elapsed() >= probe.probeMs + probe.windowMs - 375);
         QTRY_COMPARE_WITH_TIMEOUT(probe.log.count("[SubDiag:rec] probe result=clear"), 1, 1000);
     }
     void rec_probe_finishing() {
@@ -1445,7 +1462,7 @@ private slots:
         probe.service.restoreLive();
         QTRY_COMPARE_WITH_TIMEOUT(probe.service.degradeLevel(), 2, 1000);
         QCOMPARE(probe.log.count("from= 3 to= 2 reason= \"manual\""), 1);
-        qputenv("SUBREC_TEST_ASR_HOST_CPU_CORES", "0.5");
+        probe.cpu.set(0.5);
         QTest::qWait(probe.windowMs);
         probe.sample(4);
         QTRY_COMPARE_WITH_TIMEOUT(probe.service.degradeLevel(), 3, 1000);

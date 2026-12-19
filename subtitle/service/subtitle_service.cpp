@@ -23,6 +23,7 @@
 #include <QThread>
 #include <QTimer>
 #include <QElapsedTimer>
+#include <QVariant>
 #include <map>
 
 namespace subtitle::detail {
@@ -62,6 +63,7 @@ QString hostPath() {
 }
 struct IngestDiagnostics {
     std::atomic<qint64> committed{0}, written{0}, sampledUtcMs{0};
+    std::atomic<quint64> deliveredSplices{0};
 };
 struct Ingest {
     std::shared_ptr<AudioTap> tap;
@@ -94,6 +96,7 @@ struct ServiceWorker : QObject {
     void poll() {
         for (auto it = ingests.begin(); it != ingests.end();) {
             auto &[id, in] = *it;
+            in.diagnostic->deliveredSplices.store(in.worker->stats().splices, std::memory_order_relaxed);
             in.diagnostic->committed.store(in.spool->committedSamples(), std::memory_order_relaxed);
             in.diagnostic->written.store(in.spool->writtenSamples(), std::memory_order_relaxed);
             in.diagnostic->sampledUtcMs.store(QDateTime::currentMSecsSinceEpoch(), std::memory_order_relaxed);
@@ -114,6 +117,7 @@ struct ServiceWorker : QObject {
                     << "committed=" << in.spool->committedSamples() << "written=" << in.spool->writtenSamples();
                 in.diagnostic->committed.store(in.spool->committedSamples(), std::memory_order_relaxed);
                 in.diagnostic->written.store(in.spool->writtenSamples(), std::memory_order_relaxed);
+                in.diagnostic->deliveredSplices.store(in.worker->stats().splices, std::memory_order_relaxed);
                 in.diagnostic->sampledUtcMs.store(QDateTime::currentMSecsSinceEpoch(), std::memory_order_relaxed);
                 // publish/finalize happened before the successful join.
                 runner->notifyCommitted(id, in.spool->committedSamples());
@@ -163,6 +167,10 @@ struct ServiceState : QObject {
             const auto name = state == 2 ? "finishing" : state == 3 ? "done" : state == 4 ? "failed" : state == 5 ? "unavailable" : level == 2 ? "lagging" : "live";
             emit this->q->jobProgress(videos[id], name, int(progress * 100));
             if (id != current) return;
+            if (state >= 3) {
+                this->q->setProperty("subrecDeliveredSplices",
+                                    QVariant::fromValue<qulonglong>(this->diagnostic->deliveredSplices.load(std::memory_order_acquire)));
+            }
             this->state = name; this->progress = progress; this->lag = lag;
             if (state == 5) available = false;
             emit this->q->changed();
@@ -292,6 +300,7 @@ std::shared_ptr<AudioTap> SubtitleService::beginRecording(const std::filesystem:
         s->video = QString::fromStdString(path.u8string()); s->videos[id] = s->video;
         s->recording = true; s->state = "live"; s->level = s->mode == "after" ? 3 : 0;
         s->diagnostic = std::make_shared<IngestDiagnostics>();
+        setProperty("subrecDeliveredSplices", QVariant::fromValue<qulonglong>(0));
         s->progress = s->lag = 0; s->error.clear(); s->lastSrt.clear(); s->reason.clear();
         s->pendingConfirmed.clear(); s->pendingTentative.clear();
         auto w = s->worker; auto video = s->video; auto live = s->live; const bool realtime = s->mode == "live";

@@ -121,9 +121,13 @@ inline auto trackAutoTestSubtitles(QObject *owner, SubtitleService *service)
 inline bool autoTestSubtitleOutputCheck(SubtitleService *service, const FFRecorder &recorder,
                                         int expectSplices, QString *why, bool recL3 = false)
 {
+    const auto tapSplices = recorder.captureScheduler().subtitleSplices();
+    const auto deliveredSplices = service ? service->property("subrecDeliveredSplices").toULongLong() : 0;
+    qInfo() << "[AutoTest] subtitle splice counts delivered=" << deliveredSplices
+            << "tapSplices=" << tapSplices;
     return capture::test::autoTestSubtitleOutputCheck(
         {service ? service->state() : QStringLiteral("unavailable"), service ? service->lastSrtPath() : QString{},
-         recorder.captureScheduler().subtitleSplices(), recL3}, expectSplices, why);
+         deliveredSplices, recL3}, expectSplices, why);
 }
 
 inline void runSubtitleAutoTest(QObject *owner, SubtitleService *service,

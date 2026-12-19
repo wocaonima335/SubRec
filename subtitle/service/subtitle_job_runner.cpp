@@ -657,7 +657,10 @@ struct RunnerState : QObject {
 #endif
             // Deterministic health tests use the same gated injection as the
             // existing test clock scale; production keeps the measured CPU.
-            if (const auto value = capture::test::hookEnvironment("SUBREC_TEST_ASR_HOST_CPU_CORES")) {
+            double cpuCoresOverride = 0;
+            if (capture::test::readTestAsrHostCpuCoresOverride(cpuCoresOverride)) {
+                s.hostCpuCores = cpuCoresOverride;
+            } else if (const auto value = capture::test::hookEnvironment("SUBREC_TEST_ASR_HOST_CPU_CORES")) {
                 bool ok = false; const auto cores = QString::fromLatin1(value).toDouble(&ok);
                 if (ok && std::isfinite(cores) && cores >= 0) s.hostCpuCores = cores;
             }
