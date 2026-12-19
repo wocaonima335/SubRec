@@ -1,0 +1,465 @@
+#include "subrec_asr_capi.h"
+
+#include "asr_engine.h"
+#if !SUBREC_ASR_CAPI_FAKE
+#include "engine_sherpa.h"
+#endif
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <deque>
+#include <limits>
+#include <mutex>
+#include <new>
+#include <stdexcept>
+#include <thread>
+#include <type_traits>
+
+namespace {
+using subtitle::kAsrSamplesPerMs;
+constexpr int64_t kVadFrame = 512;
+thread_local char lastError[1024]{};
+std::mutex logMutex;
+subrec_asr_log_fn logCallback = nullptr;
+void *logUser = nullptr;
+#if SUBREC_ASR_CAPI_FAKE
+std::mutex fakeRngMutex;
+#endif
+
+void logMessage(const char *message)
+{
+    subrec_asr_log_fn callback;
+    void *user;
+    {
+        std::lock_guard<std::mutex> lock(logMutex);
+        callback = logCallback;
+        user = logUser;
+    }
+    if (callback) callback(1, message, user);
+}
+
+void copyString(char *dest, size_t capacity, const char *source) noexcept
+{
+    if (!dest || !capacity) return;
+    const auto length = std::min(capacity - 1, std::strlen(source));
+    std::memcpy(dest, source, length);
+    dest[length] = '\0';
+}
+
+subrec_asr_status fail(subrec_asr_status code, const char *message) noexcept
+{
+    copyString(lastError, sizeof(lastError), message);
+    return code;
+}
+
+subrec_asr_status failure(const subtitle::Status &status)
+{
+    const auto code = status.code == subtitle::ErrorCode::EngineUnknown
+        ? SUBREC_ASR_E_ENGINE_LOAD_FAILED : static_cast<subrec_asr_status>(status.code);
+    return fail(code, status.message.c_str());
+}
+
+template<class Operation>
+auto guarded(Operation operation) noexcept -> decltype(operation())
+{
+    using Result = decltype(operation());
+    subrec_asr_status code;
+    try {
+        return operation();
+    } catch (const std::bad_alloc &) {
+        code = fail(SUBREC_ASR_E_OUT_OF_MEMORY, "out of memory");
+    } catch (const std::exception &exception) {
+        code = fail(SUBREC_ASR_E_INTERNAL, exception.what());
+    } catch (...) {
+        code = fail(SUBREC_ASR_E_INTERNAL, "unknown exception");
+    }
+    if constexpr (std::is_same_v<Result, subrec_asr_status>) return code;
+    else return Result();
+}
+
+bool validConfig(const subrec_asr_config &config)
+{
+    constexpr int maxMs = std::numeric_limits<int>::max() / kAsrSamplesPerMs;
+    return config.struct_size >= sizeof(config) && config.model_dir_utf8 && *config.model_dir_utf8 &&
+        config.num_threads >= 0 && std::isfinite(config.vad_threshold) &&
+        config.vad_threshold >= 0 && config.vad_threshold <= 1 &&
+        config.vad_min_speech_ms >= 0 && config.vad_min_speech_ms <= maxMs &&
+        config.vad_min_silence_ms >= 0 && config.vad_min_silence_ms <= maxMs &&
+        config.vad_speech_pad_ms >= 0 && config.vad_max_segment_ms >= 0 &&
+        config.stream_rule1_ms >= 0 && config.stream_rule2_ms >= 0 && config.stream_rule3_ms >= 0;
+}
+
+struct QueuedResult {
+    subtitle::FinalSegment segment;
+    subrec_asr_result_kind kind = SUBREC_ASR_RESULT_FINAL;
+    int64_t utt = 0;
+    bool endpoint = false;
+};
+
+subrec_asr_status copyResult(const QueuedResult &result, subrec_asr_result &out)
+{
+    const auto &segment = result.segment;
+    if (segment.text.size() > UINT32_MAX || segment.words.size() > UINT32_MAX)
+        return fail(SUBREC_ASR_E_INTERNAL, "result exceeds ABI limits");
+    out.text_length = static_cast<uint32_t>(segment.text.size());
+    out.words_count = static_cast<uint32_t>(segment.words.size());
+    out.word_text_length = 0;
+    for (const auto &word : segment.words) {
+        if (word.text.size() > UINT32_MAX - out.word_text_length)
+            return fail(SUBREC_ASR_E_INTERNAL, "word text exceeds ABI limits");
+        out.word_text_length += static_cast<uint32_t>(word.text.size());
+    }
+    if (out.text_capacity < out.text_length || out.words_capacity < out.words_count ||
+        out.word_text_capacity < out.word_text_length)
+        return fail(SUBREC_ASR_E_BUFFER_TOO_SMALL, "result buffer too small");
+
+    out.kind = result.kind;
+    out.begin16k = segment.begin16k;
+    out.end16k = segment.end16k;
+    out.utt = result.utt;
+    out.endpoint = result.endpoint;
+    out.forced_cut = segment.forcedCut;
+    out.decode_ms = segment.decodeMs;
+    copyString(out.language, sizeof(out.language), segment.language.c_str());
+    copyString(out.emotion, sizeof(out.emotion), segment.emotion.c_str());
+    copyString(out.event, sizeof(out.event), segment.event.c_str());
+    if (out.text_length) std::memcpy(out.text, segment.text.data(), out.text_length);
+    uint32_t offset = 0;
+    for (uint32_t index = 0; index < out.words_count; ++index) {
+        const auto &word = segment.words[index];
+        const auto length = static_cast<uint32_t>(word.text.size());
+        out.words[index] = {word.beginMs, word.endMs, offset, length, word.prob};
+        if (length) std::memcpy(out.word_text + offset, word.text.data(), length);
+        offset += length;
+    }
+    return SUBREC_ASR_OK;
+}
+
+class CapiEngine {
+public:
+    subrec_asr_status load(const subrec_asr_config &config)
+    {
+        subtitle::EngineRequest request;
+        request.modelDir = std::filesystem::u8path(config.model_dir_utf8);
+        if (config.language) request.language = config.language;
+        if (config.num_threads) request.threads = config.num_threads;
+        auto &vad = request.vad;
+        if (config.vad_threshold) vad.threshold = config.vad_threshold;
+        if (config.vad_min_speech_ms) vad.minSpeechMs = config.vad_min_speech_ms;
+        if (config.vad_min_silence_ms) vad.minSilenceMs = config.vad_min_silence_ms;
+        vad.speechPadMs = config.vad_speech_pad_ms;
+        if (config.vad_max_segment_ms) vad.maxSegmentMs = config.vad_max_segment_ms;
+        m_maxSegment = int64_t(vad.maxSegmentMs) * kAsrSamplesPerMs;
+        m_history = (int64_t(vad.minSpeechMs) + vad.speechPadMs) * kAsrSamplesPerMs + kVadFrame;
+
+        subtitle::Status status;
+        std::string options;
+#if SUBREC_ASR_CAPI_FAKE
+        request.engineId = "fake";
+        std::error_code error;
+        std::filesystem::directory_iterator modelFiles(request.modelDir, error);
+        if (error) return fail(SUBREC_ASR_E_ENGINE_LOAD_FAILED, "cannot read model directory");
+        if (request.language == "en") options = "lang=en";
+        m_fakeMode = request.language;
+        m_vad = asrhost::createVad(request, &status);
+#else
+        request.engineId = "sherpa-onnx";
+        const auto model = config.vad_model_utf8 ? std::filesystem::u8path(config.vad_model_utf8)
+                                                  : std::filesystem::path{};
+        m_vad = asrhost::createSherpaVad(request, &status, model);
+#endif
+        if (!m_vad) return failure(status);
+        m_engine = asrhost::createEngine(request.engineId, options, &status);
+        if (!m_engine) return failure(status);
+        {
+#if SUBREC_ASR_CAPI_FAKE
+            std::lock_guard<std::mutex> lock(fakeRngMutex);
+#endif
+            status = m_engine->load(request, nullptr);
+        }
+        if (!status.ok()) return failure(status);
+        if (config.stream_model_dir_utf8 && *config.stream_model_dir_utf8) {
+            asrhost::StreamRequest stream;
+            stream.engineId = request.engineId;
+            stream.modelDir = std::filesystem::u8path(config.stream_model_dir_utf8);
+            if (config.stream_kind && *config.stream_kind) stream.kind = config.stream_kind;
+            if (stream.kind != "paraformer" && stream.kind != "zipformer2-ctc" && stream.kind != "transducer")
+                return fail(SUBREC_ASR_E_INVALID_ARGUMENT, "invalid stream kind");
+            if (config.stream_rule1_ms) stream.endpoint.rule1SilenceMs = config.stream_rule1_ms;
+            stream.endpoint.rule2SilenceMs = config.stream_rule2_ms;
+            if (config.stream_rule3_ms) stream.endpoint.rule3MaxMs = config.stream_rule3_ms;
+            m_stream = asrhost::createStreamEngine(stream.engineId, {}, &status);
+            if (!m_stream) return failure(status);
+            status = m_stream->load(stream, nullptr);
+            if (!status.ok()) return failure(status);
+        }
+        logMessage("ASR engine ready");
+        return SUBREC_ASR_OK;
+    }
+
+    subrec_asr_status accept(const float *pcm, size_t count, int64_t first16k)
+    {
+        constexpr int64_t limit = INT64_MAX - int64_t(INT32_MAX) * kAsrSamplesPerMs - kVadFrame;
+        if (!pcm || !count || first16k < m_end || (!m_restart && first16k != m_end) ||
+            first16k > limit || count > uint64_t(limit - first16k) || count > m_pcm.max_size() - m_pcm.size())
+            return fail(SUBREC_ASR_E_INVALID_ARGUMENT, "invalid or discontinuous PCM");
+        if (m_cancelled) return cancelled();
+        if (m_finished) return fail(SUBREC_ASR_E_NOT_READY, "engine already flushed");
+        if (m_restart) {
+            m_vad->reset(first16k);
+            m_base = m_vadThrough = m_decodedThrough = first16k;
+            m_restart = false;
+        }
+        m_pcm.insert(m_pcm.end(), pcm, pcm + count);
+        m_end = first16k + static_cast<int64_t>(count);
+        if (m_stream) {
+            if (m_streamBegin < 0) {
+                m_stream->begin(first16k);
+                m_streamBegin = first16k;
+            }
+            m_stream->accept(pcm, count);
+            draft(false);
+        }
+        return advance(false, false);
+    }
+
+    subrec_asr_status seal(bool boundary, int64_t at16k = 0)
+    {
+        if (boundary && at16k < m_end) return fail(SUBREC_ASR_E_INVALID_ARGUMENT, "boundary before PCM end");
+        if (m_cancelled) return cancelled();
+        if (m_finished) return boundary ? fail(SUBREC_ASR_E_NOT_READY, "engine already flushed") : SUBREC_ASR_OK;
+        if (!m_restart) {
+            if (m_streamBegin >= 0) draft(true);
+            const auto code = advance(true, boundary);
+            if (code != SUBREC_ASR_OK) return code;
+            m_pcm.clear();
+            m_restart = true;
+        }
+        if (boundary) m_end = at16k;
+        else m_finished = true;
+        return SUBREC_ASR_OK;
+    }
+
+    subrec_asr_status poll(subrec_asr_result &out, int32_t &available)
+    {
+        if (m_cancelled) return cancelled();
+        if (m_results.empty()) return SUBREC_ASR_OK;
+        const auto code = copyResult(m_results.front(), out);
+        if (code == SUBREC_ASR_OK) {
+            m_results.pop_front();
+            available = 1;
+        }
+        return code;
+    }
+
+    void requestCancel() noexcept { m_cancelled.store(true); }
+
+private:
+    static subrec_asr_status cancelled() { return fail(SUBREC_ASR_E_CANCELLED, "cancelled"); }
+
+    void draft(bool finish)
+    {
+        if (finish) m_stream->inputFinished();
+        m_stream->decodeAvailable();
+        const bool endpoint = finish || m_stream->endpoint();
+        auto stream = m_stream->result();
+        if (!stream.text.empty()) {
+            QueuedResult result;
+            result.kind = SUBREC_ASR_RESULT_STREAM;
+            result.utt = m_utt;
+            result.endpoint = endpoint;
+            result.segment.begin16k = m_streamBegin;
+            result.segment.end16k = m_end;
+            result.segment.text = std::move(stream.text);
+            result.segment.words = std::move(stream.tokens);
+            m_results.push_back(std::move(result));
+        }
+        if (endpoint) {
+            ++m_utt;
+            m_streamBegin = -1;
+        }
+    }
+
+    subrec_asr_status decode(int64_t begin, int64_t end, bool forced)
+    {
+        if (m_cancelled) return cancelled();
+#if SUBREC_ASR_CAPI_FAKE
+        if (m_fakeMode == "fake:throw") throw std::runtime_error("fake decode exception");
+        if (m_fakeMode == "fake:bad_alloc") throw std::bad_alloc();
+        if (m_fakeMode == "fake:slow") {
+            logMessage("fake decode started");
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (std::chrono::steady_clock::now() < deadline) {
+                if (m_cancelled) return cancelled();
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        }
+#endif
+        QueuedResult result;
+        auto &segment = result.segment;
+        segment.id = m_nextId++;
+        segment.begin16k = begin;
+        segment.end16k = end;
+        segment.forcedCut = forced;
+        subtitle::Status status;
+        {
+#if SUBREC_ASR_CAPI_FAKE
+            std::lock_guard<std::mutex> lock(fakeRngMutex);
+#endif
+            status = m_engine->recognize(m_pcm.data() + (begin - m_base), size_t(end - begin),
+                                         asrhost::RecognizeKind::Final, segment);
+        }
+        if (m_cancelled) return cancelled();
+        if (!status.ok()) return failure(status);
+        m_results.push_back(std::move(result));
+        m_decodedThrough = end;
+        return SUBREC_ASR_OK;
+    }
+
+    subrec_asr_status advance(bool finish, bool forced)
+    {
+        std::vector<std::pair<int64_t, int64_t>> closed;
+        while (m_vadThrough < m_end) {
+            if (m_cancelled) return cancelled();
+            const auto frame = kVadFrame - m_vadThrough % kVadFrame;
+            if (!finish && m_end - m_vadThrough < frame) break;
+            const auto count = std::min(frame, m_end - m_vadThrough);
+            m_vad->feed(m_pcm.data() + (m_vadThrough - m_base), size_t(count), m_vadThrough, closed);
+            m_vadThrough += count;
+        }
+        const auto natural = closed.size();
+        if (finish) m_vad->finish(closed);
+        for (size_t index = 0; index < closed.size(); ++index) {
+            auto [begin, end] = closed[index];
+            begin = std::max({begin, m_base, m_decodedThrough});
+            end = std::min(end, m_end);
+            while (begin < end) {
+                const auto cut = begin + std::min(m_maxSegment, end - begin);
+                const auto code = decode(begin, cut, cut < end || (forced && index >= natural));
+                if (code != SUBREC_ASR_OK) return code;
+                begin = cut;
+            }
+        }
+        if (finish) return SUBREC_ASR_OK;
+        auto keep = m_vadThrough - m_history;
+        if (m_vad->inSpeech()) {
+            keep = std::max({m_vad->openSegmentBegin16k(), m_decodedThrough, m_base});
+            while (m_end - keep >= m_maxSegment) {
+                const auto code = decode(keep, keep + m_maxSegment, true);
+                if (code != SUBREC_ASR_OK) return code;
+                keep += m_maxSegment;
+            }
+        }
+        keep = std::min(m_vadThrough, std::max(keep, m_decodedThrough));
+        if (keep > m_base) {
+            m_pcm.erase(m_pcm.begin(), m_pcm.begin() + (keep - m_base));
+            m_base = keep;
+        }
+        return SUBREC_ASR_OK;
+    }
+
+    std::atomic<bool> m_cancelled{false};
+    std::unique_ptr<asrhost::IVad> m_vad;
+    std::unique_ptr<asrhost::IAsrEngine> m_engine;
+    std::unique_ptr<asrhost::IStreamEngine> m_stream;
+    std::vector<float> m_pcm;
+    std::deque<QueuedResult> m_results;
+    int64_t m_base = 0, m_end = 0, m_vadThrough = 0, m_decodedThrough = 0;
+    int64_t m_maxSegment = 0, m_history = 0, m_nextId = 0;
+    int64_t m_streamBegin = -1, m_utt = 0;
+    bool m_restart = true, m_finished = false;
+#if SUBREC_ASR_CAPI_FAKE
+    std::string m_fakeMode;
+#endif
+};
+}
+
+struct subrec_asr_engine final : CapiEngine {};
+
+extern "C" {
+uint32_t SUBREC_ASR_CALL subrec_asr_get_api_version(void)
+{
+    return guarded([] { return SUBREC_ASR_CAPI_VERSION; });
+}
+
+void SUBREC_ASR_CALL subrec_asr_set_log_callback(subrec_asr_log_fn callback, void *user)
+{
+    guarded([&] {
+        std::lock_guard<std::mutex> lock(logMutex);
+        logCallback = callback;
+        logUser = user;
+    });
+}
+
+subrec_asr_status SUBREC_ASR_CALL subrec_asr_engine_create(const subrec_asr_config *config, subrec_asr_engine **out)
+{
+    return guarded([&]() -> subrec_asr_status {
+        if (out) *out = nullptr;
+        if (!out || !config || !validConfig(*config))
+            return fail(SUBREC_ASR_E_INVALID_ARGUMENT, "invalid engine configuration");
+        auto engine = std::make_unique<subrec_asr_engine>();
+        const auto code = engine->load(*config);
+        if (code == SUBREC_ASR_OK) *out = engine.release();
+        return code;
+    });
+}
+
+void SUBREC_ASR_CALL subrec_asr_engine_destroy(subrec_asr_engine *engine)
+{
+    guarded([&] { delete engine; });
+}
+
+subrec_asr_status SUBREC_ASR_CALL subrec_asr_engine_accept(subrec_asr_engine *engine, const float *pcm16k,
+                                                          size_t count, int64_t first16k)
+{
+    return guarded([&] {
+        if (!engine) return fail(SUBREC_ASR_E_INVALID_ARGUMENT, "null engine");
+        return engine->accept(pcm16k, count, first16k);
+    });
+}
+
+subrec_asr_status SUBREC_ASR_CALL subrec_asr_engine_mark_boundary(subrec_asr_engine *engine, int64_t at16k)
+{
+    return guarded([&] {
+        if (!engine) return fail(SUBREC_ASR_E_INVALID_ARGUMENT, "null engine");
+        return engine->seal(true, at16k);
+    });
+}
+
+subrec_asr_status SUBREC_ASR_CALL subrec_asr_engine_poll(subrec_asr_engine *engine, subrec_asr_result *out,
+                                                        int32_t *has_result)
+{
+    return guarded([&] {
+        if (has_result) *has_result = 0;
+        if (!engine || !out || !has_result || out->struct_size < sizeof(*out) ||
+            (out->text_capacity && !out->text) || (out->words_capacity && !out->words) ||
+            (out->word_text_capacity && !out->word_text))
+            return fail(SUBREC_ASR_E_INVALID_ARGUMENT, "invalid result buffers");
+        return engine->poll(*out, *has_result);
+    });
+}
+
+subrec_asr_status SUBREC_ASR_CALL subrec_asr_engine_flush(subrec_asr_engine *engine)
+{
+    return guarded([&] {
+        if (!engine) return fail(SUBREC_ASR_E_INVALID_ARGUMENT, "null engine");
+        return engine->seal(false);
+    });
+}
+
+void SUBREC_ASR_CALL subrec_asr_engine_request_cancel(subrec_asr_engine *engine)
+{
+    guarded([&] { if (engine) engine->requestCancel(); });
+}
+
+uint32_t SUBREC_ASR_CALL subrec_asr_last_error(char *buf, uint32_t capacity)
+{
+    return guarded([&] {
+        copyString(buf, capacity, lastError);
+        return static_cast<uint32_t>(std::strlen(lastError) + 1);
+    });
+}
+}

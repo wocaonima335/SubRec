@@ -584,8 +584,11 @@ public:
   **不等于** `asr/pipeline=legacy`（后者仍走旧子进程链路）。`InProcessDllBackend` 负责 `EngineRequest` → `subrec_asr_config` 和结果缓冲转换。
 - 除 `requestCancel()` 可从任意线程打断解码外，后端方法只在 `LiveAsrWorker` 线程串行调用。`open` 加载模型，失败码为 301/302/303/305/310；
   `info` 报告 `executor`（`inproc` / `child` / `fake`）、实际后端 `backendUsed`（如 `cpu`）、DLL 版本串 `engineVersion` 与 `capiVersion`。
-- `requestCancel()` 可与 `open` / `accept` / `markBoundary` / `poll` / `flush` 并发，须快速返回、不得抛异常。
-  调用方保证它**不与 `close()` 并发，也不在 `close()` 之后调用**。worker 在同一互斥锁下执行取消或登记开始关闭，登记后不再取消。
+  ABI v1 只导出接口版本号，同进程后端据此填 `engineVersion = "capi/1"`，不推断模型或 sherpa 版本。
+- `requestCancel()` 可与 `open` / `accept` / `markBoundary` / `poll` / `flush` 并发。worker **持有自身互斥锁**时调用它，
+  后端须通过原子标志或其他非阻塞机制请求打断解码并立即返回，不得等待 worker 线程、获取可能被 worker 持有的阻塞锁、
+  回调 sink / `LiveAsrWorker` 或抛出异常。调用方保证它**不与 `close()` 并发，也不在 `close()` 之后调用**。
+  worker 在同一互斥锁下登记开始关闭，登记后不再取消。`InProcessDllBackend` 在句柄发布前记住取消请求，发布后只调用 C ABI 的原子取消入口。
 - `accept` 输入 16 kHz 单声道 float PCM，`first16k` 必须连续；暂停、恢复、丢旧等跳变前先 `markBoundary` 强制封口。
   `accept` 可同步执行 VAD 封口与定稿解码，调用方据此统计 RTF。`poll` 非阻塞，结果**追加**到 `out`；
   `flush` 在录制结束时刷出剩余 final 到 `out`；`close` 幂等，析构时也调用。
@@ -608,6 +611,7 @@ public:
         subrec_asr_last_error_fn lastError = nullptr;
     };
     static AsrEngineLibrary &instance();
+    static AsrEngineLibrary isolated();
     Status load(const std::filesystem::path &dll);
     bool loaded() const noexcept;
     const Api &api() const noexcept;
@@ -615,6 +619,7 @@ public:
 ```
 
 进程内单例，初始 `NotReady`；任意线程可 `load`，只尝试一次（`std::call_once` 语义），成功或失败都缓存，加载后不卸载。
+测试可用 `isolated()` 创建独立的单次加载器，既不重置也不共享单例缓存。未通过符号或版本检查的模块不发布。
 Windows 用 `LoadLibraryExW(path, nullptr, LOAD_WITH_ALTERED_SEARCH_PATH)` 加载 `{app}/asr/subrec_asr_engine.dll`，
 让 `onnxruntime.dll` 等依赖从同目录解析；`GetProcAddress` 解析 §16 全部符号并校验版本。其他平台仅测试用 `dlopen`。
 缺 DLL → `EngineRuntimeMissing(301)`；缺符号或版本不符 → `EngineSymbolMissing(302)`；成功后 `api()` 只读。
@@ -685,7 +690,7 @@ typedef struct subrec_asr_result {
   只追加字段，按大小使用双方已知的前缀。`word` 是结果数组元素，`begin_ms/end_ms` 为绝对毫秒，`text_offset/text_length` 指向 `word_text`，`prob < 0` 表示未提供。
 - `model_dir_utf8` 指向 SenseVoice 目录（`tokens.txt`、`model.int8.onnx`）；`vad_model_utf8` 是 `silero_vad.onnx` 全路径，
   `NULL` 表示 DLL 同目录。`language` 如 `zh` / `auto`；录制中建议 `num_threads=1`，让 ORT 在低优先级调用线程计算。
-- `stream_model_dir_utf8 == NULL` 关闭草稿；`stream_kind` 支持 `paraformer` / `zipformer2-ctc` / `transducer`，
+- `stream_model_dir_utf8` 为 `NULL` 或空串时关闭草稿；`stream_kind` 支持 `paraformer` / `zipformer2-ctc` / `transducer`，
   三条端点规则用毫秒（§3）。结果 `kind` 取 `subrec_asr_result_kind`，其他识别字段语义同 §15.1。
 
 ### 16.2 导出函数与调用约定
@@ -718,10 +723,15 @@ SUBREC_ASR_API uint32_t SUBREC_ASR_CALL subrec_asr_last_error(char *buf, uint32_
    `flush` 结束 VAD 并将剩余 final 入队，再用 `poll` 取出。`request_cancel`、`get_api_version`、`last_error` 可从任意线程调用。
 3. `poll` 非阻塞，一次至多一条。`*has_result = 0` 表示暂无结果，`1` 表示已填充 `out` 并出队。
    `text`、`words`、`word_text` 全部拷入调用方提供的缓冲；不足返回 `SUBREC_ASR_E_BUFFER_TOO_SMALL(9001)`，**结果不出队**，
-   按 `text_length`、`words_count`、`word_text_length` 扩容后重试。
+   按 `text_length`、`words_count`、`word_text_length` 扩容后重试。两种文本长度均为 UTF-8 字节数，不含结尾 0，
+   按长度读取；`words_count` 是元素个数。容量为 0 时对应指针可为 `NULL`。
 4. DLL 侧每个导出均在内部收口 C++ 异常，绝不跨边界抛出。返回状态的入口统一用 `guarded`：`std::bad_alloc` → 105，
    其他 `std::exception` 或未知异常 → 106，并记录线程局部错误（分别为 `out of memory`、`what()`、`unknown exception`）。
    `subrec_asr_last_error` 复制到调用方缓冲，返回所需字节数（含结尾 0），`buf` 可为 `NULL`。
+
+仅 `subrec_asr_engine_fake`：沿用 `SUBREC_ASR_TEST_HOOKS=1` 门控，`model_dir_utf8` 必须是可读取的目录，
+不要求真实模型。可将 `language` 设为 `fake:throw`、`fake:bad_alloc` 或 `fake:slow`，在定稿解码时分别注入
+运行时异常、内存不足或可取消等待；不扩展 ABI，也不启用 legacy 的进程级崩溃钩子。
 
 ## 17. A13：`LiveAsrWorker`、落盘 / 终稿、时间轴与 `SubtitleSession`
 

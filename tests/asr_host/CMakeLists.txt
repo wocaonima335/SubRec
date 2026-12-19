@@ -244,6 +244,18 @@ set_tests_properties(host_stream_fake_rtf_sweep PROPERTIES TIMEOUT 150)
 set_tests_properties(host_stream_diag_jump host_stream_diag_lockstep PROPERTIES TIMEOUT 150)
 set_tests_properties(host_stream_diag_summary_periodic host_stream_diag_summary_killed host_stream_diag_cap PROPERTIES TIMEOUT 150)
 
+add_executable(asr_capi_tests test_main.cpp test_capi.cpp)
+set_target_properties(asr_capi_tests PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+if(WIN32)
+    set_target_properties(asr_capi_tests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "$<TARGET_FILE_DIR:subrec_asr_engine_fake>")
+endif()
+target_link_libraries(asr_capi_tests PRIVATE subrec_asr_engine_fake Threads::Threads)
+foreach(case IN ITEMS capi_buffer_too_small_keeps_result_queued capi_exception_becomes_status
+                      capi_bad_alloc_is_105 capi_cancel_from_other_thread capi_utf8_model_path)
+    add_test(NAME ${case} COMMAND asr_capi_tests ${case})
+    set_tests_properties(${case} PROPERTIES TIMEOUT 15 LABELS "subtitle;asr_host" ENVIRONMENT "SUBREC_ASR_TEST_HOOKS=1")
+endforeach()
+
 # 按 SubRecTests 规则登记（与其他 tests/* 一致，两种进入方式都执行）：未带 device 标签的用例
 # 追加 ci 标签、WIN32 上设置 PATH（编译器 bin，MinGW 运行时 DLL）、把 asr_host_tests 追加到全局
 # SUBREC_TEST_TARGETS（顶层 WIN32 块 add_custom_target(subrec_tests DEPENDS ...) 收集，

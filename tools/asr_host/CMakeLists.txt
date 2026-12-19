@@ -111,6 +111,33 @@ if(WIN32 AND NOT MSVC AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_link_options(subrec-asr-fakehost PRIVATE -municode)
 endif()
 
+function(subrec_add_asr_engine target)
+    add_library(${target} SHARED
+        capi/subrec_asr_capi.h capi/subrec_asr_capi.cpp
+        src/asr_engine.cpp src/stream_engine.cpp
+        src/engine_fake.cpp src/engine_fake_stream.cpp)
+    set_target_properties(${target} PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF
+        CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN YES)
+    if(WIN32)
+        set_target_properties(${target} PROPERTIES PREFIX "")
+    endif()
+    target_include_directories(${target} PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/capi"
+        PRIVATE "${SUBREC_ASR_REPO_ROOT}" "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_compile_definitions(${target} PRIVATE SUBREC_ASR_CAPI_BUILD)
+    target_link_libraries(${target} PRIVATE Threads::Threads)
+endfunction()
+
+subrec_add_asr_engine(subrec_asr_engine_fake)
+target_compile_definitions(subrec_asr_engine_fake PRIVATE SUBREC_ASR_CAPI_FAKE=1)
+
+if(MSVC AND SUBREC_ASR_WITH_SHERPA)
+    subrec_add_asr_engine(subrec_asr_engine)
+    target_sources(subrec_asr_engine PRIVATE src/engine_sherpa.cpp src/engine_sherpa_stream.cpp)
+    target_compile_definitions(subrec_asr_engine PRIVATE SUBREC_ASR_HAS_SHERPA=1 SUBREC_ASR_CAPI_FAKE=0)
+    target_include_directories(subrec_asr_engine PRIVATE "${SHERPA_ONNX_INCLUDE_DIR}")
+    target_link_libraries(subrec_asr_engine PRIVATE "${SHERPA_ONNX_C_API_LIBRARY}")
+endif()
+
 # ---- 测试（tests/asr_host，工作包 C）----
 # 独立构建（cmake -S tools/asr_host）默认开启：build-asr 里直接 ctest；
 # 仓库内构建（顶层 -DSUBREC_BUILD_SUBTITLE=ON 时随 subtitle/ 挂入）默认跟随顶层的测试开关
