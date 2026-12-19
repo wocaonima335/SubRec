@@ -71,7 +71,12 @@ struct WorkerState {
         };
         while (!stop.load(std::memory_order_acquire)) {
             AudioTap::Block block{};
-            const auto result = tap->pop(block);
+            auto result = tap->pop(block);
+            bool idleSplice = false;
+            if (result == AudioTap::Pop::Empty && tap->spliceRequested()) {
+                result = tap->pop(block);
+                idleSplice = result == AudioTap::Pop::Empty;
+            }
             if (result == AudioTap::Pop::Aborted) return;
             if (result == AudioTap::Pop::Eof) {
                 if (writable) {
@@ -115,22 +120,21 @@ struct WorkerState {
                     fail(Status::error(ErrorCode::InvalidArgument, "audio pts overflow"));
                     writable = false;
                 } else expected48k += remaining;
+            } else if (idleSplice && writable && expected48k != 0) {
+                resampler.flush(output);
+                append();
             }
             const auto now = clock.nowMs();
-            if (writable && now - lastPublish >= 100) {
+            if (writable && (idleSplice || now - lastPublish >= 100)) {
                 spool->publish(spool->writtenSamples());
                 lastPublish = now;
             }
+            if (idleSplice) {
+                spool->markSplice16k(expected48k == 0 ? spool->committedSamples() : expected48k / 3);
+                tap->consumeSpliceRequest();
+                ++splices;
+            }
             if (result == AudioTap::Pop::Empty) {
-                if (tap->spliceRequested()) {
-                    if (writable && expected48k != 0) {
-                        resampler.flush(output);
-                        append();
-                    }
-                    spool->markSplice16k(expected48k == 0 ? spool->committedSamples() : expected48k / 3);
-                    tap->consumeSpliceRequest();
-                    ++splices;
-                }
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
         }

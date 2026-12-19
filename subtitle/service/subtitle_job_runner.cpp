@@ -117,6 +117,7 @@ struct Job {
     }
     JobId id; QString video, spool; EngineRequest request; bool live;
     bool paused = false;
+    qint64 pauseAt16k = -1;
     bool finishing = false, writeSrt = true, terminal = false, unavailable = false, restored = false, deferredRetry = false, afterRetry = false;
     bool streamDisabled = false;
     std::string streamFallbackReason;
@@ -786,22 +787,33 @@ void SubtitleJobRunner::submit(quint64 id, QString video, QString spool, EngineR
 void SubtitleJobRunner::notifyCommitted(quint64 id, qint64 n) {
     auto s = state(this);
     if (auto j = s->find(id); j && !j->terminal) {
-        const bool resumed = j->paused && n > j->committed;
+        const bool resumed = j->paused && n > j->committed && n > j->pauseAt16k + 1;
         j->committed = std::max(j->committed, n);
         if (resumed) {
             j->paused = false;
+            j->pauseAt16k = -1;
             if (j == s->active) s->resetStreamOrigin(*j);
         }
         if (j == s->active && s->opened) s->host->append(id, j->committed);
     }
 }
-void SubtitleJobRunner::notifySplice(quint64 id, qint64 n) { auto s = state(this); if (auto j = s->find(id); j && !j->terminal) { j->paused = true; j->merger.onSplice(n); s->display(*j, true); if (j == s->active && s->opened) s->host->splice(id, n); } }
+void SubtitleJobRunner::notifySplice(quint64 id, qint64 n) {
+    auto s = state(this);
+    if (auto j = s->find(id); j && !j->terminal) {
+        j->paused = true;
+        j->pauseAt16k = n;
+        j->merger.onSplice(n);
+        s->display(*j, true);
+        if (j == s->active && s->opened) s->host->splice(id, n);
+    }
+}
 void SubtitleJobRunner::finishJob(quint64 id, qint64 total, bool writeSrt) {
     FinishTrace trace(id, "finishJob");
     auto s = state(this); auto j = s->find(id); if (!j || j->terminal) return;
     finishLog(id, "finishing set") << "total16k=" << total << "writeSrt=" << writeSrt;
     j->recProbe = false;
-    j->paused = false; j->finishing = true; j->writeSrt = writeSrt; j->total = std::max<qint64>(0, total); j->committed = j->total; s->report(*j);
+    j->paused = false; j->pauseAt16k = -1;
+    j->finishing = true; j->writeSrt = writeSrt; j->total = std::max<qint64>(0, total); j->committed = j->total; s->report(*j);
     if (!writeSrt) { if (j == s->active) s->complete(*j); else { j->terminal = true; j->merger.flushPart(srtPartPath(j->srt), {}); emit jobFailed(id, int(ErrorCode::JobCancelled), "Recording was not finalized"); } return; }
     if (j != s->active) return;
     if (j->deferredRetry) { j->afterRetry = true; j->watchdog.resetForJob(); s->launch(); }

@@ -216,6 +216,7 @@ void worker_publish_splice()
     tap->markSplice(); // Pause with no further audio, nonzero commit.
     eventually([&] { return worker.stats().splices == 1; });
     CHECK(spool->takeSplice() == 160);
+    CHECK(spool->committedSamples() == 160);
     // Start a second worker only after the first has stopped to queue a marked
     // resume block without an idle consumer consuming its mark first.
     worker.requestStop(); CHECK(worker.join(1s));

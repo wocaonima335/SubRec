@@ -100,8 +100,9 @@ struct ServiceWorker : QObject {
             in.diagnostic->committed.store(in.spool->committedSamples(), std::memory_order_relaxed);
             in.diagnostic->written.store(in.spool->writtenSamples(), std::memory_order_relaxed);
             in.diagnostic->sampledUtcMs.store(QDateTime::currentMSecsSinceEpoch(), std::memory_order_relaxed);
+            const auto splice = in.spool->takeSplice();
             runner->notifyCommitted(id, in.spool->committedSamples());
-            const auto splice = in.spool->takeSplice(); if (splice >= 0) runner->notifySplice(id, splice);
+            if (splice >= 0) runner->notifySplice(id, splice);
             auto error = in.worker->lastError();
             if (!error.ok() && !in.reportedError) {
                 in.reportedError = true; runner->cancelJob(id);

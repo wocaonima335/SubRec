@@ -135,7 +135,7 @@ struct MixedAudio {
             for (int channel = 0; channel < 2; ++channel) {
                 auto *samples = reinterpret_cast<float *>(frame->data[channel]);
                 for (int sample = 0; sample < frame->nb_samples; ++sample)
-                    samples[sample] = float(0.5 * std::sin(6.283185307179586 * sample / 48));
+                    samples[sample] = sample % 48 < 24 ? 0.65f : -0.65f;
             }
             input.enqueue(frame);
             av_frame_free(&frame);
@@ -253,9 +253,16 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(!loaded.empty(), 3000);
         host.open(1, wav, 0, 0, true);
         std::vector<int64_t> splices;
+        int64_t committedAtPause = -1;
         auto forward = [&] {
-            host.append(1, spool->committedSamples());
             const auto splice = spool->takeSplice();
+            const auto committed = spool->committedSamples();
+            if (splice >= 0 && splices.size() % 2 == 0) {
+                committedAtPause = committed;
+                qInfo() << "[SubtitlePipeline] pause splice=" << splice << "committed=" << committedAtPause;
+                QVERIFY(committedAtPause >= splice);
+            }
+            host.append(1, committed);
             if (splice < 0) return;
             splices.push_back(splice);
             merger.onSplice(splice);
@@ -284,7 +291,6 @@ private slots:
                 audio.feed(pauseDurationMs);
                 if (pauseDurationMs >= 200) {
                     QTRY_VERIFY_WITH_TIMEOUT(splices.size() > pauseSpliceCount, 2000);
-                    const auto committedAtPause = spool->committedSamples();
                     QTest::qWait(150);
                     QCOMPARE(spool->committedSamples(), committedAtPause);
                     QCOMPARE(scheduler.state(), CaptureSchedulerState::Paused);
@@ -328,6 +334,7 @@ private slots:
         QVERIFY(!done.empty());
         host.stop(500);
         const auto &cues = document.cues();
+        QVERIFY(cues.size() >= 3);
         for (const auto &cue : cues) {
             QVERIFY(cue.beginMs < cue.endMs);
             for (const auto splice : splices) {

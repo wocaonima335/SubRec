@@ -554,6 +554,31 @@ private slots:
         QCOMPARE(f.splits.last()[1].toString(), QString("hello")); QCOMPARE(f.splits.last()[2].toString(), QString(" world"));
         f.runner.onPauseSplice(1); QCOMPARE(f.splits.last()[1].toString(), QString{}); QCOMPARE(f.splits.last()[2].toString(), QString{});
     }
+    void pause_splice_late_commit() {
+        Fixture fixture(1, 32000);
+        QSignalSpy lines(&fixture.runner, &SubtitleJobRunner::currentLineChanged);
+        constexpr qint64 splice = 16000;
+        fixture.submitLive(100);
+        fixture.runner.notifyCommitted(1, splice - 320);
+        QTRY_VERIFY(!lines.isEmpty());
+        QVERIFY(!lines.last()[1].toString().isEmpty());
+
+        fixture.runner.notifySplice(1, splice);
+        QVERIFY(lines.last()[1].toString().isEmpty());
+        lines.clear();
+        fixture.runner.notifyCommitted(1, splice);
+        fixture.runner.notifyCommitted(1, splice + 1);
+        QTRY_COMPARE(fixture.cues(fixture.srt + ".part"), 1);
+        QCOMPARE(fixture.factory.lastBusy.front().second, splice);
+        QTest::qWait(100);
+        QVERIFY(lines.isEmpty());
+
+        fixture.runner.notifyCommitted(1, splice + 2);
+        QTRY_VERIFY(!lines.isEmpty());
+        QVERIFY(!lines.last()[1].toString().isEmpty());
+        fixture.finish();
+        QTRY_COMPARE(fixture.finished.size(), 1);
+    }
     void stream_stub_forwarding() {
         // Runner forwards active-job stream messages to SubtitleMerger::onStream and records A9 counters;
         // fault disables streaming and ignores subsequent stream updates.

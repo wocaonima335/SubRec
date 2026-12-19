@@ -10,7 +10,7 @@ if(SUBREC_TAP_HAS_FFMPEG)
 endif()
 add_dependencies(subtitle_d_service_tests subrec-asr subrec-asr-fakehost)
 set(cases realtime_finalize rtf_l1 rtf_l2 crash_recovery hang_recovery poison_segment poison_final_interval poison_partial_segment partial_drop_stall_no_timeout partial_hang_timeout splice_final_hang_timeout oom_l1_l3
-    illegal_instruction protocol_exit_191 end_false shutdown_incomplete current_split live_config restore_live
+    illegal_instruction protocol_exit_191 end_false shutdown_incomplete current_split pause_splice_late_commit live_config restore_live
     fifo_preemption service_end_false service_shutdown service_throttle)
 list(APPEND cases service_health_l3 service_engine_request_provider)
 list(APPEND cases rec_startup_baseline)
