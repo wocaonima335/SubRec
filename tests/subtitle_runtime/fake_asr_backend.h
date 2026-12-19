@@ -5,6 +5,8 @@
 
 #include <atomic>
 #include <chrono>
+#include <future>
+#include <stdexcept>
 #include <thread>
 #include <utility>
 
@@ -23,6 +25,8 @@ public:
     std::chrono::milliseconds delay{0};
     std::atomic<bool> hold{false}, cancelled{false};
     std::atomic<int> accepts{0};
+    bool throwOnAccept = false, holdClose = false, contiguous = true;
+    std::promise<void> closeStarted, resumeClose;
     int opens = 0, closes = 0, polls = 0, flushes = 0;
     std::vector<Feed> feeds;
     std::vector<Boundary> boundaries;
@@ -50,8 +54,12 @@ public:
         while (!cancelled && (hold || std::chrono::steady_clock::now() < resume))
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         if (cancelled) return Status::error(ErrorCode::Cancelled);
+        if (throwOnAccept) throw std::runtime_error("accept");
         if (!acceptStatus.ok()) return acceptStatus;
-        if (first16k != m_end16k || !count) return Status::error(ErrorCode::InvalidArgument);
+        if (first16k != m_end16k || !count) {
+            contiguous = false;
+            return Status::error(ErrorCode::InvalidArgument);
+        }
         if (clock) clock->advance(int64_t(rtf * double(count) / kAsrSamplesPerMs));
         feeds.push_back({first16k, count});
         pcm.insert(pcm.end(), samples, samples + count);
@@ -103,6 +111,10 @@ public:
     {
         if (!m_open) return;
         checkThread();
+        if (holdClose) {
+            closeStarted.set_value();
+            serialized &= resumeClose.get_future().wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+        }
         m_open = false;
         ++closes;
     }

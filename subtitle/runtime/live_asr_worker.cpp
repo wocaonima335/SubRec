@@ -24,8 +24,6 @@
 
 namespace subtitle {
 
-int64_t dropTapOnPressure(AudioTap &tap, int percent, int64_t keepSamples) noexcept;
-
 namespace {
 template<class Operation>
 Status callSafely(Operation operation) noexcept
@@ -56,7 +54,7 @@ struct LiveAsrWorker::Impl {
     std::atomic<bool> m_stop{false};
     std::mutex m_mutex;
     std::condition_variable m_wake;
-    bool m_started = false, m_done = false;
+    bool m_started = false, m_closing = false, m_done = false;
     LiveAsrStats m_snapshot;
 
     struct Chunk {
@@ -64,13 +62,16 @@ struct LiveAsrWorker::Impl {
         std::vector<float> pcm;
     };
     std::deque<Chunk> m_queue;
-    size_t m_offset = 0, m_nextBoundary = 0;
+    std::deque<int64_t> m_pendingBoundaries;
+    size_t m_offset = 0;
     int64_t m_queued16k = 0, m_expected48k = 0;
+    int64_t m_lastFedEnd16k = 0, m_lastBoundary16k = -1;
+    bool m_ignoreDropSplice = false;
     MonoResampler16k m_resampler;
     std::vector<float> m_output;
     static constexpr std::array<float, 4096> silence{};
     LiveAsrStats m_stats;
-    bool m_failed = false;
+    bool m_failed = false, m_finished = false;
 
     void publish()
     {
@@ -100,8 +101,21 @@ struct LiveAsrWorker::Impl {
 
     void markBoundary(int64_t at16k)
     {
+        if (m_stop || m_lastBoundary16k == at16k) return;
+        m_deps.sink->onBoundary(at16k);
         if (m_failed || m_stop) return;
-        if (check(callSafely([&] { return m_deps.backend->markBoundary(at16k); }))) collect(false);
+        if (!check(callSafely([&] { return m_deps.backend->markBoundary(at16k); }))) return;
+        m_lastBoundary16k = at16k;
+        collect(false);
+    }
+
+    void deliverBoundaries(int64_t through16k)
+    {
+        while (!m_stop && !m_pendingBoundaries.empty() && m_pendingBoundaries.front() <= through16k) {
+            const auto at16k = m_pendingBoundaries.front();
+            m_pendingBoundaries.pop_front();
+            markBoundary(at16k);
+        }
     }
 
     int64_t first16k() const
@@ -109,19 +123,22 @@ struct LiveAsrWorker::Impl {
         return m_queue.empty() ? m_stats.received16k : m_queue.front().first16k + int64_t(m_offset);
     }
 
-    void consume(int64_t count)
+    int64_t consumeContiguous(int64_t count)
     {
-        m_queued16k -= count;
-        while (count > 0) {
-            const size_t available = m_queue.front().pcm.size() - m_offset;
-            if (count < int64_t(available)) {
-                m_offset += size_t(count);
-                return;
+        int64_t end = first16k();
+        while (count > 0 && first16k() == end) {
+            const auto size = m_queue.front().pcm.size();
+            const auto take = std::min(count, int64_t(size - m_offset));
+            m_queued16k -= take;
+            count -= take;
+            end += take;
+            m_offset += size_t(take);
+            if (m_offset == size) {
+                m_queue.pop_front();
+                m_offset = 0;
             }
-            count -= int64_t(available);
-            m_queue.pop_front();
-            m_offset = 0;
         }
+        return end;
     }
 
     void append(const float *pcm, size_t count, bool recognize = true)
@@ -169,27 +186,72 @@ struct LiveAsrWorker::Impl {
     void splice(int64_t tap48k)
     {
         flushResampler(false);
+        const auto &boundaries = m_deps.timeline->boundaries16k();
+        const auto previous = boundaries.size();
         m_deps.timeline->onSplice(tap48k);
+        if (boundaries.size() > previous) m_pendingBoundaries.push_back(boundaries.back());
         m_deps.archive->markBoundary(m_deps.timeline->toOutput16k(tap48k));
         ++m_stats.splices;
+    }
+
+    void reportDrop(DroppedRange range)
+    {
+        if (range.archived) {
+            ++m_stats.lagDropEvents;
+            m_stats.lagDroppedSamples16k += uint64_t(range.end16k - range.begin16k);
+        } else {
+            ++m_stats.tapEmergencyDrops;
+        }
+        m_deps.sink->onDropped(range);
+    }
+
+    void skipSilence(int64_t samples48k, bool archived)
+    {
+        const int64_t begin = tapToAsrSamples(m_expected48k);
+        const int64_t end = tapToAsrSamples(m_expected48k + samples48k);
+        constexpr int64_t delay = MonoResampler16k::groupDelay48k();
+        const bool keepFilter = archived && int64_t(m_deps.lag.maxLagMs) * 48 >= delay;
+        if (keepFilter) samples48k = end * 3 + delay - m_expected48k;
+        m_output.clear();
+        if (archived) {
+            const auto pureSilence16k = std::max<int64_t>(0, (samples48k - 2 * delay) / 3);
+            const auto filterWindow = size_t(samples48k - 3 * pureSilence16k);
+            m_resampler.process(silence.data(), filterWindow, m_output);
+        }
+        if (!keepFilter) m_resampler.flush(m_output);
+        m_expected48k += samples48k;
+        const size_t pending = std::min(m_output.size(), size_t(begin - m_stats.received16k));
+        append(m_output.data(), pending);
+        if (archived && pending < m_output.size())
+            append(m_output.data() + pending, std::min(m_output.size() - pending, size_t(end - begin)), false);
+        while (!m_stop && m_stats.received16k < end && m_deps.archive->enabled())
+            append(silence.data(), size_t(std::min<int64_t>(end - m_stats.received16k, silence.size())), false);
+        if (m_stop) return;
+        m_stats.received16k = end;
+        if (!keepFilter) {
+            m_output.clear();
+            m_resampler.process(silence.data(), size_t(m_expected48k % 3), m_output);
+        }
+        if (!m_failed && (end > begin || !archived)) {
+            m_pendingBoundaries.push_back(end);
+            reportDrop({begin, end, archived});
+        }
     }
 
     void emergencyDrop()
     {
         const auto &lag = m_deps.lag;
-        const int64_t dropped = dropTapOnPressure(*m_deps.tap, lag.tapEmergencyPercent, int64_t(lag.keepMs) * 48);
+        const int64_t capacity48k = int64_t(m_deps.tapCapacityMs) * 48;
+        if (!lag.tapEmergencyPercent || m_deps.tap->backlogSamples() * 100 <= capacity48k * lag.tapEmergencyPercent)
+            return;
+        const int64_t dropped = m_deps.tap->dropOldest(int64_t(lag.keepMs) * 48);
         if (!dropped) return;
-        ++m_stats.tapEmergencyDrops;
-        flushResampler(false);
-        const int64_t begin = m_stats.received16k;
-        m_expected48k += dropped;
-        const int64_t end = tapToAsrSamples(m_expected48k);
-        while (!m_stop && m_stats.received16k < end)
-            append(silence.data(), size_t(std::min<int64_t>(end - m_stats.received16k, silence.size())), false);
-        m_resampler.reset();
-        m_output.clear();
-        m_resampler.process(silence.data(), size_t(m_expected48k % 3), m_output);
-        if (!m_stop && end > begin) m_deps.sink->onDropped({begin, end});
+        m_ignoreDropSplice = true;
+        if (dropped > std::numeric_limits<int64_t>::max() - m_expected48k) {
+            check(Status::error(ErrorCode::InvalidArgument, "audio pts overflow"));
+            return;
+        }
+        skipSilence(dropped, false);
     }
 
     void ingest(const AudioTap::Block &block)
@@ -199,19 +261,23 @@ struct LiveAsrWorker::Impl {
             ~Release() { tap.release(); }
         } release{*m_deps.tap};
         ++m_stats.blocks;
+        const bool dropSplice = std::exchange(m_ignoreDropSplice, false);
         if (block.pts48k > std::numeric_limits<int64_t>::max() - block.samples) {
             check(Status::error(ErrorCode::InvalidArgument, "audio pts overflow"));
             return;
         }
         if (block.pts48k > m_expected48k) {
-            m_stats.gapSamples += uint64_t(block.pts48k - m_expected48k);
+            const int64_t gap = block.pts48k - m_expected48k;
+            m_stats.gapSamples += uint64_t(gap);
+            const int64_t limit = int64_t(m_deps.lag.maxLagMs) * 48;
+            if (gap > limit) skipSilence(gap - limit, true);
             while (!m_stop && block.pts48k > m_expected48k) {
                 const auto count = std::min<int64_t>(block.pts48k - m_expected48k, silence.size());
                 resample(silence.data(), size_t(count));
             }
         }
         if (m_stop) return;
-        if (block.splice) splice(block.pts48k);
+        if (block.splice && !dropSplice) splice(block.pts48k);
         const auto skip = std::min<uint64_t>(uint64_t(m_expected48k) - uint64_t(block.pts48k), block.samples);
         resample(block.mono + skip, size_t(block.samples - skip));
     }
@@ -235,42 +301,40 @@ struct LiveAsrWorker::Impl {
         return AudioTap::Pop::Aborted;
     }
 
-    void prepareFeed()
+    void prepareFeed(bool eof)
     {
         const auto &lag = m_deps.lag;
-        const bool overloaded = m_queued16k > int64_t(lag.maxLagMs) * kAsrSamplesPerMs;
-        if (overloaded) {
-            const int64_t begin = first16k();
-            const int64_t dropped = m_queued16k - int64_t(lag.keepMs) * kAsrSamplesPerMs;
-            consume(dropped);
-            ++m_stats.lagDropEvents;
-            m_stats.lagDroppedSamples16k += uint64_t(dropped);
-            m_deps.sink->onDropped({begin, first16k()});
+        if (!eof && m_queued16k > int64_t(lag.maxLagMs) * kAsrSamplesPerMs) {
+            int64_t remaining = m_queued16k - int64_t(lag.keepMs) * kAsrSamplesPerMs;
+            while (remaining > 0 && !m_failed && !m_stop) {
+                const int64_t begin = first16k();
+                const int64_t end = consumeContiguous(remaining);
+                remaining -= end - begin;
+                reportDrop({begin, end});
+                deliverBoundaries(end);
+                markBoundary(end);
+            }
         }
         publish();
-        const auto &boundaries = m_deps.timeline->boundaries16k();
-        while (!m_stop && m_nextBoundary < boundaries.size() && boundaries[m_nextBoundary] <= first16k()) {
-            const int64_t at16k = boundaries[m_nextBoundary++];
-            m_deps.sink->onBoundary(at16k);
-            markBoundary(at16k);
-        }
-        if (overloaded && (!m_nextBoundary || boundaries[m_nextBoundary - 1] != first16k()))
-            markBoundary(first16k());
+        deliverBoundaries(first16k());
     }
 
     void feed()
     {
+        const int64_t first = first16k();
+        if (first != m_lastFedEnd16k && first != m_lastBoundary16k) markBoundary(first);
+        if (m_failed || m_stop) return;
         const auto &pcm = m_queue.front().pcm;
         size_t count = pcm.size() - m_offset;
-        const auto &boundaries = m_deps.timeline->boundaries16k();
-        if (m_nextBoundary < boundaries.size())
-            count = std::min(count, size_t(boundaries[m_nextBoundary] - first16k()));
+        if (!m_pendingBoundaries.empty())
+            count = std::min(count, size_t(m_pendingBoundaries.front() - first));
         const int64_t before = m_deps.clock->nowMs();
-        if (!check(callSafely([&] { return m_deps.backend->accept(pcm.data() + m_offset, count, first16k()); }))) return;
+        if (!check(callSafely([&] { return m_deps.backend->accept(pcm.data() + m_offset, count, first); }))) return;
         const double rtf = double(m_deps.clock->nowMs() - before) * kAsrSamplesPerMs / double(count);
         m_stats.rtfEwma = m_stats.fed16k ? 0.8 * m_stats.rtfEwma + 0.2 * rtf : rtf;
         m_stats.fed16k += int64_t(count);
-        consume(int64_t(count));
+        m_lastFedEnd16k = consumeContiguous(int64_t(count));
+        m_lastBoundary16k = -1;
         collect(false);
     }
 
@@ -278,6 +342,39 @@ struct LiveAsrWorker::Impl {
     {
         std::unique_lock<std::mutex> lock(m_mutex);
         m_wake.wait_for(lock, std::chrono::milliseconds(m_deps.lag.idleSleepMs), [this] { return m_stop.load(); });
+    }
+
+    void finish()
+    {
+        if (m_stop || m_finished) return;
+        m_finished = true;
+        m_deps.sink->onFinished(m_stats.received16k);
+    }
+
+    void drainAfterException(ErrorCode code) noexcept
+    {
+        try {
+            check(Status::error(code));
+        } catch (...) {}
+        while (!m_stop) {
+            AudioTap::Block block{};
+            const auto result = m_deps.tap->pop(block);
+            if (result == AudioTap::Pop::Aborted) return;
+            if (result == AudioTap::Pop::Eof) {
+                try {
+                    flushResampler(true);
+                    finish();
+                } catch (...) {}
+                return;
+            }
+            if (result == AudioTap::Pop::Empty) {
+                idle();
+                continue;
+            }
+            try {
+                ingest(block);
+            } catch (...) {}
+        }
     }
 
     void process()
@@ -295,13 +392,13 @@ struct LiveAsrWorker::Impl {
                 flushResampler(true);
                 eof = true;
             }
-            prepareFeed();
+            prepareFeed(eof);
             if (m_stop) return;
             if (!m_queue.empty()) {
                 feed();
             } else if (eof) {
                 if (!m_failed) collect(true);
-                if (!m_failed && !m_stop) m_deps.sink->onFinished(m_stats.received16k);
+                finish();
                 return;
             } else {
                 idle();
@@ -317,9 +414,13 @@ struct LiveAsrWorker::Impl {
         try {
             process();
         } catch (const std::bad_alloc &) {
-            check(Status::error(ErrorCode::OutOfMemory));
+            drainAfterException(ErrorCode::OutOfMemory);
         } catch (...) {
-            check(Status::error(ErrorCode::InternalError));
+            drainAfterException(ErrorCode::InternalError);
+        }
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_closing = true;
         }
         m_deps.backend->close();
         publish();
@@ -346,9 +447,11 @@ Status LiveAsrWorker::start()
     auto &state = *m_impl;
     const auto &deps = state.m_deps;
     const auto &lag = deps.lag;
+    std::lock_guard<std::mutex> lock(state.m_mutex);
     if (state.m_started) return Status::error(ErrorCode::NotReady);
-    if (!deps.tap || !deps.backend || !deps.sink || lag.keepMs < 0 || lag.maxLagMs < lag.keepMs ||
-        lag.feedChunkMs <= 0 || lag.idleSleepMs < 0 || lag.tapEmergencyPercent < 0 || lag.tapEmergencyPercent > 100)
+    if (!deps.tap || !deps.backend || !deps.sink || deps.tapCapacityMs <= 0 || lag.keepMs < 0 ||
+        lag.maxLagMs < lag.keepMs || lag.feedChunkMs <= 0 || lag.idleSleepMs < 1 ||
+        lag.tapEmergencyPercent < 0 || lag.tapEmergencyPercent > 100)
         return Status::error(ErrorCode::InvalidArgument);
     try {
         state.m_thread = std::thread(&Impl::run, &state);
@@ -364,13 +467,12 @@ Status LiveAsrWorker::start()
 void LiveAsrWorker::requestStop() noexcept
 {
     auto &state = *m_impl;
-    if (!state.m_thread.joinable()) return;
     {
         std::lock_guard<std::mutex> lock(state.m_mutex);
-        if (state.m_done || state.m_stop.exchange(true)) return;
+        if (!state.m_started || state.m_done || state.m_closing || state.m_stop.exchange(true)) return;
+        state.m_deps.backend->requestCancel();
     }
     state.m_wake.notify_all();
-    state.m_deps.backend->requestCancel();
 }
 
 bool LiveAsrWorker::join(std::chrono::milliseconds timeout)
@@ -387,7 +489,10 @@ bool LiveAsrWorker::join(std::chrono::milliseconds timeout)
 LiveAsrStats LiveAsrWorker::stats() const
 {
     std::lock_guard<std::mutex> lock(m_impl->m_mutex);
-    return m_impl->m_snapshot;
+    auto snapshot = m_impl->m_snapshot;
+    if (m_impl->m_deps.tap)
+        snapshot.lagSec += double(tapToAsrSamples(m_impl->m_deps.tap->backlogSamples())) / kAsrSampleRate;
+    return snapshot;
 }
 
 } // namespace subtitle

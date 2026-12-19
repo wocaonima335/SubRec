@@ -1,5 +1,6 @@
 #pragma once
 // 识别执行与隔离接口。除任意线程可调用的 requestCancel 外，后端由 LiveAsrWorker 串行调用。
+// requestCancel 可与 open/accept/markBoundary/poll/flush 并发；调用方保证不与 close 并发，也不在 close 后调用。
 
 #include "subtitle/subtitle_error.h"
 #include "subtitle/subtitle_types.h"

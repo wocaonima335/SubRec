@@ -176,32 +176,95 @@ void drop_oldest_keeps_latest_and_flags_splice()
     CHECK(stats.droppedOldestSamples == 36 && stats.dropOldestEvents == 2);
     CHECK(stats.pushed == 6 && stats.droppedBlocks == 0 && stats.droppedSamples == 0 && stats.splices == 0);
 }
-void producer_waitfree_unchanged()
+void drop_oldest_partial_block()
 {
     AudioTap tap(1);
-    Frame frame(48);
-    static_assert(noexcept(tap.push(frame.av)));
-    constexpr int attempts = 10000;
-    tap.push(frame.av);
+    Frame frame(12);
+    for (int64_t pts : {0, 12, 24, 36}) {
+        frame.av.pts = pts;
+        tap.push(frame.av);
+    }
+    CHECK(tap.dropOldest(25) == 24 && tap.backlogSamples() == 24);
     AudioTap::Block block{};
-    CHECK(tap.pop(block) == AudioTap::Pop::Data);
-    const auto initial = tap.stats().maxPushNs;
-    for (int index = 0; index < attempts; ++index) {
-        tap.push(frame.av);
-        CHECK(tap.backlogSamples() == 48);
-    }
-    const auto full = tap.stats();
-    CHECK(initial > 0 && full.maxPushNs >= initial);
-    CHECK(full.pushed == 1 && full.droppedBlocks == attempts && full.droppedSamples == 48 * attempts);
+    CHECK(tap.pop(block) == AudioTap::Pop::Data && block.pts48k == 24 && block.samples == 12 && block.splice);
+    CHECK(tap.dropOldest(0) == 0 && tap.backlogSamples() == 24);
     tap.release();
+    CHECK(tap.dropOldest(11) == 12 && tap.backlogSamples() == 0);
+    CHECK(tap.stats().droppedOldestSamples == 36 && tap.stats().dropOldestEvents == 2);
+}
+
+AudioTap::Stats stress_drop_oldest(int attempts)
+{
+    constexpr int capacityMs = 2, capacity = capacityMs * 48;
+    AudioTap tap(capacityMs);
+    Frame frame(15);
+    static_assert(noexcept(tap.push(frame.av)));
+    std::atomic<int> ready{0};
+    std::atomic<bool> done{false};
+    bool backlogValid = true, samplesValid = true;
+    uint64_t consumedSamples = 0, droppedOldest = 0;
+    std::thread observer([&] {
+        ++ready;
+        do {
+            const auto backlog = tap.backlogSamples();
+            if (backlog < 0 || backlog > capacity) backlogValid = false;
+        } while (!done);
+    });
+    std::thread consumer([&] {
+        std::minstd_rand random(12345);
+        AudioTap::Block block{};
+        int64_t lastEnd = 0;
+        ++ready;
+        while (tap.backlogSamples() < capacity / 2) std::this_thread::yield();
+        droppedOldest = uint64_t(tap.dropOldest(capacity / 3));
+        for (;;) {
+            const auto result = tap.pop(block);
+            if (result == AudioTap::Pop::Eof) break;
+            if (result != AudioTap::Pop::Data) {
+                std::this_thread::yield();
+                continue;
+            }
+            if (block.pts48k < lastEnd || block.samples <= 0) samplesValid = false;
+            for (int sample = 0; sample < block.samples; ++sample)
+                if (block.mono[sample] != float(block.pts48k + sample)) samplesValid = false;
+            lastEnd = block.pts48k + block.samples;
+            consumedSamples += uint64_t(block.samples);
+            tap.release();
+            if (random() % 3 == 0) droppedOldest += uint64_t(tap.dropOldest(random() % (capacity + 1)));
+        }
+        done = true;
+    });
+    while (ready < 2) std::this_thread::yield();
+    int64_t totalPushedSamples = 0;
     for (int index = 0; index < attempts; ++index) {
+        frame.av.pts = totalPushedSamples;
+        frame.av.nb_samples = index % 15 + 1;
+        for (int sample = 0; sample < frame.av.nb_samples; ++sample)
+            frame.first[sample] = float(frame.av.pts + sample);
         tap.push(frame.av);
-        CHECK(tap.dropOldest(0) == 48);
+        totalPushedSamples += frame.av.nb_samples;
     }
+    tap.finish();
+    consumer.join();
+    observer.join();
     const auto stats = tap.stats();
-    CHECK(stats.pushed == attempts + 1 && stats.dropOldestEvents == attempts);
-    CHECK(stats.maxPushNs >= full.maxPushNs && stats.droppedBlocks == attempts);
+    CHECK(backlogValid && tap.backlogSamples() == 0 && samplesValid && consumedSamples > 0);
+    CHECK(stats.pushed + stats.droppedBlocks == uint64_t(attempts) && stats.formatRejects == 0);
+    CHECK(stats.dropOldestEvents > 0 && stats.droppedOldestSamples == droppedOldest);
+    CHECK(stats.droppedOldestSamples + consumedSamples + stats.droppedSamples == uint64_t(totalPushedSamples));
+    return stats;
+}
+
+void producer_waitfree_unchanged()
+{
+    const auto stats = stress_drop_oldest(20000);
     std::cout << "maxPushNs=" << stats.maxPushNs << '\n';
+    CHECK(stats.maxPushNs > 0 && stats.maxPushNs < 5'000'000);
+}
+
+void spsc_million_drop_oldest()
+{
+    stress_drop_oldest(1000000);
 }
 void stress(bool drops)
 {
@@ -262,7 +325,9 @@ int main(int argc, char **argv)
         else if (test == "max_push_ns") max_push_ns();
         else if (test == "backlog_counts_unreleased") backlog_counts_unreleased();
         else if (test == "drop_oldest_keeps_latest_and_flags_splice") drop_oldest_keeps_latest_and_flags_splice();
+        else if (test == "drop_oldest_partial_block") drop_oldest_partial_block();
         else if (test == "producer_waitfree_unchanged") producer_waitfree_unchanged();
+        else if (test == "spsc_million_drop_oldest") spsc_million_drop_oldest();
         else if (test == "spsc_million") stress(false);
         else if (test == "spsc_million_drops") stress(true);
 #else

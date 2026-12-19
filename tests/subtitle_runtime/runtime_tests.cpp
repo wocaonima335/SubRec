@@ -56,7 +56,7 @@ struct Archive final : IAudioArchiveSink {
 
 struct Session final : IAsrResultSink {
     explicit Session(int capacityMs = 1000)
-        : tap(std::make_shared<AudioTap>(capacityMs)), deps{tap, &backend, &archive, &timeline, this, &clock, {}, {}}
+        : tap(std::make_shared<AudioTap>(capacityMs)), deps{tap, &backend, &archive, &timeline, this, &clock, {}, {}, capacityMs}
     {
         deps.lag.idleSleepMs = 1;
     }
@@ -74,6 +74,7 @@ struct Session final : IAsrResultSink {
     std::vector<Status> failures;
     std::atomic<int> failureCount{0}, resultCount{0};
     bool callbacksOnWorker = true;
+    bool throwOnResults = false, throwOnFailed = false;
     size_t resultsAtFinish = 0;
     std::unique_ptr<LiveAsrWorker> worker;
 
@@ -81,6 +82,7 @@ struct Session final : IAsrResultSink {
     void onResults(std::vector<AsrResult> events) override
     {
         checkThread();
+        if (throwOnResults) throw std::runtime_error("onResults");
         std::move(events.begin(), events.end(), std::back_inserter(results));
         resultCount = int(results.size());
     }
@@ -100,6 +102,7 @@ struct Session final : IAsrResultSink {
         checkThread();
         failures.push_back(std::move(error));
         ++failureCount;
+        if (throwOnFailed) throw std::runtime_error("onFailed");
     }
     void onFinished(int64_t total16k) override
     {
@@ -194,20 +197,49 @@ void worker_gap_fill_zero()
     CHECK(session.backend.pcm[100] == 0 && session.backend.pcm[500] == 0);
 }
 
+void worker_large_gap_limits_queued_silence()
+{
+    for (int gap : {4803, 10 * kTapSampleRate}) {
+        Session session;
+        session.deps.lag = {100, 20, 10, 1, 0};
+        session.push(0, 481);
+        session.push(481 + gap, 479);
+        const auto stats = session.complete();
+        const int64_t end = 160 + gap / 3 - 1600;
+        CHECK(stats.gapSamples == uint64_t(gap) && stats.received16k == gap / 3 + 320);
+        CHECK(stats.lagDropEvents == 1 && stats.lagDroppedSamples16k == uint64_t(end - 160) && stats.fed16k == 1920);
+        CHECK(session.dropped.size() == 1 && session.dropped[0].archived);
+        CHECK(session.dropped[0].begin16k == 160 && session.dropped[0].end16k == end);
+        CHECK(session.boundaries == std::vector<int64_t>{end} && session.timeline.boundaries16k().empty());
+        CHECK(session.backend.contiguous && session.backend.boundaries.size() == 1);
+        CHECK(session.backend.boundaries.front().at16k == end && session.backend.boundaries.front().accepted == 160);
+        std::vector<float> input(481, 0.5f);
+        input.insert(input.end(), gap, 0.f);
+        input.insert(input.end(), 479, 0.5f);
+        CHECK(session.archive.continuous && session.archive.pcm == resampled(input));
+        CHECK(session.archivedAtDrop == std::vector<size_t>{size_t(end)});
+    }
+}
+
 void worker_lag_drop_oldest_marks_boundary()
 {
+    constexpr int delay = MonoResampler16k::groupDelay48k();
     for (int duration : {100, 200}) {
         Session session;
         session.deps.lag = {100, 30, 20, 1, 80};
-        session.push(0, duration * 48);
+        session.push(0, duration * 48 + delay);
+        session.start();
+        eventually([&] { return session.backend.accepts > 0; });
         const auto stats = session.complete();
+        CHECK(stats.splices == 0 && session.timeline.boundaries16k().empty());
         if (duration == 100) {
-            CHECK(stats.lagDropEvents == 0 && session.backend.boundaries.empty() && stats.fed16k == 1600);
+            CHECK(stats.lagDropEvents == 0 && session.backend.boundaries.empty() && stats.fed16k == 1600 + delay / 3);
             continue;
         }
         CHECK(stats.lagDropEvents == 1 && stats.lagDroppedSamples16k == 2720 && stats.tapEmergencyDrops == 0);
-        CHECK(stats.received16k == 3200 && stats.fed16k == 480);
+        CHECK(stats.received16k == 3200 + delay / 3 && stats.fed16k == 480 + delay / 3);
         CHECK(session.dropped.size() == 1 && session.dropped[0].begin16k == 0 && session.dropped[0].end16k == 2720);
+        CHECK(session.dropped[0].archived && session.boundaries == std::vector<int64_t>{2720});
         CHECK(session.backend.boundaries.size() == 1 && session.backend.boundaries[0].at16k == 2720);
         CHECK(session.backend.boundaries[0].accepted == 0 && session.backend.feeds.front().first16k == 2720);
     }
@@ -219,13 +251,14 @@ void worker_lag_drop_oldest_marks_boundary()
     live.start();
     eventually([&] { return live.backend.accepts == 1; });
     live.push(480, 9600);
-    live.tap->finish();
     live.backend.hold = false;
+    eventually([&] { return live.backend.accepts > 1; });
     const auto stats = live.complete();
     CHECK(stats.lagDropEvents == 1 && stats.received16k == stats.fed16k + int64_t(stats.lagDroppedSamples16k));
-    CHECK(live.dropped.size() == 1 && live.dropped[0].begin16k == 150 && live.dropped[0].end16k == 2880);
+    CHECK(live.dropped.size() == 1 && live.dropped[0].begin16k == 150 && live.dropped[0].end16k == 2870);
+    CHECK(live.boundaries == std::vector<int64_t>{2870} && live.timeline.boundaries16k().empty());
     CHECK(live.backend.boundaries.size() == 1 && live.backend.boundaries[0].accepted == 150);
-    CHECK(live.results.size() == 2 && live.results[0].end16k == 150 && live.results[1].begin16k == 2880);
+    CHECK(live.results.size() == 2 && live.results[0].end16k == 150 && live.results[1].begin16k == 2870);
 }
 
 void worker_archive_receives_full_audio_before_drop()
@@ -234,13 +267,16 @@ void worker_archive_receives_full_audio_before_drop()
     session.deps.lag = {40, 20, 10, 1, 80};
     session.push(0, 3840, -0.25f);
     session.push(3840, 960, 0.75f);
+    session.start();
+    eventually([&] { return session.backend.accepts > 0; });
     session.complete();
     std::vector<float> input(3840, -0.25f);
     input.insert(input.end(), 960, 0.75f);
     const auto expected = resampled(input);
     CHECK(session.archive.continuous && session.archive.pcm == expected);
-    CHECK(session.archivedAtDrop == std::vector<size_t>{expected.size()});
-    CHECK(session.backend.pcm == std::vector<float>(expected.end() - 320, expected.end()));
+    constexpr size_t tail = MonoResampler16k::groupDelay48k() / 3;
+    CHECK(session.archivedAtDrop == std::vector<size_t>{expected.size() - tail});
+    CHECK(session.backend.pcm == std::vector<float>(expected.end() - 320 - tail, expected.end()));
 
     Session diskFailure;
     diskFailure.archive.error = Status::error(ErrorCode::SpoolWriteFailed);
@@ -285,6 +321,24 @@ void worker_eof_flushes_backend()
     CHECK(session.results[1].end16k == 6 && !session.results[1].forcedCut);
 }
 
+void worker_eof_keeps_queued_audio()
+{
+    Session session;
+    session.deps.lag = {40, 0, 10, 1, 80};
+    session.backend.hold = true;
+    session.push(0, 480);
+    session.start();
+    eventually([&] { return session.backend.accepts == 1; });
+    session.push(480, 9600);
+    session.tap->finish();
+    session.backend.hold = false;
+    const auto stats = session.complete();
+    CHECK(stats.lagDropEvents == 0 && stats.lagDroppedSamples16k == 0 && session.dropped.empty());
+    CHECK(session.boundaries.empty() && session.backend.boundaries.empty());
+    CHECK(stats.fed16k == 3360 && stats.received16k == stats.fed16k && session.backend.pcm == session.archive.pcm);
+    CHECK(session.results.size() == 1 && session.results.front().end16k == 3360);
+}
+
 void worker_abort_skips_flush()
 {
     for (bool stop : {false, true}) {
@@ -306,6 +360,34 @@ void worker_abort_skips_flush()
     }
 }
 
+void worker_stop_during_close_no_cancel_after_close()
+{
+    Session session;
+    session.backend.holdClose = true;
+    auto closing = session.backend.closeStarted.get_future();
+    session.tap->finish();
+    session.start();
+    CHECK(closing.wait_for(5s) == std::future_status::ready);
+    std::thread stopper([&] { session.worker->requestStop(); });
+    stopper.join();
+    session.backend.resumeClose.set_value();
+    session.join();
+    session.worker->requestStop();
+    CHECK(!session.backend.cancelled && session.finished == std::vector<int64_t>{0});
+}
+
+void worker_destructor_stops_running_thread()
+{
+    Session session;
+    session.backend.hold = true;
+    session.push(0, 480);
+    session.start();
+    eventually([&] { return session.backend.accepts == 1; });
+    session.worker.reset();
+    CHECK(session.backend.cancelled && session.backend.closes == 1 && session.backend.serialized);
+    CHECK(session.backend.flushes == 0 && session.finished.empty() && session.failures.empty());
+}
+
 void worker_backend_failure_reports_once_and_keeps_draining()
 {
     for (auto failure : {&FakeAsrBackend::openStatus, &FakeAsrBackend::acceptStatus, &FakeAsrBackend::pollStatus,
@@ -323,10 +405,65 @@ void worker_backend_failure_reports_once_and_keeps_draining()
         session.tap->finish();
         const auto stats = session.join();
         CHECK(session.failures.size() == 1 && session.failures.front().code == code);
-        CHECK(session.finished.empty() && session.backend.flushes == int(failFlush));
+        CHECK(session.finished == std::vector<int64_t>{3200} && session.backend.flushes == int(failFlush));
         if (!failFlush) CHECK(session.backend.accepts == (failOpen ? 0 : 1));
         CHECK(stats.blocks == 20 && stats.received16k == 3200 && stats.fed16k == int64_t(session.backend.pcm.size()));
         CHECK(session.tap->backlogSamples() == 0 && session.archive.pcm.size() == 3200);
+    }
+}
+
+void worker_backend_throws_reports_internal_error()
+{
+    Session session;
+    session.backend.throwOnAccept = true;
+    session.push(0, 480);
+    session.start();
+    eventually([&] { return session.failureCount == 1; });
+    session.push(480, 480);
+    session.tap->finish();
+    const auto stats = session.join();
+    CHECK(session.failures.size() == 1 && session.failures.front().code == ErrorCode::InternalError);
+    CHECK(session.backend.accepts == 1 && session.backend.flushes == 0 && stats.fed16k == 0);
+    CHECK(stats.blocks == 2 && stats.received16k == 320 && session.archive.pcm.size() == 320);
+    CHECK(session.finished == std::vector<int64_t>{320} && session.tap->backlogSamples() == 0);
+}
+
+void worker_sink_throws_keeps_draining()
+{
+    Session session;
+    session.deps.request.stream.emplace();
+    session.throwOnResults = session.throwOnFailed = true;
+    session.push(0, 480);
+    session.start();
+    eventually([&] { return session.failureCount == 1; });
+    session.push(480, 480);
+    session.tap->finish();
+    const auto stats = session.join();
+    CHECK(session.failures.size() == 1 && session.failures.front().code == ErrorCode::InternalError);
+    CHECK(stats.blocks == 2 && session.tap->backlogSamples() == 0 && session.archive.pcm.size() == 320);
+    CHECK(session.backend.flushes == 0 && session.finished == std::vector<int64_t>{320});
+}
+
+void worker_lag_policy_validation()
+{
+    Session session;
+    CHECK(LiveAsrWorker::Deps{}.tapCapacityMs == 30000);
+    for (int percent : {-1, 101}) {
+        session.deps.lag.tapEmergencyPercent = percent;
+        CHECK(LiveAsrWorker(session.deps).start().code == ErrorCode::InvalidArgument);
+    }
+    session.deps.lag.tapEmergencyPercent = 80;
+    session.deps.lag.idleSleepMs = 0;
+    CHECK(LiveAsrWorker(session.deps).start().code == ErrorCode::InvalidArgument);
+    session.deps.lag.idleSleepMs = 1;
+    session.deps.tapCapacityMs = 0;
+    CHECK(LiveAsrWorker(session.deps).start().code == ErrorCode::InvalidArgument);
+    for (int percent : {0, 100}) {
+        Session full(100);
+        full.deps.lag = {200, 0, 10, 1, percent};
+        full.push(0, 4800);
+        const auto stats = full.complete();
+        CHECK(stats.tapEmergencyDrops == 0 && stats.fed16k == 1600 && full.dropped.empty());
     }
 }
 
@@ -339,8 +476,10 @@ void worker_tap_emergency_drop()
         session.push(0, 480);
         session.start();
         eventually([&] { return session.backend.accepts == 1; });
-        CHECK(session.worker->stats().lagSec > 0);
+        const auto lagBefore = session.worker->stats().lagSec;
+        CHECK(lagBefore == 150.0 / kAsrSampleRate);
         for (int index = 1; index <= blocks; ++index) session.push(index * 480, 480);
+        CHECK(std::abs(session.worker->stats().lagSec - lagBefore - blocks * 0.01) < 1e-9);
         session.tap->finish();
         session.backend.hold = false;
         const auto stats = session.complete();
@@ -349,12 +488,44 @@ void worker_tap_emergency_drop()
             CHECK(stats.tapEmergencyDrops == 0 && stats.fed16k == 1440 && session.dropped.empty());
             continue;
         }
-        CHECK(stats.tapEmergencyDrops == 1 && stats.splices == 1 && session.tap->stats().dropOldestEvents == 1);
+        CHECK(stats.tapEmergencyDrops == 1 && stats.splices == 0 && session.tap->stats().dropOldestEvents == 1);
+        CHECK(session.timeline.boundaries16k().empty() && session.archive.boundaries.empty());
         CHECK(session.tap->stats().droppedOldestSamples == 3360 && stats.fed16k == 480);
         CHECK(session.dropped.size() == 1 && session.dropped[0].begin16k == 160 && session.dropped[0].end16k == 1280);
+        CHECK(!session.dropped[0].archived);
         CHECK(session.boundaries == std::vector<int64_t>{1280} && session.backend.boundaries.size() == 1);
+        CHECK(session.backend.boundaries.front().at16k == 1280);
         CHECK(session.backend.boundaries.front().accepted == 160 && session.backend.feeds.back().first16k == 1440);
         CHECK(session.archive.continuous && session.archive.pcm.size() == 1600 && session.archive.pcm[500] == 0);
+    }
+}
+
+void worker_emergency_drop_then_pts_gap_keeps_backend_contiguous()
+{
+    for (int keepMs : {20, 0}) {
+        Session session(100);
+        session.deps.lag = {200, keepMs, 10, 1, 80};
+        session.backend.hold = true;
+        session.push(0, 480);
+        session.start();
+        eventually([&] { return session.backend.accepts == 1; });
+        for (int index = 1; index <= 9; ++index)
+            session.push(index * 480 + (keepMs ? 960 : 0), 480);
+        session.backend.hold = false;
+        if (!keepMs) {
+            eventually([&] { return session.resultCount == 1; });
+            session.push(4800 + 960, 480);
+        }
+        const auto stats = session.complete();
+        const int64_t end = keepMs ? 1280 : 1600;
+        CHECK(stats.tapEmergencyDrops == 1 && stats.splices == 0 && stats.gapSamples == 960);
+        CHECK(stats.received16k == (keepMs ? 1920 : 2080) && stats.fed16k == stats.received16k - (end - 160));
+        CHECK(session.timeline.boundaries16k().empty() && session.boundaries == std::vector<int64_t>{end});
+        CHECK(session.dropped.size() == 1 && !session.dropped[0].archived && session.dropped[0].end16k == end);
+        CHECK(session.backend.contiguous && session.backend.boundaries.size() == 1);
+        CHECK(session.backend.boundaries[0].at16k == end && session.backend.boundaries[0].accepted == 160);
+        CHECK(session.backend.feeds.size() > 2 && session.backend.feeds[2].first16k == end);
+        CHECK(session.archive.continuous && session.archive.pcm.size() == size_t(stats.received16k));
     }
 }
 #endif
@@ -369,13 +540,21 @@ int main(int argc, char **argv)
 #if SUBREC_TAP_HAS_FFMPEG
         else if (test == "worker_feeds_contiguous_16k") worker_feeds_contiguous_16k();
         else if (test == "worker_gap_fill_zero") worker_gap_fill_zero();
+        else if (test == "worker_large_gap_limits_queued_silence") worker_large_gap_limits_queued_silence();
         else if (test == "worker_lag_drop_oldest_marks_boundary") worker_lag_drop_oldest_marks_boundary();
         else if (test == "worker_archive_receives_full_audio_before_drop") worker_archive_receives_full_audio_before_drop();
         else if (test == "worker_splice_forwards_boundary") worker_splice_forwards_boundary();
         else if (test == "worker_eof_flushes_backend") worker_eof_flushes_backend();
+        else if (test == "worker_eof_keeps_queued_audio") worker_eof_keeps_queued_audio();
         else if (test == "worker_abort_skips_flush") worker_abort_skips_flush();
+        else if (test == "worker_stop_during_close_no_cancel_after_close") worker_stop_during_close_no_cancel_after_close();
+        else if (test == "worker_destructor_stops_running_thread") worker_destructor_stops_running_thread();
         else if (test == "worker_backend_failure_reports_once_and_keeps_draining") worker_backend_failure_reports_once_and_keeps_draining();
+        else if (test == "worker_backend_throws_reports_internal_error") worker_backend_throws_reports_internal_error();
+        else if (test == "worker_sink_throws_keeps_draining") worker_sink_throws_keeps_draining();
+        else if (test == "worker_lag_policy_validation") worker_lag_policy_validation();
         else if (test == "worker_tap_emergency_drop") worker_tap_emergency_drop();
+        else if (test == "worker_emergency_drop_then_pts_gap_keeps_backend_contiguous") worker_emergency_drop_then_pts_gap_keeps_backend_contiguous();
 #endif
         else CHECK(false);
         return 0;

@@ -502,11 +502,16 @@ struct Stats {
 };
 ```
 
-1. `backlogSamples()` 只读原子量、wait-free。按 **48 kHz 样本**计 `push` 已接收但尚未 `release` 的积压，含未 `pop` 的块和已出队未释放的块。
-2. `dropOldest(keepSamples)` 只由消费者线程调用。保留最近 `keepSamples` 个 48 kHz 样本，按整块丢弃并 `release` 旧块，
-   返回实际丢弃样本数；分别累计 `droppedOldestSamples`、`dropOldestEvents`。实际丢旧后下一个 `pop` 的块带 `Block::splice = true`，强制断句。
-3. **不改生产者**：`push` 仍 wait-free、`noexcept`、不加锁、不分配；环满丢最新块，原有统计语义不变。
-   仅在长解码使 tap 积压超过容量 80% 时走消费者应急丢旧；常规丢旧在归档之后的 16 kHz 待识别队列，见 §17.1。
+1. 任意线程可调用 `backlogSamples()`，只读原子量、wait-free。按 **48 kHz 样本**计 `push` 已接收但尚未 `release` 的积压，含已 `pop` 未释放的块。
+   先读 `released`、再读 `published`；第三方读者两次读取之间生产者和消费者都可能推进，快照上限为环容量。
+2. `pop` / `release` / `dropOldest` 必须由同一消费者（legacy `IngestWorker` 或 OBS `LiveAsrWorker`）调用。
+   `dropOldest(keepSamples)` 对调用时的积压按**整块**丢弃并 `release`，直到剩余量 **≤ `max(0, keepSamples)`**，不切块；
+   非整块对齐时会少留不足一块。持有未 `release` 的块（`held`）时返回 0，不修改队列。返回实际丢弃的 48 kHz 样本数；
+   仅实际丢旧时累计 `droppedOldestSamples`、`dropOldestEvents`，并使下一个 `pop` 成功取出的块带 `Block::splice = true`。
+3. 为支持上述快照，生产者每个成功接收的块多一次 `published` **release store**，无 RMW、无等待。
+   `push` 仍 wait-free、`noexcept`、不加锁、不分配；样本环或描述符环满均丢最新块，原有统计语义不变。
+   描述符 `entries` 上限为 4096 块，小帧可能在样本积压达到默认 80% 应急阈值之前就耗尽描述符。
+   消费者应急丢旧与归档后的常规 16 kHz 丢旧见 §17.1。
 
 ## 15. A11：`IAsrBackend` 与四个预留扩展接口（`subtitle/runtime/`）
 
@@ -537,6 +542,9 @@ struct AsrResult {
     bool forcedCut = false;
     float decodeMs = 0.f;
 };
+
+using BackendConfig = EngineRequest;
+using BackendEvent = AsrResult;
 
 struct AsrBackendInfo {
     std::string executor;
@@ -576,6 +584,8 @@ public:
   **不等于** `asr/pipeline=legacy`（后者仍走旧子进程链路）。`InProcessDllBackend` 负责 `EngineRequest` → `subrec_asr_config` 和结果缓冲转换。
 - 除 `requestCancel()` 可从任意线程打断解码外，后端方法只在 `LiveAsrWorker` 线程串行调用。`open` 加载模型，失败码为 301/302/303/305/310；
   `info` 报告 `executor`（`inproc` / `child` / `fake`）、实际后端 `backendUsed`（如 `cpu`）、DLL 版本串 `engineVersion` 与 `capiVersion`。
+- `requestCancel()` 可与 `open` / `accept` / `markBoundary` / `poll` / `flush` 并发，须快速返回、不得抛异常。
+  调用方保证它**不与 `close()` 并发，也不在 `close()` 之后调用**。worker 在同一互斥锁下执行取消或登记开始关闭，登记后不再取消。
 - `accept` 输入 16 kHz 单声道 float PCM，`first16k` 必须连续；暂停、恢复、丢旧等跳变前先 `markBoundary` 强制封口。
   `accept` 可同步执行 VAD 封口与定稿解码，调用方据此统计 RTF。`poll` 非阻塞，结果**追加**到 `out`；
   `flush` 在录制结束时刷出剩余 final 到 `out`；`close` 幂等，析构时也调用。
@@ -726,7 +736,10 @@ struct LagPolicy {
     int tapEmergencyPercent = 80;
 };
 
-struct DroppedRange { int64_t begin16k = 0, end16k = 0; };
+struct DroppedRange {
+    int64_t begin16k = 0, end16k = 0;
+    bool archived = true;
+};
 
 struct LiveAsrStats {
     uint64_t blocks = 0, gapSamples = 0, splices = 0;
@@ -755,6 +768,8 @@ public:
         IAsrResultSink *sink = nullptr;
         IClock *clock = nullptr;
         LagPolicy lag;
+        BackendConfig request{};
+        int tapCapacityMs = 30000;
     };
     explicit LiveAsrWorker(Deps deps);
     ~LiveAsrWorker();
@@ -767,20 +782,26 @@ public:
 };
 ```
 
-`SubtitleSession` 所在线程构造、启动、请求停止并限时 `join`。worker 共享 tap，借用会话持有的后端等依赖；
-`requestStop()` 请求立即停止并调用 `backend->requestCancel()`；析构时若未 join，先 `requestStop()` 再 `join`。
-`stats()` 可在任意线程取快照。识别只用一个 `std::thread`（Windows：`THREAD_PRIORITY_BELOW_NORMAL`）；
-`IAsrResultSink` 回调均在 worker 线程发出，接收方负责以 Qt Queued 方式转投会话线程。
+`SubtitleSession` 所在线程构造、启动、请求停止并限时 `join`。worker 共享 tap，借用会话持有的后端等依赖至 `join` 完成。
+会话传入 `Deps::request` 和与创建 tap 时一致的正数 `Deps::tapCapacityMs`。由 **worker 线程**调用 `backend->open(request, ...)`，
+退出时负责 `close()`，会话不重复开关后端。`requestStop()` 在尚未关闭时请求取消（§15.1）；析构时若未 join，先请求停止再等待线程退出。
+识别只用一个 `std::thread`，仅 Windows 尝试降为 `THREAD_PRIORITY_BELOW_NORMAL`。`IAsrResultSink` 回调均在 worker 线程发出，
+不得抛异常、不得在回调中 `join` 或析构 worker；接收方负责以 Qt Queued 方式转投会话线程。
+`stats()` 可在任意线程取快照；`lagSec` 为待识别队列快照加上查询时的 `tap->backlogSamples() / 3`，再按 16 kHz 换算为秒。
 
-1. 每轮 `AudioTap::pop` 取尽可用块，按 `pts48k` 补零，交给 `MonoResampler16k`。**先**将完整的 16 kHz 音频送 `IAudioArchiveSink::append`，
-   **再**进入待识别队列。tap `Empty` 时休眠 `idleSleepMs`。
-2. 仅按自身积压判定过载。待识别队列时长 **> `maxLagMs`** 时丢最旧音频，仅留最近 `keepMs`，累计 `lagDropEvents`、`lagDroppedSamples16k`，
-   以 `onDropped` 上报缺识别的 `DroppedRange`，在跳变前 `backend.markBoundary`，不跨断点拼句。归档不受这次丢旧影响。
-3. 每次 `accept` 至多 `feedChunkMs`，随后 `poll` → `onResults`。若长解码使 tap 积压超过容量的 `tapEmergencyPercent`%，
-   才在 48 kHz 侧调用 §14 的 `dropOldest`，另计 `tapEmergencyDrops`。块带 `splice` 时调用 `timeline.onSplice`、
-   `backend.markBoundary` 和 `sink.onBoundary`；无新块的暂停边界也不得遗漏（§17.3）。
-4. tap `Eof` → 重采样器 flush → 后端 `flush` → 交付剩余 final → `onFinished(total16k)`；`Aborted` 不 flush，直接结束。
-   后端失败只报一次 `onFailed`，停止识别但继续消费 tap，不反压录制。
+1. 每轮 `AudioTap::pop` 取尽可用块，按 `pts48k` 补零，经 `MonoResampler16k` 转成 16 kHz。**先**送 `IAudioArchiveSink::append`，
+   **再**进入待识别队列。单次 gap 的静音最多入队 `maxLagMs`，超出的前段只补齐归档时间轴，按 16 kHz 丢旧上报。
+   无音频可处理时休眠 `idleSleepMs`（≥ 1）。
+2. 实时阶段仅按待识别队列自身积压判断常规过载。队列时长 **> `maxLagMs`** 时丢最旧音频，保留最近 `keepMs`，
+   累计 `lagDropEvents`、`lagDroppedSamples16k`。此时 `DroppedRange::archived = true`，即丢旧不影响归档内容，不保证已启用或成功落盘。
+3. 每次 `accept` 至多 `feedChunkMs`，随后 `poll` → `onResults`。`tapEmergencyPercent` 取 0..100，0 关闭应急丢旧；否则仅当
+   `backlogSamples() * 100 > tapCapacityMs * 48 * tapEmergencyPercent` 时调用 §14 的 `dropOldest(keepMs * 48)`。
+   实际丢弃另计 `tapEmergencyDrops`；原音频未到归档，**归档用静音补齐**，上报 `archived = false`。
+   两条丢旧路径均发 `sink.onDropped(range)`，在 `range.end16k` 登记硬边界，按送样顺序调用 `sink.onBoundary` 和 `backend.markBoundary`，
+   即使 `keepMs = 0`、没有下一块也封口。后续 `accept` 若不连续且起点尚未封口，必须先封口。丢旧不调用 `timeline.onSplice`，不计 `splices`。
+4. 收到 tap `Eof` 后 flush 重采样器，**不再按 16 kHz 积压丢旧**。识别正常时做完已排队音频，调用后端 `flush` 并交付剩余 final。
+   后端失败只报一次 `onFailed`，停止识别、跳过后续后端 `flush`，但继续排空 tap 并归档。无论后端是否失败，正常 `Eof` 均发一次
+   `onFinished(received16k)`，总数为完整时间轴样本数，不是已送识别的样本数；`Aborted` / `requestStop` 不 flush、不发 `onFinished`。
 
 ### 17.2 独立音频落盘与离线终稿（设计 §4.5）
 
@@ -821,6 +842,8 @@ public:
     virtual bool accepts(const FinalizeContext &) const = 0;
     virtual Status run(const FinalizeContext &, SubtitleDocument &doc, const std::atomic<bool> &cancel) = 0;
 };
+
+using IOfflineFinalizer = IOfflineSubtitleFinalizer;
 ```
 
 - `archiveWav` 为空表示无归档；`dropped` 记录实时丢旧区间，`boundaries16k` 记录暂停 / 恢复硬边界。`SubtitleSession` 在实时结果写出
@@ -842,10 +865,12 @@ public:
 };
 ```
 
-`PauseTimelineMapper` 只在 worker 线程使用。tap `pts48k` 来自编码器 `apts`，暂停期间不推帧，已与 MP4 音频时间轴一致，
+`TimelineMapper` 是具体类 `PauseTimelineMapper` 的别名，注入依赖使用 `ITimelineMapper`。映射器只在 worker 线程使用。
+tap `pts48k` 来自编码器 `apts`，暂停期间不推帧，已与 MP4 音频时间轴一致，
 第一版 `m_offset48k` 恒为 0，不重复扣除暂停时长。`reset()` 清空边界并将偏移归零；`toOutput16k`、`toOutputMs`
-分别返回 `(tap48k + m_offset48k) / 3`、`(tap48k + m_offset48k) / 48`。块带 `splice` 或 `spliceRequested()` 后无新块均调用 `onSplice`；
-映射后仅在列表为空或新值大于末项时追加，`boundaries16k()` 严格升序。通过 `IAsrResultSink::onBoundary` 将硬边界交给会话。
+分别返回 `(tap48k + m_offset48k) / 3`、`(tap48k + m_offset48k) / 48`。仅真实暂停 / 恢复（块带暂停 `splice` 或 `spliceRequested()` 后无新块）
+调用 `onSplice` 并计 `splices`；应急丢旧后下一块的合成 `splice` 已由丢旧终点封口，不重复登记，即使该块的 pts 另有断档。
+映射后仅在列表为空或新值大于末项时追加，`boundaries16k()` 严格升序。暂停和丢旧硬边界均通过 `IAsrResultSink::onBoundary` 交给会话。
 
 ### 17.4 单次录制会话（设计 §4.7，`subtitle/service/subtitle_session.h`）
 

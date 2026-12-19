@@ -16,8 +16,6 @@ extern "C" {
 
 namespace subtitle {
 
-static int64_t capacitySamples(const AudioTap &tap) noexcept;
-
 struct AudioTap::Impl {
     struct Entry { int64_t pts; uint64_t start; int count; bool splice; };
     struct SingleWriterCursor {
@@ -49,9 +47,6 @@ struct AudioTap::Impl {
     mutable uint64_t observedRequest = 0; // consumer only
     std::atomic<uint64_t> pushed{0}, droppedBlocks{0}, droppedSamples{0};
     std::atomic<uint64_t> formatRejects{0}, maxPushNs{0};
-
-    static const Impl &of(const AudioTap &tap) noexcept { return *tap.m_impl; }
-    friend int64_t capacitySamples(const AudioTap &tap) noexcept { return int64_t(of(tap).capacity); }
 };
 
 static_assert(std::atomic<uint64_t>::is_always_lock_free, "AudioTap requires lock-free counters");
@@ -173,12 +168,8 @@ int64_t AudioTap::backlogSamples() const noexcept
 {
     const auto &state = *m_impl;
     const auto released = state.released.load(std::memory_order_acquire);
-    return int64_t(state.written.published.load(std::memory_order_acquire) - released);
-}
-int64_t dropTapOnPressure(AudioTap &tap, int percent, int64_t keepSamples) noexcept
-{
-    if (tap.backlogSamples() * 100 <= capacitySamples(tap) * percent) return 0;
-    return tap.dropOldest(keepSamples);
+    const auto published = state.written.published.load(std::memory_order_acquire);
+    return int64_t(std::min<uint64_t>(published - released, state.capacity));
 }
 int64_t AudioTap::dropOldest(int64_t keepSamples) noexcept
 {
