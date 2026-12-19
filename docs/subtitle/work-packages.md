@@ -120,3 +120,65 @@ Windows CI：`.github/workflows/windows-build.yml` 的 build job 在「Configure
    F1–F17 用例对照见 `interface-contract.md`（开头说明、§5、§6、§9、§10、§12、§13）。
 8. **T23 前准备**（2026-12-16）：出包检查清单见 `t23-release-checklist.md`（内部测试包；push 与手动触发 CI 需 D2）；
    T24 的 F8 观测埋点接口约定见 `t24-f8-observation.md`（只记录，不改 F8 判据与降级规则 / 数值，不改冻结头文件；实现交 Codex）。
+
+### 7.1 OBS 对齐版分阶段实施计划（P0–P6）
+
+本节续记 OBS 对齐版，依据仓库外 `SubRec-obs-aligned-design.md` §6.1、§7。接口见 `interface-contract.md` §1.5、§14–§17（A10–A13）。
+**P0 只追加两份契约文档**；P1 起的文件和用例均为后续计划，各阶段可独立编译、验收。冻结条件见 §7.2，单测见 §7.3，用户批准项见 §7.4。
+
+| 阶段 | 目标 | 改动范围 | AI 工时 |
+|---|---|---|---|
+| **P0 批准与契约** | 记录 D1–D5、A10–A13 及分阶段验收 | 仅 `docs/subtitle/interface-contract.md`、`docs/subtitle/work-packages.md` | 1.5 h |
+| **P1 音频旁路 + 运行时骨架** | `AudioTap` 追加消费者 API；`IAsrBackend`、时间轴、归档 / 终稿接口、`LiveAsrWorker` 与测试双 `FakeAsrBackend` | `subtitle/tap/audio_tap.h/.cpp`；新增 `subtitle/runtime/` 及构建目标，`subtitle/CMakeLists.txt` 接入 `runtime` 与 `subtitle_pure`；`tests/subtitle_runtime/`、`tests/subtitle_tap/tap_tests.cpp` | 10 h |
+| **P2 C ABI DLL + 动态加载** | `subrec_asr_capi.h/.cpp`、任意工具链可构建的 `subrec_asr_engine_fake`、`AsrEngineLibrary`、`InProcessDllBackend` | `tools/asr_host/capi/`、`tools/asr_host/CMakeLists.txt`；`subtitle/runtime/asr_engine_library.*`、`inprocess_dll_backend.*`；`tests/subtitle_runtime/capi_loader_tests.cpp`、`tests/asr_host/test_capi.cpp` | 12 h |
+| **P3 会话 + 服务接入** | 接入 `SubtitleSession`；`SubtitleService` 按 `asr/pipeline` 分流；工厂注入、诊断、AutoTest | `subtitle/service/subtitle_session.*`、`subtitle_service.h/.cpp`（公共接口只追加 `setBackendFactory(AsrBackendFactory*)`）、`subtitle_metatypes.h`（`AsrResult`）、`subtitle_diagnostics.h`（lag/drop/rtf）、`subtitle/m0_check/CMakeLists.txt`（Qt 列表）、`main.cpp`、`capture/autotest_subtitle.h`；`tests/subtitle_service/session_tests.cpp`、`tests/subtitle_pipeline/pipeline_tests.cpp` | 12 h |
+| **P4 真引擎 + CI / 打包** | MSVC 构建 sherpa 版 `subrec_asr_engine.dll`，组装 `asr/` 并合入 AutoTest 包，增加 PC3 模型用例 | `tools/asr_host/capi/subrec_asr_capi.cpp`、`.github/workflows/windows-build.yml`、`packaging/asr/` 下的 `manifest.json`、`assemble.py`、`test_asr.py`、`README.md`；`packaging/installer/` 下的 `package.py`、`test_package.py` | 7 h |
+| **P5 解冻删除（另需书面批准）** | 按批准范围删除 L0–L4、rec 证据链、`IngestWorker`、`SubtitleJobRunner`；移除 legacy 开关或改作子进程后端入口 | 设计 §5.2–§5.3 对应源码、冻结头、测试与 `m0_check/link_check.cpp` 的已删桩调用；`pseudo-stream-freeze.md` 追加解冻记录 | 6 h |
+| **P6 PC3 对照测试工具** | 日志解析、判定与矩阵驱动；新增 `[SubDiag:obs]`（lag/drop/rtf/backlog，1 Hz） | `tools/subtitle_eval/obs_gap_eval.py`、`tools/run_obs_shortfall_matrix.ps1` 及诊断输出 | 6 h |
+
+关键路径 **P1 → P2 → P3 → P4**（约 41 h）；P6 可与 P4 并行。先用同一 PC3、同一 AutoTest 包对照无字幕、`obs`、`legacy` 三组，
+再决定是否批准 P5，**不是按编号先删再测**。合计 54.5 h，含 30% 余量约 71 h；估算含 AI 编码、本地编译与单测迭代，不含 CI 排队和用户评审等待。
+
+### 7.2 OBS 对齐版与现行伪流式冻结的并存关系
+
+1. **P1–P4 只新增、不删除**。P3 起 `SubtitleService` 用 `asr/pipeline=obs|legacy` 选择链路，默认 `obs`。
+   `obs` 从一开始就不依赖 spool、JSON 行协议、L0–L4、rec 证据链或宿主重启；`legacy` 保留现行子进程链路作为回退和对照组，
+   不等同于 `IAsrBackend` 预留的 `ChildProcessBackend`。新链路的阈值、UI 映射不回写旧链路。
+2. **M0 头文件冻结仍有效**（§4）。D2 批准 `audio_tap.h` 只追加 A10；生产者签名、行为与既有字段语义不变。
+   其余冻结头追加与新增头按 §4、`interface-contract.md` §1.4 办理；不改既有错误码、协议字段及 protocol 2。
+3. **行为冻结仍有效**（`pseudo-stream-freeze.md` §1–§2）。不改 legacy 的 partial、LocalAgreement、R1、降级 / 看门狗判定、阈值或现有 `[SubDiag:*]` 格式；
+   不改、不删清单测试与断言。并存期 **187 项伪流式回归清单持续可跑且须全绿**；触及冻结文件的变更须附 ctest 结果并注明「伪流式回归清单全绿」。
+4. **P0 没有批准 P5**。删除旧路径须满足 `pseudo-stream-freeze.md` §1.3 所列 O14 c.1 的 P1–P6 前提（非本节实施阶段）与 v3 G3（D10），
+   在 PC3 对照后另获用户书面批准，列明行为、原因、受影响清单项和测试调整，再同步解冻记录。未获批准前保留旧路径及其回归用例。
+
+### 7.3 OBS 对齐版验收单测约定
+
+沿用 §3、§5。P1–P3 纯 C++ / Qt 单测在 Linux 本地（`cmake -S subtitle`、`cmake -S tools/asr_host` 对应独立构建）和 CI `build`（MinGW）验证；
+新增无模型 ctest 标 `ci`，用合成音频 / WAV、假后端或假 DLL，不解码 MP4。P4 真引擎走 CI `asr-msvc`，`needs_asr_model` 仅在 PC3 手动跑。
+以下为各阶段计划新增的用例名与合入检查，不是 P0 已执行的测试结果。
+
+| 阶段 / 范围 | 验收单测 / 检查 |
+|---|---|
+| P0 文档 | 核对 A10–A13、D1–D5 和 P0–P6；无代码或构建变更，不影响 `subtitle_header_check_pure` |
+| P1 tap / 时间轴 | `tap_backlog_counts_unreleased`、`tap_drop_oldest_keeps_latest_and_flags_splice`、`tap_producer_waitfree_unchanged`（沿用 `maxPushNs`）、`timeline_pause_boundaries_monotonic` |
+| P1 worker 送样 / 丢旧 | `worker_feeds_contiguous_16k`、`worker_gap_fill_zero`、`worker_lag_drop_oldest_marks_boundary`、`worker_archive_receives_full_audio_before_drop`、`worker_splice_forwards_boundary`、`worker_tap_emergency_drop` |
+| P1 worker 收尾 / 失败 | `worker_eof_flushes_backend`、`worker_abort_skips_flush`、`worker_backend_failure_reports_once_and_keeps_draining` |
+| P2 加载与往返 | `capi_version_mismatch_is_302`、`capi_missing_dll_is_301`、`capi_missing_symbol_is_302`、`inproc_backend_roundtrip_fake_dll`（主程序工具链加载假 DLL：Linux `dlopen` / CI MinGW `LoadLibraryExW`）、`capi_utf8_model_path` |
+| P2 ABI 边界 | `capi_buffer_too_small_keeps_result_queued`、`capi_exception_becomes_status`（假引擎注入异常）、`capi_bad_alloc_is_105`、`capi_cancel_from_other_thread` |
+| P3 会话 / 分流 | `session_final_to_srt_part_throttled`、`session_finalize_writes_srt_atomically`、`session_boundary_blocks_cue_crossing`、`session_backend_open_failure_sets_unavailable`、`session_dropped_ranges_logged`、`service_pipeline_switch_obs_legacy`；legacy 187 项全绿 |
+| P3 pipeline | `obs_cue_start_error_le_30ms`（起点误差 ≤ 30 ms）、`obs_no_cue_crosses_splice`、`obs_final_within_1s_after_pause`（暂停后 ≤ 1 s 出 final）、`obs_encoder_throughput_unaffected_by_slow_backend`（编码吞吐变化 < 5%，同 §3 G） |
+| P4 真引擎 / 出包 | `asr-msvc` 的 `test_capi` 全绿；PC3 `capi_sensevoice_growing_wav_keywords_rtf`（`needs_asr_model`）；`python3 packaging/asr/test_asr.py`、`python3 packaging/installer/test_package.py`；AutoTest `record_seconds_subtitle_live` 在 `obs` 路径生成 `.srt` |
+| P5 解冻后 | 全量 ctest 零新增失败；`subtitle_header_check_pure`、`subtitle_header_check_qt`、`subtitle_m0_link_check` 全部通过 |
+| P6 工具 | 用离线样例日志自测解析与判定脚本 |
+
+### 7.4 OBS 对齐版已批准决策（2026-12-19）
+
+以下 D1–D5 仅指 `SubRec-obs-aligned-design.md` §7，不替代此前同号决议或 CI / 发布授权。
+
+| 决策 | 用户批准的选项 |
+|---|---|
+| **D1=A** | 自有 MSVC x64 `/MT` 纯 C ABI DLL `subrec_asr_engine.dll`，MinGW 主程序同进程动态加载。 |
+| **D2=A** | P1–P4 新旧并存，默认 `obs`、可选 `legacy`；批准 `audio_tap.h` 只追加消费者方法和统计字段（A10）。PC3 对照后另批 P5。 |
+| **D3=A** | 测试包 `asr/` 暂同时包含 `subrec_asr_engine.dll` 与 `subrec-asr.exe`，白名单追加 DLL；正式包仍不带 `asr/`，P5 后再移除 exe。 |
+| **D4=A** | 保留全部冻结 UI 属性名及入口。OBS 路径 `degradeLevel` 只取 0（正常）/4（失败）；丢旧时 `state` 短暂为 `"lagging"`，`degradeReason` 为「识别跟不上，已跳过部分音频」；`restoreLive` 空操作，`refineState` 恒空，保留 `lagSeconds`。 |
+| **D5=B** | DLL 支持流式草稿，沿用 §7 第 5 条 G1 模型和 `asr/streamModelId`，按需下载、默认关闭；关闭时仅 SenseVoice + VAD 段定稿。丢旧初值 `maxLagMs=8000`、`keepMs=2000`，PC3 校准。 |

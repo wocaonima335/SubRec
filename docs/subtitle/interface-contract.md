@@ -77,6 +77,27 @@ O15 §6.5 第 2 步建议的「提供方 / 使用方逐项签字」未见记录�
 - 协议字段追加须配 `tests/asr_host` 协议用例：新字段缺省时与旧消息逐字节一致；旧解码器忽略未知字段 / 未知 type。
 - 标「私有成员归实现方，可自由调整」的 `private:` 段不受约束（T14 在 `DegradeController`、`SubtitleMerger` 的这类私有段加了成员）。
 
+### 1.5 OBS 对齐版：P0 用户批准与 A10–A13 追加表（2026-12-19）
+
+依据：仓库外 `SubRec-obs-aligned-design.md` §4、§7。以下 D 编号只指该方案；A10、A11 是本次新条目，
+**不是** §0 末尾未采纳的 `SetLevel::stream`、`HostWatchdog::onIntentionalRestart()`。P0 只记录契约，
+不改头文件、实现或 legacy 的 protocol 2；分阶段实施与验收见 `work-packages.md` §7.1 起。
+
+| 决策（已批准） | 第一版约定 |
+|---|---|
+| **D1=A** | 自有 MSVC x64 `/MT` 纯 C ABI 封装 `subrec_asr_engine.dll`；MinGW 主程序同进程动态加载，不直接链接 sherpa/ORT。 |
+| **D2=A** | P1–P4 新旧并存，`asr/pipeline=obs\|legacy`，默认 `obs`。批准 `audio_tap.h` **只追加** A10；其余冻结规则不变。PC3 对照后另行书面批准 P5，当前不删旧路径。 |
+| **D3=A** | 测试包 `asr/` 暂同时带 `subrec_asr_engine.dll` 和 `subrec-asr.exe`，正式包仍不带 `asr/`；P5 后再移除 exe。 |
+| **D4=A** | 保留全部冻结 UI 属性名和调用入口。OBS 路径 `degradeLevel` 只取 0（正常）/4（失败）；丢旧时 `state` 短暂为 `"lagging"`，`degradeReason` 为「识别跟不上，已跳过部分音频」；`restoreLive` 空操作，`refineState` 恒空，保留 `lagSeconds`。 |
+| **D5=B** | DLL 支持流式草稿，沿用 G1 模型和 `asr/streamModelId`，默认关闭（仅 SenseVoice + VAD 段定稿）。丢旧初值 `maxLagMs=8000`、`keepMs=2000`，PC3 校准。 |
+
+| # | 头文件 | 追加（签名 / 类型见正文） | 关键决策 | 缺省 / 默认值 | 提供方 → 使用方 | 下游 |
+|---|---|---|---|---|---|---|
+| A10 | `subtitle/tap/audio_tap.h` | `backlogSamples()`、`dropOldest()`、`Stats` 两字段（§14） | 只追加消费者 API | 计数 0 | `AudioTap` → `LiveAsrWorker` | P1 |
+| A11 | `subtitle/runtime/asr_backend.h`、`asr_engine_library.h` | `IAsrBackend`、结果、工厂、加载器与四个扩展点对照（§15） | 执行与隔离由工厂选择 | `InProcessDllBackend` | runtime → worker / session | P1–P3 |
+| A12 | `tools/asr_host/capi/subrec_asr_capi.h` | C ABI、结构布局、状态码与导出符号（§16） | 谁分配谁释放，异常不出 DLL | ABI 版本 `1u` | DLL → `InProcessDllBackend` | P2、P4 |
+| A13 | `subtitle/runtime/`、`subtitle/service/subtitle_session.h` | `LiveAsrWorker`、落盘、终稿、时间轴、`SubtitleSession`（§17） | 先归档再丢旧，硬边界不跨句 | 不落盘、不补跑、启用暂停映射 | worker → session → service | P1、P3 |
+
 ## 2. 兼容性约定与验证
 
 | 约定 | 实现 | 测试（ctest 名） |
@@ -465,6 +486,405 @@ tick()          计算 streamLagSec（§5）；> 10 s 且看门狗本轮正常�
 | F17 | 未达门槛保持实验开关 | 默认关：`subtitle_d_service_stream_model_settings`、`streamSettingsSwitchOptIn`；门槛判定属 T24 PC3 验收 |
 
 慢流式模型演练（T13 §6.5 第 4 项）：`host_stream_fake_rtf_sweep`（T22），见 §5 末条。
+
+## 14. A10：`AudioTap` 消费者 API（`subtitle/tap/audio_tap.h`）
+
+OBS 对齐版（设计 §4.1）。在 `AudioTap` 消费者段追加两个方法，在既有 `Stats` **末尾**追加两个字段：
+
+```cpp
+int64_t backlogSamples() const noexcept;
+int64_t dropOldest(int64_t keepSamples) noexcept;
+
+struct Stats {
+    uint64_t pushed = 0, droppedBlocks = 0, droppedSamples = 0, formatRejects = 0, maxPushNs = 0;
+    uint64_t splices = 0;
+    uint64_t droppedOldestSamples = 0, dropOldestEvents = 0;
+};
+```
+
+1. `backlogSamples()` 只读原子量、wait-free。按 **48 kHz 样本**计 `push` 已接收但尚未 `release` 的积压，含未 `pop` 的块和已出队未释放的块。
+2. `dropOldest(keepSamples)` 只由消费者线程调用。保留最近 `keepSamples` 个 48 kHz 样本，按整块丢弃并 `release` 旧块，
+   返回实际丢弃样本数；分别累计 `droppedOldestSamples`、`dropOldestEvents`。实际丢旧后下一个 `pop` 的块带 `Block::splice = true`，强制断句。
+3. **不改生产者**：`push` 仍 wait-free、`noexcept`、不加锁、不分配；环满丢最新块，原有统计语义不变。
+   仅在长解码使 tap 积压超过容量 80% 时走消费者应急丢旧；常规丢旧在归档之后的 16 kHz 待识别队列，见 §17.1。
+
+## 15. A11：`IAsrBackend` 与四个预留扩展接口（`subtitle/runtime/`）
+
+设计 §4.2、§4.5–§4.6。`subtitle_runtime` 为纯 C++17、无 Qt；以下运行时签名省略 `namespace subtitle`。
+沿用 `#pragma once`、头部职责 / 线程说明与 `m_` 成员前缀。跨模块失败返回 `subtitle::Status`（`success()` / `error(code, msg)`，
+用 `ok()` 判断），异常不跨模块。样本号按 `48k` / `16k` 后缀区分，区间一律半开 `[begin, end)`，时间均对齐成片。
+
+| 扩展点 | 第一版 | 调用方 / 预留实现 |
+|---|---|---|
+| 1. `IAsrBackend`（执行 / 隔离） | `InProcessDllBackend`；测试用 `FakeAsrBackend` | worker 只依赖接口；预留 `ChildProcessBackend`，极简子进程壳加载同一 DLL，配 Job Object 和轻量 watchdog |
+| 2. `IAudioArchiveSink`（独立落盘） | `NullAudioArchiveSink` | worker 重采样后旁路 `append`；预留由 `PcmSpool` 改造的 `WavArchiveSink`（§17.2） |
+| 3. `IOfflineSubtitleFinalizer`（离线终稿） | `NullOfflineSubtitleFinalizer` | session 写出实时稿后询问；预留 `ArchiveRefineFinalizer` 补缺漏区间或全篇（§17.2） |
+| 4. `ITimelineMapper`（暂停 / 恢复） | `PauseTimelineMapper` **第一版即启用** | worker 映射时间并上报硬边界；预留独立时钟的偏移 / 漂移校正（§17.3） |
+
+### 15.1 后端、结果与工厂（`asr_backend.h`）
+
+```cpp
+enum class AsrExecutor { InProcess, ChildProcess, Fake };
+enum class AsrResultKind { Final, Stream };
+
+struct AsrResult {
+    AsrResultKind kind = AsrResultKind::Final;
+    int64_t begin16k = 0, end16k = 0;
+    std::string text, language, emotion, event;
+    std::vector<Word> words;
+    int64_t utt = 0;
+    bool endpoint = false;
+    bool forcedCut = false;
+    float decodeMs = 0.f;
+};
+
+struct AsrBackendInfo {
+    std::string executor;
+    std::string backendUsed;
+    std::string engineVersion;
+    uint32_t capiVersion = 0;
+};
+
+class IAsrBackend {
+public:
+    virtual ~IAsrBackend() = default;
+    virtual Status open(const EngineRequest &, AsrBackendInfo *info) = 0;
+    virtual Status accept(const float *pcm16k, size_t n, int64_t first16k) = 0;
+    virtual Status markBoundary(int64_t at16k) = 0;
+    virtual Status poll(std::vector<AsrResult> &out) = 0;
+    virtual Status flush(std::vector<AsrResult> &out) = 0;
+    virtual void requestCancel() noexcept = 0;
+    virtual void close() noexcept = 0;
+};
+
+class AsrBackendFactory {
+public:
+    virtual ~AsrBackendFactory() = default;
+    virtual std::unique_ptr<IAsrBackend> create(AsrExecutor, Status *err) = 0;
+};
+
+class DefaultAsrBackendFactory final : public AsrBackendFactory {
+public:
+    explicit DefaultAsrBackendFactory(std::filesystem::path engineDir);
+    std::unique_ptr<IAsrBackend> create(AsrExecutor, Status *err) override;
+};
+```
+
+- `AsrResult` 字符串为 UTF-8，`words` 用录制时间轴绝对毫秒，`decodeMs` 为解码耗时。`Stream` 的 `utt` 为句序号，
+  `end16k` 为已识别到的位置，`endpoint` 表示本句结束；`Final` 的 `forcedCut` 表示硬边界 / 最大段长强制封口。
+- 工厂按 `asr/executor` 选择执行方式，`engineDir` 默认 `{app}/asr`。第一版 `ChildProcess` 返回 `nullptr` + `NotSupported(104)`，
+  **不等于** `asr/pipeline=legacy`（后者仍走旧子进程链路）。`InProcessDllBackend` 负责 `EngineRequest` → `subrec_asr_config` 和结果缓冲转换。
+- 除 `requestCancel()` 可从任意线程打断解码外，后端方法只在 `LiveAsrWorker` 线程串行调用。`open` 加载模型，失败码为 301/302/303/305/310；
+  `info` 报告 `executor`（`inproc` / `child` / `fake`）、实际后端 `backendUsed`（如 `cpu`）、DLL 版本串 `engineVersion` 与 `capiVersion`。
+- `accept` 输入 16 kHz 单声道 float PCM，`first16k` 必须连续；暂停、恢复、丢旧等跳变前先 `markBoundary` 强制封口。
+  `accept` 可同步执行 VAD 封口与定稿解码，调用方据此统计 RTF。`poll` 非阻塞，结果**追加**到 `out`；
+  `flush` 在录制结束时刷出剩余 final 到 `out`；`close` 幂等，析构时也调用。
+
+### 15.2 动态加载器（`asr_engine_library.h`）
+
+```cpp
+class AsrEngineLibrary {
+public:
+    struct Api {
+        subrec_asr_get_api_version_fn getApiVersion = nullptr;
+        subrec_asr_set_log_callback_fn setLogCallback = nullptr;
+        subrec_asr_engine_create_fn create = nullptr;
+        subrec_asr_engine_destroy_fn destroy = nullptr;
+        subrec_asr_engine_accept_fn accept = nullptr;
+        subrec_asr_engine_mark_boundary_fn markBoundary = nullptr;
+        subrec_asr_engine_poll_fn poll = nullptr;
+        subrec_asr_engine_flush_fn flush = nullptr;
+        subrec_asr_engine_request_cancel_fn requestCancel = nullptr;
+        subrec_asr_last_error_fn lastError = nullptr;
+    };
+    static AsrEngineLibrary &instance();
+    Status load(const std::filesystem::path &dll);
+    bool loaded() const noexcept;
+    const Api &api() const noexcept;
+};
+```
+
+进程内单例，初始 `NotReady`；任意线程可 `load`，只尝试一次（`std::call_once` 语义），成功或失败都缓存，加载后不卸载。
+Windows 用 `LoadLibraryExW(path, nullptr, LOAD_WITH_ALTERED_SEARCH_PATH)` 加载 `{app}/asr/subrec_asr_engine.dll`，
+让 `onnxruntime.dll` 等依赖从同目录解析；`GetProcAddress` 解析 §16 全部符号并校验版本。其他平台仅测试用 `dlopen`。
+缺 DLL → `EngineRuntimeMissing(301)`；缺符号或版本不符 → `EngineSymbolMissing(302)`；成功后 `api()` 只读。
+
+## 16. A12：C ABI DLL 导出头（`tools/asr_host/capi/subrec_asr_capi.h`）
+
+设计 §4.3。`subrec_asr_engine.dll`（MSVC x64 `/MT`）和 MinGW 主程序共享纯 C 头，只依赖 `<stddef.h>`、`<stdint.h>`；
+C++ 下用 `extern "C"`。Windows 的 `SUBREC_ASR_API` 按 `SUBREC_ASR_CAPI_BUILD` 取 `__declspec(dllexport)` / `__declspec(dllimport)`，
+`SUBREC_ASR_CALL` 为 `__cdecl`；其他平台分别为默认可见性、空。此版本号独立于 legacy IPC 协议版本。
+
+### 16.1 版本、状态码与数据布局
+
+```c
+#define SUBREC_ASR_CAPI_VERSION 1u
+typedef int32_t subrec_asr_status;
+enum {
+    SUBREC_ASR_OK = 0,
+    SUBREC_ASR_E_INVALID_ARGUMENT = 101,
+    SUBREC_ASR_E_CANCELLED = 102,
+    SUBREC_ASR_E_OUT_OF_MEMORY = 105,
+    SUBREC_ASR_E_INTERNAL = 106,
+    SUBREC_ASR_E_NOT_READY = 107,
+    SUBREC_ASR_E_ENGINE_LOAD_FAILED = 303,
+    SUBREC_ASR_E_CPU_UNSUPPORTED = 305,
+    SUBREC_ASR_E_RECOGNIZE_FAILED = 306,
+    SUBREC_ASR_E_VAD_LOAD_FAILED = 310,
+    SUBREC_ASR_E_BUFFER_TOO_SMALL = 9001
+};
+typedef enum subrec_asr_result_kind {
+    SUBREC_ASR_RESULT_FINAL = 0, SUBREC_ASR_RESULT_STREAM = 1
+} subrec_asr_result_kind;
+typedef struct subrec_asr_engine subrec_asr_engine;
+
+typedef struct subrec_asr_config {
+    uint32_t struct_size;
+    const char *model_dir_utf8;
+    const char *vad_model_utf8;
+    const char *language;
+    int32_t num_threads;
+    float vad_threshold;
+    int32_t vad_min_speech_ms, vad_min_silence_ms, vad_speech_pad_ms, vad_max_segment_ms;
+    const char *stream_model_dir_utf8;
+    const char *stream_kind;
+    int32_t stream_rule1_ms, stream_rule2_ms, stream_rule3_ms;
+} subrec_asr_config;
+
+typedef struct subrec_asr_word {
+    int64_t begin_ms, end_ms;
+    uint32_t text_offset, text_length;
+    float prob;
+} subrec_asr_word;
+
+typedef struct subrec_asr_result {
+    uint32_t struct_size;
+    int32_t kind;
+    int64_t begin16k, end16k;
+    int64_t utt;
+    int32_t endpoint, forced_cut;
+    float decode_ms;
+    char language[16], emotion[32], event[32];
+    char *text;             uint32_t text_capacity;      uint32_t text_length;
+    subrec_asr_word *words; uint32_t words_capacity;     uint32_t words_count;
+    char *word_text;        uint32_t word_text_capacity; uint32_t word_text_length;
+} subrec_asr_result;
+```
+
+- 状态码与 `subtitle::ErrorCode` 数值一致，`9xxx` 为本 ABI 专用。入 / 出参结构 `config`、`result` 首字段为 `uint32_t struct_size`，
+  只追加字段，按大小使用双方已知的前缀。`word` 是结果数组元素，`begin_ms/end_ms` 为绝对毫秒，`text_offset/text_length` 指向 `word_text`，`prob < 0` 表示未提供。
+- `model_dir_utf8` 指向 SenseVoice 目录（`tokens.txt`、`model.int8.onnx`）；`vad_model_utf8` 是 `silero_vad.onnx` 全路径，
+  `NULL` 表示 DLL 同目录。`language` 如 `zh` / `auto`；录制中建议 `num_threads=1`，让 ORT 在低优先级调用线程计算。
+- `stream_model_dir_utf8 == NULL` 关闭草稿；`stream_kind` 支持 `paraformer` / `zipformer2-ctc` / `transducer`，
+  三条端点规则用毫秒（§3）。结果 `kind` 取 `subrec_asr_result_kind`，其他识别字段语义同 §15.1。
+
+### 16.2 导出函数与调用约定
+
+每个导出另提供同签名、同调用约定的函数指针类型 `<导出名>_fn`，供 §15.2 的符号表使用。日志回调类型与十个导出如下：
+
+```c
+typedef void (SUBREC_ASR_CALL *subrec_asr_log_fn)(int32_t level, const char *utf8, void *user);
+
+SUBREC_ASR_API uint32_t SUBREC_ASR_CALL subrec_asr_get_api_version(void);
+SUBREC_ASR_API void SUBREC_ASR_CALL subrec_asr_set_log_callback(subrec_asr_log_fn fn, void *user);
+SUBREC_ASR_API subrec_asr_status SUBREC_ASR_CALL subrec_asr_engine_create(
+    const subrec_asr_config *config, subrec_asr_engine **out);
+SUBREC_ASR_API void SUBREC_ASR_CALL subrec_asr_engine_destroy(subrec_asr_engine *engine);
+SUBREC_ASR_API subrec_asr_status SUBREC_ASR_CALL subrec_asr_engine_accept(
+    subrec_asr_engine *engine, const float *pcm16k, size_t n, int64_t first16k);
+SUBREC_ASR_API subrec_asr_status SUBREC_ASR_CALL subrec_asr_engine_mark_boundary(
+    subrec_asr_engine *engine, int64_t at16k);
+SUBREC_ASR_API subrec_asr_status SUBREC_ASR_CALL subrec_asr_engine_poll(
+    subrec_asr_engine *engine, subrec_asr_result *out, int32_t *has_result);
+SUBREC_ASR_API subrec_asr_status SUBREC_ASR_CALL subrec_asr_engine_flush(subrec_asr_engine *engine);
+SUBREC_ASR_API void SUBREC_ASR_CALL subrec_asr_engine_request_cancel(subrec_asr_engine *engine);
+SUBREC_ASR_API uint32_t SUBREC_ASR_CALL subrec_asr_last_error(char *buf, uint32_t capacity);
+```
+
+1. `get_api_version` 返回 `SUBREC_ASR_CAPI_VERSION`；`set_log_callback` 转发日志。`create` 加载 VAD、定稿与可选草稿模型，
+   返回不透明句柄。**谁分配谁释放**：句柄只由 DLL 的 `subrec_asr_engine_destroy` 释放，调用方不得 `free/delete`；引擎内部结果也由 DLL 释放。
+   PCM 与配置字符串（路径为 UTF-8）只在调用期间借用，长期使用须自行复制。不得跨 CRT 传 C++ 对象、`FILE *` 或依赖 `errno`。
+2. 同一 engine 的 `accept` / `mark_boundary` / `poll` / `flush` 由单一工作线程串行调用。送样与强制封口见 §15.1；
+   `flush` 结束 VAD 并将剩余 final 入队，再用 `poll` 取出。`request_cancel`、`get_api_version`、`last_error` 可从任意线程调用。
+3. `poll` 非阻塞，一次至多一条。`*has_result = 0` 表示暂无结果，`1` 表示已填充 `out` 并出队。
+   `text`、`words`、`word_text` 全部拷入调用方提供的缓冲；不足返回 `SUBREC_ASR_E_BUFFER_TOO_SMALL(9001)`，**结果不出队**，
+   按 `text_length`、`words_count`、`word_text_length` 扩容后重试。
+4. DLL 侧每个导出均在内部收口 C++ 异常，绝不跨边界抛出。返回状态的入口统一用 `guarded`：`std::bad_alloc` → 105，
+   其他 `std::exception` 或未知异常 → 106，并记录线程局部错误（分别为 `out of memory`、`what()`、`unknown exception`）。
+   `subrec_asr_last_error` 复制到调用方缓冲，返回所需字节数（含结尾 0），`buf` 可为 `NULL`。
+
+## 17. A13：`LiveAsrWorker`、落盘 / 终稿、时间轴与 `SubtitleSession`
+
+### 17.1 实时识别线程（设计 §4.4，`subtitle/runtime/live_asr_worker.h`）
+
+```cpp
+struct LagPolicy {
+    int maxLagMs = 8000;
+    int keepMs = 2000;
+    int feedChunkMs = 200;
+    int idleSleepMs = 10;
+    int tapEmergencyPercent = 80;
+};
+
+struct DroppedRange { int64_t begin16k = 0, end16k = 0; };
+
+struct LiveAsrStats {
+    uint64_t blocks = 0, gapSamples = 0, splices = 0;
+    uint64_t lagDropEvents = 0, lagDroppedSamples16k = 0, tapEmergencyDrops = 0;
+    int64_t received16k = 0, fed16k = 0;
+    double lagSec = 0, rtfEwma = 0;
+};
+
+class IAsrResultSink {
+public:
+    virtual ~IAsrResultSink() = default;
+    virtual void onResults(std::vector<AsrResult> results) = 0;
+    virtual void onBoundary(int64_t at16k) = 0;
+    virtual void onDropped(DroppedRange range) = 0;
+    virtual void onFailed(Status status) = 0;
+    virtual void onFinished(int64_t total16k) = 0;
+};
+
+class LiveAsrWorker {
+public:
+    struct Deps {
+        std::shared_ptr<AudioTap> tap;
+        IAsrBackend *backend = nullptr;
+        IAudioArchiveSink *archive = nullptr;
+        ITimelineMapper *timeline = nullptr;
+        IAsrResultSink *sink = nullptr;
+        IClock *clock = nullptr;
+        LagPolicy lag;
+    };
+    explicit LiveAsrWorker(Deps deps);
+    ~LiveAsrWorker();
+    LiveAsrWorker(const LiveAsrWorker &) = delete;
+    LiveAsrWorker &operator=(const LiveAsrWorker &) = delete;
+    Status start();
+    void requestStop() noexcept;
+    bool join(std::chrono::milliseconds timeout);
+    LiveAsrStats stats() const;
+};
+```
+
+`SubtitleSession` 所在线程构造、启动、请求停止并限时 `join`。worker 共享 tap，借用会话持有的后端等依赖；
+`requestStop()` 请求立即停止并调用 `backend->requestCancel()`；析构时若未 join，先 `requestStop()` 再 `join`。
+`stats()` 可在任意线程取快照。识别只用一个 `std::thread`（Windows：`THREAD_PRIORITY_BELOW_NORMAL`）；
+`IAsrResultSink` 回调均在 worker 线程发出，接收方负责以 Qt Queued 方式转投会话线程。
+
+1. 每轮 `AudioTap::pop` 取尽可用块，按 `pts48k` 补零，交给 `MonoResampler16k`。**先**将完整的 16 kHz 音频送 `IAudioArchiveSink::append`，
+   **再**进入待识别队列。tap `Empty` 时休眠 `idleSleepMs`。
+2. 仅按自身积压判定过载。待识别队列时长 **> `maxLagMs`** 时丢最旧音频，仅留最近 `keepMs`，累计 `lagDropEvents`、`lagDroppedSamples16k`，
+   以 `onDropped` 上报缺识别的 `DroppedRange`，在跳变前 `backend.markBoundary`，不跨断点拼句。归档不受这次丢旧影响。
+3. 每次 `accept` 至多 `feedChunkMs`，随后 `poll` → `onResults`。若长解码使 tap 积压超过容量的 `tapEmergencyPercent`%，
+   才在 48 kHz 侧调用 §14 的 `dropOldest`，另计 `tapEmergencyDrops`。块带 `splice` 时调用 `timeline.onSplice`、
+   `backend.markBoundary` 和 `sink.onBoundary`；无新块的暂停边界也不得遗漏（§17.3）。
+4. tap `Eof` → 重采样器 flush → 后端 `flush` → 交付剩余 final → `onFinished(total16k)`；`Aborted` 不 flush，直接结束。
+   后端失败只报一次 `onFailed`，停止识别但继续消费 tap，不反压录制。
+
+### 17.2 独立音频落盘与离线终稿（设计 §4.5）
+
+**`subtitle/runtime/audio_archive_sink.h`**：归档是旁路，不是实时识别的数据源。
+
+```cpp
+class IAudioArchiveSink {
+public:
+    virtual ~IAudioArchiveSink() = default;
+    virtual bool enabled() const noexcept = 0;
+    virtual Status begin(const std::filesystem::path &mp4) = 0;
+    virtual Status append(const float *pcm16k, size_t n, int64_t first16k) = 0;
+    virtual void markBoundary(int64_t at16k) noexcept = 0;
+    virtual Status finish(bool keepFile) = 0;
+    virtual std::filesystem::path path() const = 0;
+    virtual Status lastError() const = 0;
+};
+```
+
+- `begin` / `finish` 在会话线程，`append` / `markBoundary` 只在 worker 线程。归档写失败只记 `lastError`，不影响识别与录制；
+  录制失败或用户关闭归档时 `finish(false)` 删除文件。预留 `WavArchiveSink` 写 16 kHz s16 WAV，原子回填 RIFF。
+- 默认 `NullAudioArchiveSink` 不落盘，`enabled()` 为 false，`path()` 为空，`markBoundary` 空操作，其余方法返回 `Status::success()`。
+
+**`subtitle/runtime/offline_finalizer.h`**：离线补跑不阻塞实时稿写出。
+
+```cpp
+struct FinalizeContext {
+    std::filesystem::path mp4, srt, archiveWav;
+    std::vector<DroppedRange> dropped;
+    std::vector<int64_t> boundaries16k;
+    int64_t total16k = 0;
+    bool mp4Finalized = false;
+};
+
+class IOfflineSubtitleFinalizer {
+public:
+    virtual ~IOfflineSubtitleFinalizer() = default;
+    virtual bool accepts(const FinalizeContext &) const = 0;
+    virtual Status run(const FinalizeContext &, SubtitleDocument &doc, const std::atomic<bool> &cancel) = 0;
+};
+```
+
+- `archiveWav` 为空表示无归档；`dropped` 记录实时丢旧区间，`boundaries16k` 记录暂停 / 恢复硬边界。`SubtitleSession` 在实时结果写出
+  `name.srt` **之后**询问 `accepts()`，仅为 true 时在后台线程 `run()`。实现可只替换 `dropped` 区间或全篇；`cancel` 置位时尽快返回 `Cancelled(102)`。
+- 补跑成功时将实时稿另存 `name.live.srt`，再由 `SubtitleMerger::finalize` 原子覆盖 `name.srt`。默认 `NullOfflineSubtitleFinalizer`
+  的 `accepts()` 为 false，`run()` 返回 `NotSupported(104)`，直接以实时结果定稿。
+
+### 17.3 暂停 / 恢复时间轴（设计 §4.6，`subtitle/runtime/timeline_mapper.h`）
+
+```cpp
+class ITimelineMapper {
+public:
+    virtual ~ITimelineMapper() = default;
+    virtual void reset() noexcept = 0;
+    virtual void onSplice(int64_t tap48k) = 0;
+    virtual int64_t toOutput16k(int64_t tap48k) const noexcept = 0;
+    virtual int64_t toOutputMs(int64_t tap48k) const noexcept = 0;
+    virtual const std::vector<int64_t> &boundaries16k() const noexcept = 0;
+};
+```
+
+`PauseTimelineMapper` 只在 worker 线程使用。tap `pts48k` 来自编码器 `apts`，暂停期间不推帧，已与 MP4 音频时间轴一致，
+第一版 `m_offset48k` 恒为 0，不重复扣除暂停时长。`reset()` 清空边界并将偏移归零；`toOutput16k`、`toOutputMs`
+分别返回 `(tap48k + m_offset48k) / 3`、`(tap48k + m_offset48k) / 48`。块带 `splice` 或 `spliceRequested()` 后无新块均调用 `onSplice`；
+映射后仅在列表为空或新值大于末项时追加，`boundaries16k()` 严格升序。通过 `IAsrResultSink::onBoundary` 将硬边界交给会话。
+
+### 17.4 单次录制会话（设计 §4.7，`subtitle/service/subtitle_session.h`）
+
+```cpp
+struct SubtitleSessionDeps {
+    std::unique_ptr<subtitle::IAsrBackend> backend;
+    std::unique_ptr<subtitle::IAudioArchiveSink> archive = std::make_unique<subtitle::NullAudioArchiveSink>();
+    std::unique_ptr<subtitle::IOfflineSubtitleFinalizer> finalizer = std::make_unique<subtitle::NullOfflineSubtitleFinalizer>();
+    std::unique_ptr<subtitle::ITimelineMapper> timeline = std::make_unique<subtitle::PauseTimelineMapper>();
+    subtitle::IClock *clock = nullptr;
+    subtitle::LagPolicy lag;
+};
+
+class SubtitleSession : public QObject {
+    Q_OBJECT
+public:
+    SubtitleSession(subtitle::JobId id, SubtitleSessionDeps deps, QObject *parent = nullptr);
+    ~SubtitleSession() override;
+
+public slots:
+    void start(QString mp4, std::shared_ptr<subtitle::AudioTap> tap, subtitle::EngineRequest request,
+               subtitle::CueConfig cue, subtitle::LiveConfig live);
+    void endRecording(bool mp4Finalized);
+    void cancel();
+
+signals:
+    void stateChanged(subtitle::JobId id, QString state, double lagSeconds);
+    void currentSplitChanged(subtitle::JobId id, QString confirmed, QString tentative);
+    void finished(subtitle::JobId id, QString srtPath);
+    void failed(subtitle::JobId id, int code, QString message);
+};
+```
+
+- 每次录制一个会话，运行在 `SubtitleService` 持有的 `"subtitle"` QThread，**不在 GUI 线程写盘**。会话组合 `LiveAsrWorker`、
+  `SubtitleMerger`、`SubtitleDocument` 和 `SentenceFixer`，将结果与边界交给 `onFinal` / `onStream` / `onSplice`；草稿只显示、不进 SRT，cue 不跨硬边界。
+- 实时稿经 `flushPart` 节流写 `.srt.part`；`endRecording` 投递后立即返回，待 tap `Eof` 与剩余 final 到齐，MP4 成功收尾才 `finalize` 原子写 `.srt`，
+  再按 §17.2 判断是否补跑。`endRecording(false)` 不写 `.srt`，`cancel()` 请求停止。
+- 会话状态仅 `Live` / `Finishing` / `Done` / `Failed`，不使用 L0–L4、rec 证据链、宿主重启或毒段。§1.5 D4 的 `lagging` 是服务层短暂提示，
+  不是新增会话状态。P3 将 `subtitle_session.h` 登记到 `subtitle/m0_check/CMakeLists.txt` 的 Qt 头列表，其余 runtime 头按纯 C++ 检查。
 
 ---
 
