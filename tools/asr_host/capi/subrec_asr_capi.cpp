@@ -3,6 +3,14 @@
 #include "asr_engine.h"
 #if !SUBREC_ASR_CAPI_FAKE
 #include "engine_sherpa.h"
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <dlfcn.h>
+#endif
 #endif
 
 #include <algorithm>
@@ -27,6 +35,36 @@ subrec_asr_log_fn logCallback = nullptr;
 void *logUser = nullptr;
 #if SUBREC_ASR_CAPI_FAKE
 std::mutex fakeRngMutex;
+#else
+std::filesystem::path resolveVadModel(const char *configured)
+{
+    if (configured && *configured) return std::filesystem::u8path(configured);
+
+    static constexpr wchar_t moduleAnchor = 0;
+#ifdef _WIN32
+    HMODULE module = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            &moduleAnchor, &module))
+        return {};
+    std::wstring filename(512, L'\0');
+    for (;;) {
+        const auto length = GetModuleFileNameW(module, filename.data(), static_cast<DWORD>(filename.size()));
+        if (!length) return {};
+        if (length < filename.size()) {
+            filename.resize(length);
+            break;
+        }
+        filename.resize(filename.size() * 2);
+    }
+#else
+    Dl_info info{};
+    if (!dladdr(&moduleAnchor, &info) || !info.dli_fname || !*info.dli_fname) return {};
+    std::error_code error;
+    const auto filename = std::filesystem::absolute(info.dli_fname, error);
+    if (error) return {};
+#endif
+    return std::filesystem::path(filename).parent_path() / "silero_vad.onnx";
+}
 #endif
 
 void logMessage(const char *message)
@@ -167,9 +205,13 @@ public:
         m_vad = asrhost::createVad(request, &status);
 #else
         request.engineId = "sherpa-onnx";
-        const auto model = config.vad_model_utf8 ? std::filesystem::u8path(config.vad_model_utf8)
-                                                  : std::filesystem::path{};
+        const auto model = resolveVadModel(config.vad_model_utf8);
+        if (model.empty()) return fail(SUBREC_ASR_E_VAD_LOAD_FAILED, "cannot locate ASR engine library for Silero VAD");
         m_vad = asrhost::createSherpaVad(request, &status, model);
+        if (!m_vad && status.code == subtitle::ErrorCode::VadLoadFailed) {
+            std::error_code error;
+            if (!std::filesystem::is_regular_file(model, error)) status.message = "Silero model missing: " + model.u8string();
+        }
 #endif
         if (!m_vad) return failure(status);
         m_engine = asrhost::createEngine(request.engineId, options, &status);

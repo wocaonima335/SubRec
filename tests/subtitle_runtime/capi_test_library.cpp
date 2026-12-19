@@ -1,10 +1,16 @@
 #include "tools/asr_host/capi/subrec_asr_capi.h"
 
 extern "C" {
+#ifdef SUBREC_TEST_SIBLING_DEPENDENCY
+__declspec(dllimport) uint32_t SUBREC_ASR_CALL subrec_test_sibling_version(void);
+#endif
+
 uint32_t SUBREC_ASR_CALL subrec_asr_get_api_version(void)
 {
 #ifdef SUBREC_TEST_WRONG_VERSION
     return SUBREC_ASR_CAPI_VERSION + 1;
+#elif defined(SUBREC_TEST_SIBLING_DEPENDENCY)
+    return subrec_test_sibling_version();
 #else
     return SUBREC_ASR_CAPI_VERSION;
 #endif

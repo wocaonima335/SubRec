@@ -14,6 +14,16 @@
 
 namespace subtitle {
 
+namespace {
+Status loadFailure(const std::filesystem::path &path, const std::string &detail)
+{
+    std::error_code error;
+    const bool missing = !std::filesystem::exists(path, error) && !error;
+    const auto reason = missing ? "ASR library not found: " : "cannot load ASR library: ";
+    return Status::error(ErrorCode::EngineRuntimeMissing, reason + path.u8string() + " (" + detail + ")");
+}
+}
+
 AsrEngineLibrary &AsrEngineLibrary::instance()
 {
     static AsrEngineLibrary library;
@@ -48,15 +58,25 @@ try {
     const auto path = std::filesystem::absolute(dll, error);
     if (error || dll.empty()) return Status::error(ErrorCode::EngineRuntimeMissing, "invalid ASR library path");
 #ifdef _WIN32
-    auto *handle = LoadLibraryExW(path.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+    auto native = path.lexically_normal();
+    native.make_preferred();
+    DWORD previousMode = 0;
+    const auto modeSet = SetThreadErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX, &previousMode);
+    auto *handle = LoadLibraryExW(native.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+    const auto loadError = handle ? ERROR_SUCCESS : GetLastError();
+    if (modeSet) SetThreadErrorMode(previousMode, nullptr);
+    if (!handle) return loadFailure(native, "GetLastError=" + std::to_string(loadError));
     std::unique_ptr<void, void (*)(void *)> module(handle, [](void *value) { FreeLibrary(static_cast<HMODULE>(value)); });
     auto symbol = [handle](const char *name) { return GetProcAddress(handle, name); };
 #else
     auto *handle = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (!handle) {
+        const auto *detail = dlerror();
+        return loadFailure(path, detail ? detail : "dlopen failed");
+    }
     std::unique_ptr<void, void (*)(void *)> module(handle, [](void *value) { dlclose(value); });
     auto symbol = [handle](const char *name) { return dlsym(handle, name); };
 #endif
-    if (!module) return Status::error(ErrorCode::EngineRuntimeMissing, path.u8string());
 
     Api api;
     const char *missing = nullptr;

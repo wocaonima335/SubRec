@@ -56,8 +56,26 @@ add_dependencies(capi_loader_tests subrec_asr_engine_fake capi_wrong_version cap
 if(MSVC)
     target_compile_options(capi_loader_tests PRIVATE /utf-8)
 endif()
-foreach(case IN ITEMS capi_version_mismatch_is_302 capi_missing_dll_is_301
+set(capi_loader_cases capi_version_mismatch_is_302 capi_missing_dll_is_301
                       capi_missing_symbol_is_302 inproc_backend_roundtrip_fake_dll)
+if(WIN32)
+    add_library(capi_sibling_dependency SHARED capi_sibling_dependency.cpp)
+    add_library(capi_with_sibling SHARED capi_test_library.cpp)
+    set_target_properties(capi_with_sibling capi_sibling_dependency PROPERTIES
+        AUTOMOC OFF AUTOUIC OFF AUTORCC OFF RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/capi-siblings")
+    target_link_libraries(capi_sibling_dependency PRIVATE subtitle_headers)
+    target_link_libraries(capi_with_sibling PRIVATE subtitle_headers capi_sibling_dependency)
+    target_compile_definitions(capi_with_sibling PRIVATE SUBREC_ASR_CAPI_BUILD SUBREC_TEST_SIBLING_DEPENDENCY)
+    target_compile_definitions(capi_loader_tests PRIVATE
+        SIBLING_DLL="$<TARGET_FILE:capi_with_sibling>"
+        SIBLING_DEPENDENCY_NAME="$<TARGET_FILE_NAME:capi_sibling_dependency>")
+    add_dependencies(capi_loader_tests capi_with_sibling)
+    list(APPEND capi_loader_cases capi_altered_search_path_resolves_sibling_dependency)
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_link_libraries(capi_loader_tests PRIVATE ${CMAKE_DL_LIBS})
+    list(APPEND capi_loader_cases capi_load_failure_includes_dlerror)
+endif()
+foreach(case IN LISTS capi_loader_cases)
     add_test(NAME ${case} COMMAND capi_loader_tests ${case})
     set_tests_properties(${case} PROPERTIES TIMEOUT 20 LABELS "subtitle;runtime" ENVIRONMENT "SUBREC_ASR_TEST_HOOKS=1")
 endforeach()

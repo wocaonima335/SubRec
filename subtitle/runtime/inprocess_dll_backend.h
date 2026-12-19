@@ -27,6 +27,7 @@ private:
     std::filesystem::path m_dll;
     AsrEngineLibrary &m_library;
     AsrEngineLibrary::Api m_api;
+    // 原子只用于 open 与 requestCancel 之间的句柄发布；requestCancel 不得与 close 或析构并发。
     std::atomic<subrec_asr_engine *> m_engine{nullptr};
     std::atomic<bool> m_cancelRequested{false};
     std::vector<char> m_text, m_wordText;

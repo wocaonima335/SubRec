@@ -620,9 +620,11 @@ public:
 
 进程内单例，初始 `NotReady`；任意线程可 `load`，只尝试一次（`std::call_once` 语义），成功或失败都缓存，加载后不卸载。
 测试可用 `isolated()` 创建独立的单次加载器，既不重置也不共享单例缓存。未通过符号或版本检查的模块不发布。
+调用方可传入 Qt 风格的正斜杠路径；加载器负责转换为绝对路径，并在 Windows 上规范化路径、改用反斜杠。
 Windows 用 `LoadLibraryExW(path, nullptr, LOAD_WITH_ALTERED_SEARCH_PATH)` 加载 `{app}/asr/subrec_asr_engine.dll`，
 让 `onnxruntime.dll` 等依赖从同目录解析；`GetProcAddress` 解析 §16 全部符号并校验版本。其他平台仅测试用 `dlopen`。
-缺 DLL → `EngineRuntimeMissing(301)`；缺符号或版本不符 → `EngineSymbolMissing(302)`；成功后 `api()` 只读。
+主库缺失或加载失败（含依赖缺失）→ `EngineRuntimeMissing(301)`，系统加载失败的详情包含 `GetLastError()` 数值或 `dlerror()` 文本；
+缺符号或版本不符 → `EngineSymbolMissing(302)`；成功后 `api()` 只读。
 
 ## 16. A12：C ABI DLL 导出头（`tools/asr_host/capi/subrec_asr_capi.h`）
 
@@ -689,7 +691,8 @@ typedef struct subrec_asr_result {
 - 状态码与 `subtitle::ErrorCode` 数值一致，`9xxx` 为本 ABI 专用。入 / 出参结构 `config`、`result` 首字段为 `uint32_t struct_size`，
   只追加字段，按大小使用双方已知的前缀。`word` 是结果数组元素，`begin_ms/end_ms` 为绝对毫秒，`text_offset/text_length` 指向 `word_text`，`prob < 0` 表示未提供。
 - `model_dir_utf8` 指向 SenseVoice 目录（`tokens.txt`、`model.int8.onnx`）；`vad_model_utf8` 是 `silero_vad.onnx` 全路径，
-  `NULL` 表示 DLL 同目录。`language` 如 `zh` / `auto`；录制中建议 `num_threads=1`，让 ORT 在低优先级调用线程计算。
+  `NULL` 或空串时取引擎 DLL / 共享库自身目录下的 `silero_vad.onnx`，不回退到宿主可执行文件目录，也不读取 legacy 环境变量
+  `SUBREC_ASR_VAD_MODEL`。`language` 如 `zh` / `auto`；录制中建议 `num_threads=1`，让 ORT 在低优先级调用线程计算。
 - `stream_model_dir_utf8` 为 `NULL` 或空串时关闭草稿；`stream_kind` 支持 `paraformer` / `zipformer2-ctc` / `transducer`，
   三条端点规则用毫秒（§3）。结果 `kind` 取 `subrec_asr_result_kind`，其他识别字段语义同 §15.1。
 
@@ -721,6 +724,7 @@ SUBREC_ASR_API uint32_t SUBREC_ASR_CALL subrec_asr_last_error(char *buf, uint32_
    PCM 与配置字符串（路径为 UTF-8）只在调用期间借用，长期使用须自行复制。不得跨 CRT 传 C++ 对象、`FILE *` 或依赖 `errno`。
 2. 同一 engine 的 `accept` / `mark_boundary` / `poll` / `flush` 由单一工作线程串行调用。送样与强制封口见 §15.1；
    `flush` 结束 VAD 并将剩余 final 入队，再用 `poll` 取出。`request_cancel`、`get_api_version`、`last_error` 可从任意线程调用。
+   `request_cancel` 只置原子标志，不阻塞、不回调、不抛异常；不得与同一句柄的 `destroy` 并发。
 3. `poll` 非阻塞，一次至多一条。`*has_result = 0` 表示暂无结果，`1` 表示已填充 `out` 并出队。
    `text`、`words`、`word_text` 全部拷入调用方提供的缓冲；不足返回 `SUBREC_ASR_E_BUFFER_TOO_SMALL(9001)`，**结果不出队**，
    按 `text_length`、`words_count`、`word_text_length` 扩容后重试。两种文本长度均为 UTF-8 字节数，不含结尾 0，

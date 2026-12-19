@@ -5,6 +5,15 @@
 #include <cstring>
 #include <future>
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#elif defined(__linux__)
+#include <dlfcn.h>
+#endif
+
 using namespace subtitle;
 using namespace std::chrono_literals;
 
@@ -15,8 +24,17 @@ void checkRejected(const std::filesystem::path &path, ErrorCode expected, const 
 {
     auto library = AsrEngineLibrary::isolated();
     CHECK(!library.loaded());
+#ifdef _WIN32
+    const auto previousMode = GetThreadErrorMode();
+#endif
     const auto status = library.load(path);
-    CHECK(status.code == expected && status.message.find(detail) != std::string::npos);
+#ifdef _WIN32
+    CHECK(GetThreadErrorMode() == previousMode);
+    if (expected == ErrorCode::EngineRuntimeMissing) CHECK(status.message.find("GetLastError=") != std::string::npos);
+#endif
+    CHECK_MSG(status.code == expected && status.message.find(detail) != std::string::npos, status.message);
+    if (expected == ErrorCode::EngineRuntimeMissing)
+        CHECK(status.message.find(path.filename().u8string()) != std::string::npos);
     CHECK(!library.loaded() && !library.api().create && !library.api().getApiVersion);
     CHECK(library.load(fakeDll).code == expected);
     auto valid = AsrEngineLibrary::isolated();
@@ -160,8 +178,38 @@ TEST(capi_version_mismatch_is_302)
 
 TEST(capi_missing_dll_is_301)
 {
-    checkRejected(fakeDll.parent_path() / "no-such-asr-engine.dll", ErrorCode::EngineRuntimeMissing, "no-such");
+    checkRejected(fakeDll.parent_path() / "no-such-asr-engine.dll", ErrorCode::EngineRuntimeMissing, "ASR library not found");
 }
+
+#ifdef _WIN32
+TEST(capi_altered_search_path_resolves_sibling_dependency)
+{
+    const std::filesystem::path path = std::filesystem::u8path(SIBLING_DLL).generic_wstring();
+    const auto dependency = std::filesystem::u8path(SIBLING_DEPENDENCY_NAME);
+    CHECK(path.is_absolute() && path.native().find(L'/') != std::wstring::npos);
+    CHECK(path.native().find(L'\\') == std::wstring::npos);
+    CHECK(std::filesystem::is_regular_file(path.parent_path() / dependency));
+    CHECK(!GetModuleHandleW(dependency.c_str()));
+    CHECK(!SearchPathW(nullptr, dependency.c_str(), nullptr, 0, nullptr, nullptr));
+
+    auto library = AsrEngineLibrary::isolated();
+    const auto previousMode = GetThreadErrorMode();
+    const auto status = library.load(path);
+    CHECK(GetThreadErrorMode() == previousMode);
+    CHECK_MSG(status.ok(), status.message);
+    CHECK(library.loaded() && library.api().getApiVersion() == SUBREC_ASR_CAPI_VERSION);
+    CHECK(GetModuleHandleW(dependency.c_str()));
+}
+#elif defined(__linux__)
+TEST(capi_load_failure_includes_dlerror)
+{
+    const auto directory = std::filesystem::current_path();
+    CHECK(!dlopen(directory.c_str(), RTLD_NOW | RTLD_LOCAL));
+    const auto *detail = dlerror();
+    CHECK(detail && *detail);
+    checkRejected(directory, ErrorCode::EngineRuntimeMissing, detail);
+}
+#endif
 
 TEST(capi_missing_symbol_is_302)
 {
