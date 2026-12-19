@@ -123,7 +123,11 @@ struct WorkerState {
             }
             if (result == AudioTap::Pop::Empty) {
                 if (tap->spliceRequested()) {
-                    spool->markSplice16k(spool->committedSamples());
+                    if (writable && expected48k != 0) {
+                        resampler.flush(output);
+                        append();
+                    }
+                    spool->markSplice16k(expected48k == 0 ? spool->committedSamples() : expected48k / 3);
                     tap->consumeSpliceRequest();
                     ++splices;
                 }

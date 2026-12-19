@@ -7,6 +7,9 @@
 #include "capture/wasapi_capture_backend.h"
 #endif
 #include "recorder/ffrecorder.h"
+#if defined(SUBREC_HAS_SUBTITLE)
+#include "thread/ffaencoderthread.h"
+#endif
 
 extern "C" {
 #include <libavutil/time.h>
@@ -278,7 +281,11 @@ void CaptureScheduler::pause()
     }
     m_recorder.applyPauseState(true, av_gettime_relative());
 #if defined(SUBREC_HAS_SUBTITLE)
-    if (m_recordingTap) m_recordingTap->markSplice();
+    const int64_t pts48k = av_rescale(m_recorder.mediaClock().nowMediaUs(), 48000, 1000000);
+    if (m_recordingTap) {
+        if (auto *worker = m_recorder.getAEncoderThread())
+            worker->requestSpliceAt(pts48k, true);
+    }
 #endif
     setStateLocked(CaptureSchedulerState::Paused, QStringLiteral("pause requested"));
 }
@@ -293,7 +300,11 @@ void CaptureScheduler::resume()
     }
     m_recorder.applyPauseState(false, av_gettime_relative());
 #if defined(SUBREC_HAS_SUBTITLE)
-    if (m_recordingTap) m_recordingTap->markSplice();
+    const int64_t pts48k = av_rescale(m_recorder.mediaClock().nowMediaUs(), 48000, 1000000);
+    if (m_recordingTap) {
+        if (auto *worker = m_recorder.getAEncoderThread())
+            worker->requestSpliceAt(pts48k, false);
+    }
 #endif
     setStateLocked(CaptureSchedulerState::Running, QStringLiteral("resume requested"));
 }

@@ -4,6 +4,7 @@
 #include "ffthread.h"
 
 #include <condition_variable>
+#include <deque>
 #include <mutex>
 #if defined(SUBREC_HAS_SUBTITLE)
 #include <memory>
@@ -40,6 +41,7 @@ public:
     // Set before start, clear only after the audio worker has joined.
     void setAudioTap(std::shared_ptr<subtitle::AudioTap> tap);
 #endif
+    void requestSpliceAt(int64_t pts48k, bool isPause);
     void requestDrainStop();
     void requestAbort();
     void close();
@@ -55,10 +57,27 @@ private:
     void initEncoder(AVFrame *frame);
     void failEncoding(int error);
     void drainReadyAudioFrames();
+#if defined(SUBREC_HAS_SUBTITLE)
+    struct SpliceRequest {
+        int64_t pts48k = 0;
+        bool isPause = false;
+    };
+    bool peekSpliceRequest(SpliceRequest &request);
+    bool takeSpliceRequest(SpliceRequest &request);
+    void finishSpliceWithoutFrame(bool finishing);
+    void pushAudioTapFrame(const AVFrame &frame,
+                           int64_t pts48k,
+                           int64_t frameEndPts48k,
+                           int64_t frameSize48k);
+#endif
 
 private:
 #if defined(SUBREC_HAS_SUBTITLE)
     std::shared_ptr<subtitle::AudioTap> m_audioTap;
+    std::mutex m_spliceMutex;
+    std::deque<SpliceRequest> m_spliceRequests;
+    bool m_tapPaused = false;
+    int64_t m_nextTapPts48k = AV_NOPTS_VALUE;
 #endif
     FFAEncoder *aEncoder = nullptr;
     FFAFrameQueue *frmQueue = nullptr;

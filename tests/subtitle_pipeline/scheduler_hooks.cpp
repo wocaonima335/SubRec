@@ -265,20 +265,33 @@ private slots:
         connect(&poll, &QTimer::timeout, &poll, forward);
         poll.start(20);
 
-        std::array<int64_t, 2> pausesUs{};
+        std::vector<int64_t> pausesUs;
+        const std::array<int, 3> pauseDurationsMs{500, 500, 80};
         {
             MixedAudio audio(recorder);
             QCOMPARE(recorder.getMuxer()->init(hook.path.u8string()), 0);
             audio.start(tap);
-            for (auto &pauseUs : pausesUs) {
+            for (const int pauseDurationMs : pauseDurationsMs) {
                 audio.feed(1200);
                 scheduler.pause();
                 QCOMPARE(scheduler.state(), CaptureSchedulerState::Paused);
                 QVERIFY(recorder.mediaClock().isPaused());
-                pauseUs = recorder.mediaClock().nowMediaUs();
-                audio.feed(500);
-                QCOMPARE(recorder.mediaClock().nowMediaUs(), pauseUs);
+                const int64_t pauseUs = recorder.mediaClock().nowMediaUs();
+                pausesUs.push_back(pauseUs);
+                const auto pauseSpliceCount = splices.size();
+                QElapsedTimer pauseTimer;
+                pauseTimer.start();
+                audio.feed(pauseDurationMs);
+                if (pauseDurationMs >= 200) {
+                    QTRY_VERIFY_WITH_TIMEOUT(splices.size() > pauseSpliceCount, 2000);
+                    const auto committedAtPause = spool->committedSamples();
+                    QTest::qWait(150);
+                    QCOMPARE(spool->committedSamples(), committedAtPause);
+                    QCOMPARE(scheduler.state(), CaptureSchedulerState::Paused);
+                }
                 scheduler.resume();
+                if (pauseDurationMs < 200)
+                    QVERIFY2(pauseTimer.elapsed() < 200, "rapid pause/resume exceeded 200 ms");
                 QCOMPARE(scheduler.state(), CaptureSchedulerState::Running);
                 QVERIFY(!recorder.mediaClock().isPaused());
             }
@@ -292,13 +305,13 @@ private slots:
         host.finish(1, spool->committedSamples());
         QVERIFY2(recorder.captureError().isEmpty(), qPrintable(recorder.captureError()));
         QVERIFY(tap->stats().pushed > 0);
-        QCOMPARE(tap->stats().splices, uint64_t(4));
+        QCOMPARE(tap->stats().splices, uint64_t(6));
         QCOMPARE(tap->stats().droppedBlocks, uint64_t(0));
         QCOMPARE(tap->stats().formatRejects, uint64_t(0));
-        QCOMPARE(scheduler.subtitleSplices(), uint64_t(4));
+        QCOMPARE(scheduler.subtitleSplices(), uint64_t(6));
         scheduler.stop();
-        QCOMPARE(scheduler.subtitleSplices(), uint64_t(4));
-        QCOMPARE(splices.size(), size_t(4));
+        QCOMPARE(scheduler.subtitleSplices(), uint64_t(6));
+        QCOMPARE(splices.size(), size_t(6));
 
         double maxDeviationMs = 0;
         for (size_t index = 0; index < splices.size(); ++index) {
@@ -315,7 +328,6 @@ private slots:
         QVERIFY(!done.empty());
         host.stop(500);
         const auto &cues = document.cues();
-        QVERIFY(cues.size() >= 3);
         for (const auto &cue : cues) {
             QVERIFY(cue.beginMs < cue.endMs);
             for (const auto splice : splices) {

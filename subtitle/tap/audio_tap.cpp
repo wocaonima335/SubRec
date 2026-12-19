@@ -107,8 +107,7 @@ void AudioTap::push(const AVFrame &frame) noexcept
 
 void AudioTap::markSplice() noexcept
 {
-    auto &request = m_impl->requested;
-    request.store(request.load(std::memory_order_relaxed) + 1, std::memory_order_release);
+    m_impl->requested.fetch_add(1, std::memory_order_relaxed);
 }
 void AudioTap::finish() noexcept { m_impl->finished.store(true, std::memory_order_release); }
 void AudioTap::abort() noexcept { m_impl->aborted.store(true, std::memory_order_release); }
