@@ -11,6 +11,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QRegularExpression>
 #include <QSettings>
 #include <QTemporaryDir>
 #include <QThread>
@@ -91,6 +92,34 @@ struct DiagnosticCapture final {
     }
 
     ~DiagnosticCapture() { diagnostic::sink.store(previous, std::memory_order_release); }
+
+    QStringList snapshot() const
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        return lines;
+    }
+};
+
+struct ObsTickCapture final {
+    static inline std::mutex mutex;
+    static inline QStringList lines;
+    static inline QtMessageHandler previous = nullptr;
+
+    ObsTickCapture()
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        lines.clear();
+        previous = qInstallMessageHandler([](QtMsgType type, const QMessageLogContext &context,
+                                             const QString &message) {
+            if (type == QtInfoMsg && message.startsWith("[SubDiag:obs] tick")) {
+                std::lock_guard<std::mutex> lock(mutex);
+                lines << message;
+            }
+            if (previous) previous(type, context, message);
+        });
+    }
+
+    ~ObsTickCapture() { qInstallMessageHandler(previous); }
 
     QStringList snapshot() const
     {
@@ -535,6 +564,34 @@ private slots:
         QCOMPARE(snapshot.splices, uint64_t(0));
     }
 
+    void session_obs_tick_excludes_pts_gap_from_drop_metrics()
+    {
+        settings.setValue("asr/maxLagMs", 10000);
+        settings.setValue("asr/keepMs", 9999);
+        settings.sync();
+        ObsTickCapture capture;
+        Factory factory;
+        SubtitleService service;
+        service.setBackendFactory(&factory);
+        auto tap = service.beginRecording(dir.filePath("gap-tick.mp4").toStdString());
+        QVERIFY(tap);
+        feed(*tap, 12000, 1);
+        QTRY_VERIFY(serviceDiagnostics(&service).fed16k >= 159000);
+        service.endRecording(true);
+        QTRY_COMPARE(service.state(), "done");
+
+        const auto lines = capture.snapshot();
+        QVERIFY(!lines.isEmpty());
+        bool sawDone = false;
+        for (const auto &line : lines) {
+            if (!line.contains("state= done")) continue;
+            sawDone = true;
+            QVERIFY(line.contains("lagDropEvents= 0"));
+            QVERIFY(line.contains("lagDroppedSamples16k= 0"));
+        }
+        QVERIFY(sawDone);
+    }
+
     void session_drop_boundary_and_finalize_context()
     {
         Fixture fixture;
@@ -641,6 +698,40 @@ private slots:
         QVERIFY(fixture.states.size() >= 2 && fixture.states.size() <= 5);
         fixture.end();
         QTRY_COMPARE(fixture.finished, fixture.srt);
+    }
+
+    void session_obs_tick_diagnostics()
+    {
+        ObsTickCapture capture;
+        Fixture fixture;
+        fixture.start();
+        QTest::qWait(2200);
+        const auto beforeEnd = capture.snapshot();
+        QVERIFY(beforeEnd.size() >= 2);
+
+        fixture.end();
+        QTRY_COMPARE_WITH_TIMEOUT(fixture.finished, fixture.srt, 5000);
+        const auto lines = capture.snapshot();
+        QVERIFY(lines.size() >= 3);
+        const QStringList fields{
+            "utcMs=", "job=", "state=", "lagSec=", "rtfEwma=", "received16k=", "fed16k=",
+            "backlogSamples48k=", "splices=", "lagDropEvents=", "lagDroppedSamples16k=",
+            "tapEmergencyDrops=", "tapMaxPushNs=", "tapDroppedBlocks=", "tapPushed="};
+        for (const auto &line : lines)
+            for (const auto &field : fields) QVERIFY2(line.contains(field), qPrintable(field));
+
+        QRegularExpression utcPattern("utcMs=\\s*(\\d+)");
+        QVector<qint64> utc;
+        for (const auto &line : beforeEnd) {
+            const auto match = utcPattern.match(line);
+            if (match.hasMatch()) utc.push_back(match.captured(1).toLongLong());
+        }
+        int approximatelyOneHz = 0;
+        for (int index = 1; index < utc.size(); ++index) {
+            const auto delta = utc[index] - utc[index - 1];
+            if (delta >= 700 && delta <= 1400) ++approximatelyOneHz;
+        }
+        QVERIFY(approximatelyOneHz >= 1);
     }
 
     void service_pipeline_switch_obs_legacy()

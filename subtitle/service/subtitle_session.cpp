@@ -80,6 +80,7 @@ struct SubtitleSession::Impl final : IAsrResultSink {
     bool shuttingDown = false, srtSaved = false;
     std::atomic<bool> cancelled{false};
     std::thread offline;
+    int64_t lastObsTickUtcMs = -1;
 
     template<class Callback>
     void post(Callback callback)
@@ -87,7 +88,31 @@ struct SubtitleSession::Impl final : IAsrResultSink {
         QMetaObject::invokeMethod(session, std::move(callback), Qt::QueuedConnection);
     }
 
-    void report()
+    void logObsTick(int64_t utcMs)
+    {
+        const auto tapStats = tap ? tap->stats() : AudioTap::Stats{};
+        const auto name = state == State::Failed ? "failed" : state == State::Done ? "done" :
+                          state == State::Finishing ? "finishing" : lastLagDropMs ? "lagging" : "live";
+        qInfo() << "[SubDiag:obs] tick"
+                << "utcMs=" << utcMs
+                << "job=" << id
+                << "state=" << name
+                << "lagSec=" << metrics.lagSec
+                << "rtfEwma=" << metrics.rtfEwma
+                << "received16k=" << metrics.received16k
+                << "fed16k=" << metrics.fed16k
+                << "backlogSamples48k=" << metrics.backlogSamples48k
+                << "splices=" << metrics.splices
+                << "lagDropEvents=" << metrics.lagDropEvents
+                << "lagDroppedSamples16k=" << metrics.lagDroppedSamples16k
+                << "tapEmergencyDrops=" << metrics.tapEmergencyDrops
+                << "tapMaxPushNs=" << tapStats.maxPushNs
+                << "tapDroppedBlocks=" << tapStats.droppedBlocks
+                << "tapPushed=" << tapStats.pushed;
+        lastObsTickUtcMs = utcMs;
+    }
+
+    void report(bool forceObsTick = false)
     {
         ticksSinceReport = 0;
         const auto stats = worker ? worker->stats() : LiveAsrStats{};
@@ -105,6 +130,8 @@ struct SubtitleSession::Impl final : IAsrResultSink {
         const auto name = state == State::Failed ? "failed" : state == State::Done ? "done" :
                           state == State::Finishing ? "finishing" : lastLagDropMs ? "lagging" : "live";
         emit session->stateChanged(id, name, stats.lagSec);
+        if (forceObsTick || lastObsTickUtcMs < 0 || metrics.sampledUtcMs - lastObsTickUtcMs >= 1000)
+            logObsTick(metrics.sampledUtcMs);
     }
 
     void display(bool clear = false)
@@ -128,7 +155,7 @@ struct SubtitleSession::Impl final : IAsrResultSink {
         }
         state = State::Failed;
         display(true);
-        report();
+        report(true);
         emit session->failed(id, int(status.code), QString::fromStdString(status.message));
     }
 
@@ -277,7 +304,7 @@ struct SubtitleSession::Impl final : IAsrResultSink {
     {
         stopped = true;
         state = State::Done;
-        report();
+        report(true);
         emit session->finished(id, QString::fromStdString(context.srt.u8string()));
     }
 
