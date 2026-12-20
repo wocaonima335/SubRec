@@ -29,6 +29,29 @@ After pause
 """
 
 
+def _format_srt_time(milliseconds: int) -> str:
+    hours, remainder = divmod(milliseconds, 3_600_000)
+    minutes, remainder = divmod(remainder, 60_000)
+    seconds, millis = divmod(remainder, 1_000)
+    return f"{hours:02d}:{minutes:02d}:{seconds:02d},{millis:03d}"
+
+
+def _srt_cues(cues: list[tuple[int, int, str]]) -> str:
+    return "\n\n".join(
+        f"{index}\n{_format_srt_time(begin)} --> {_format_srt_time(end)}\n{text}"
+        for index, (begin, end, text) in enumerate(cues, 1)
+    ) + "\n"
+
+
+def _remove_process_termination(manifest_path: Path, exit_code: int) -> None:
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest.pop("processTerminated", None)
+    manifest.setdefault("metadata", {}).pop("processTerminated", None)
+    manifest["exitCode"] = exit_code
+    manifest["exitCodeHex"] = f"0x{exit_code & 0xFFFFFFFF:08X}"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+
 def _tick(utc: int, lag: float = 0.2, rtf: float = 0.3, received: int = 48000, dropped: int = 0, state: str = "live", job: int = 1) -> str:
     return (
         "[SubDiag:obs] tick utcMs= "
@@ -120,7 +143,7 @@ def _build_passing_matrix(root: Path) -> None:
             group,
             log=_normal_log(events),
             srt=SRT_HELLO,
-            reference="Hello world\n",
+            reference=SRT_HELLO,
             offline=SRT_HELLO,
             memory="timestamp,private_bytes,asr_increment_bytes\n0,100000000,100000000\n3600,150000000,120000000\n",
             driftMs=[0],
@@ -132,7 +155,7 @@ def _build_passing_matrix(root: Path) -> None:
             "G1",
             log=_normal_log(lag=0.8),
             srt=SRT_HELLO,
-            reference="Hello world\n",
+            reference=SRT_HELLO,
             offline=SRT_HELLO,
         )
     _write_run(
@@ -291,7 +314,7 @@ class ObsGapEvalTests(unittest.TestCase):
                 "G1",
                 log=_normal_log(),
                 srt="1\n00:00:00,000 --> 00:00:01,000\nWrong\n",
-                reference="A long reference sentence\n",
+                reference="1\n00:00:00,000 --> 00:00:01,000\nA long reference sentence\n",
                 offline="1\n00:00:00,000 --> 00:00:01,000\nA long reference sentence\n",
             )
             result = evaluate_matrix(load_run_specs(_args(root)))
@@ -321,7 +344,7 @@ class ObsGapEvalTests(unittest.TestCase):
                 "G1",
                 log=_normal_log(lag=7.0),
                 srt=SRT_HELLO,
-                reference="Hello world\n",
+                reference=SRT_HELLO,
                 offline=SRT_HELLO,
             )
             result = evaluate_matrix(load_run_specs(_args(root)))
@@ -371,10 +394,14 @@ class ObsGapEvalTests(unittest.TestCase):
     def test_refine_not_triggered_by_omission_only(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            reference = "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\nten\n"
+            words = ["one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"]
+            reference = "\n\n".join(
+                f"{index}\n00:00:{index - 1:02d},000 --> 00:00:{index:02d},000\n{word}"
+                for index, word in enumerate(words, 1)
+            ) + "\n"
             final_srt = "\n\n".join(
                 f"{index}\n00:00:{index - 1:02d},000 --> 00:00:{index:02d},000\n{word}"
-                for index, word in enumerate(reference.splitlines()[:9], 1)
+                for index, word in enumerate(words[:9], 1)
             ) + "\n"
             _write_run(
                 root,
@@ -632,6 +659,143 @@ class ObsGapEvalTests(unittest.TestCase):
                 self.assertEqual(result["summary"]["validRunCount"], 0)
                 self.assertFalse(result["runs"][0]["valid"])
                 self.assertEqual(result["runs"][0]["invalidReason"], flag)
+
+    def test_timestamped_autotest_logs_distinguish_pass_fail_and_ntstatus(self) -> None:
+        prefix = "2026-12-20 01:23:45.678 "
+        pass_log = prefix + "[AutoTest] result= PASS file=record.mp4 bytes=123456\n"
+        fail_log = prefix + "[AutoTest] result= FAIL file=record.mp4 bytes=0\n"
+        parsed_pass = parse_log_text(pass_log)
+        parsed_fail = parse_log_text(fail_log)
+        self.assertEqual(parsed_pass["autotest_results"][-1]["verdict"], "PASS")
+        self.assertEqual(parsed_fail["autotest_results"][-1]["verdict"], "FAIL")
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            fail_manifest = _write_run(root, "T2", "G1", log=fail_log)
+            _remove_process_termination(fail_manifest, 4)
+            result = evaluate_matrix(load_run_specs(_args(root)))
+            self.assertEqual(result["metrics"]["M8"]["status"], "pass")
+
+            crash_root = root / "crash"
+            crash_manifest = _write_run(
+                crash_root,
+                "T2",
+                "G1",
+                log=prefix + "[SubRec] process crashed\n",
+            )
+            _remove_process_termination(crash_manifest, -1073741819)
+            crash_result = evaluate_matrix(load_run_specs(_args(crash_root)))
+            self.assertEqual(crash_result["metrics"]["M8"]["status"], "fail")
+
+    def test_t7_reference_mapping_handles_three_and_ten_pauses_and_offset(self) -> None:
+        for pause_count in (3, 10):
+            with self.subTest(pause_count=pause_count), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                pauses = []
+                reference_cues: list[tuple[int, int, str]] = []
+                output_cues: list[tuple[int, int, str]] = []
+                accumulated_wall = 0
+                for index in range(pause_count):
+                    pause_start = 5_000 + index * 6_000
+                    wall_duration = 700 + index * 37
+                    pauses.append(
+                        {
+                            "startMs": pause_start,
+                            "endMs": pause_start,
+                            "startWallMs": 10_000 + accumulated_wall,
+                            "endWallMs": 10_000 + accumulated_wall + wall_duration,
+                            "wallDurationMs": wall_duration,
+                        }
+                    )
+                    before_media = pause_start - 1_000
+                    before_reference = before_media + 300 + accumulated_wall
+                    reference_cues.append((before_reference, before_reference + 400, f"before {index}"))
+                    output_cues.append((before_media, before_media + 400, f"before {index}"))
+
+                    inside_reference = pause_start + 300 + accumulated_wall
+                    reference_cues.append((inside_reference, inside_reference + 200, f"paused {index}"))
+
+                    after_media = pause_start + 2_000
+                    after_reference = after_media + 300 + accumulated_wall + wall_duration
+                    reference_cues.append((after_reference, after_reference + 400, f"after {index}"))
+                    output_cues.append((after_media, after_media + 400, f"after {index}"))
+                    accumulated_wall += wall_duration
+
+                output = _srt_cues(output_cues)
+                reference = _srt_cues(reference_cues)
+                _write_run(
+                    root,
+                    "T7",
+                    "G1",
+                    log=_normal_log(),
+                    srt=output,
+                    reference=reference,
+                    durationSec=3600,
+                    pauseIntervalsMs=pauses,
+                    cueCrossesPause=0,
+                    pauseFinalLatenciesMs=[100],
+                    driftMs=[0],
+                )
+                result = evaluate_matrix(load_run_specs(_args(root)))
+                case = result["metrics"]["M9"]["details"]["cases"][0]
+                mapping = case["value"]["referenceMapping"]
+                self.assertEqual(case["value"]["cueTiming"]["status"], "pass")
+                self.assertEqual(mapping["estimatedOffsetMs"], 300.0)
+                self.assertEqual(mapping["droppedReferenceCuesDuringPause"], pause_count)
+                self.assertEqual(result["activation"]["ITimelineMapper extension"]["status"], "no")
+
+    def test_plain_text_reference_without_safe_duration_is_insufficient(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            manifest_path = _write_run(
+                root,
+                "T2",
+                "G1",
+                log=_normal_log(),
+                srt=SRT_HELLO,
+                reference="one sentence\ntwo sentence\n",
+                durationSec=1800,
+            )
+            self.assertTrue(manifest_path.is_file())
+            result = evaluate_matrix(load_run_specs(_args(root)))
+            case = result["metrics"]["M5"]["details"]["cases"][0]
+            self.assertEqual(case["details"]["omission"]["status"], "insufficient_data")
+            self.assertIn("reference lacks timestamps", case["details"]["omission"]["reason"])
+            self.assertEqual(result["activation"]["WavArchiveSink"]["status"], "insufficient_data")
+
+    def test_webvtt_reference_timestamps_are_parsed(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            run_dir = root / "T2" / "G1" / "run01"
+            run_dir.mkdir(parents=True)
+            reference_path = run_dir / "reference.vtt"
+            reference_path.write_text(
+                "WEBVTT\n\n00:00.000 --> 00:01.000\nhello\n", encoding="utf-8"
+            )
+            from obs_gap_eval import parse_srt
+
+            self.assertEqual(parse_srt(reference_path)[0]["text"], "hello")
+
+    def test_ntstatus_and_autotest_verdict_exit_codes(self) -> None:
+        for exit_code in (2, 4, 5, 7):
+            with self.subTest(exit_code=exit_code), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                manifest_path = _write_run(
+                    root,
+                    "T2",
+                    "G1",
+                    log="2026-12-20 01:23:45.678 [AutoTest] result= FAIL file=record.mp4 bytes=0\n",
+                )
+                _remove_process_termination(manifest_path, exit_code)
+                result = evaluate_matrix(load_run_specs(_args(root)))
+                self.assertEqual(result["metrics"]["M8"]["status"], "pass")
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            manifest_path = _write_run(root, "T2", "G1", log="")
+            _remove_process_termination(manifest_path, -1073741819)
+            result = evaluate_matrix(load_run_specs(_args(root)))
+            self.assertEqual(result["metrics"]["M8"]["details"]["cases"][0]["value"]["processTerminated"], True)
 
 
 

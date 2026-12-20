@@ -46,10 +46,16 @@ _KV_RE = re.compile(
     r"(?<![A-Za-z0-9_])([A-Za-z][A-Za-z0-9_]*)\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s]+))"
 )
 _SRT_TIME_RE = re.compile(
-    r"(?P<h>\d{1,3}):(?P<m>\d{2}):(?P<s>\d{2})[,.](?P<ms>\d{3})\s*-->\s*"
-    r"(?P<h2>\d{1,3}):(?P<m2>\d{2}):(?P<s2>\d{2})[,.](?P<ms2>\d{3})"
+    r"(?:(?P<h>\d{1,3}):)?(?P<m>\d{2}):(?P<s>\d{2})[,.](?P<ms>\d{3})\s*-->\s*"
+    r"(?:(?P<h2>\d{1,3}):)?(?P<m2>\d{2}):(?P<s2>\d{2})[,.](?P<ms2>\d{3})"
 )
 _NUMBER_RE = re.compile(r"[-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?")
+_AUTOTEST_RESULT_RE = re.compile(
+    r"\[AutoTest\][^\r\n]*?\bresult\s*=\s*(PASS|FAIL)\b", re.IGNORECASE
+)
+_AUTOTEST_BYTES_RE = re.compile(
+    r"\[AutoTest\][^\r\n]*?\bresult=\s*\S+\s+file=[^\r\n]*?\s+bytes=\s*(-?\d+)", re.IGNORECASE
+)
 
 
 class InputError(Exception):
@@ -131,6 +137,9 @@ def parse_log_text(text: str) -> dict[str, Any]:
         "drops": [],
         "failures": [],
         "autotest": [],
+        "autotest_verdict": None,
+        "autotest_bytes": None,
+        "autotest_results": [],
         "pause_events": [],
         "final_events": [],
         "raw_lines": 0,
@@ -179,6 +188,15 @@ def parse_log_text(text: str) -> dict[str, Any]:
                 failure["line"] = line
                 result["failures"].append(failure)
 
+        verdict = _AUTOTEST_RESULT_RE.search(line)
+        if verdict:
+            result["autotest_verdict"] = verdict.group(1).upper()
+            result["autotest_results"].append(
+                {"verdict": result["autotest_verdict"], "line": line}
+            )
+            recording = _AUTOTEST_BYTES_RE.search(line)
+            result["autotest_bytes"] = int(recording.group(1)) if recording else None
+
         pause_match = re.search(
             r"\[AutoTest\]\s+(pause|resume)\s+(\d+)\s+at\s+mediaUs/wall\s+(-?\d+)\s+(-?\d+)",
             line,
@@ -224,9 +242,9 @@ def parse_log(path: Path | None) -> dict[str, Any]:
     return parse_log_text(_read_text(path))
 
 
-def _timestamp_ms(hours: str, minutes: str, seconds: str, millis: str) -> int:
+def _timestamp_ms(hours: str | None, minutes: str, seconds: str, millis: str) -> int:
     return (
-        int(hours) * 3_600_000
+        int(hours or 0) * 3_600_000
         + int(minutes) * 60_000
         + int(seconds) * 1_000
         + int(millis)
@@ -277,9 +295,6 @@ def _reference_items(path: Path | None, inline: Any = None) -> list[str]:
     if path is None or not path.is_file():
         return []
     text = _read_text(path)
-    cues = parse_srt_text(text) if path.suffix.casefold() in {".srt", ".vtt"} or "-->" in text else []
-    if cues:
-        return [cue["text"] for cue in cues if cue["text"].strip()]
     return [line.strip() for line in text.splitlines() if line.strip()]
 
 
@@ -511,7 +526,10 @@ def _discover_manifests(root: Path) -> list[Path]:
         return [root] if root.name.casefold() == "manifest.json" else []
     if not root.is_dir():
         return []
-    return sorted(root.rglob("manifest.json"))
+    return sorted(
+        path for path in root.rglob("manifest.json")
+        if not any(re.match(r"run\d+\.prev-", part, re.IGNORECASE) for part in path.relative_to(root).parts)
+    )
 
 
 def load_run_specs(args: argparse.Namespace) -> list[RunSpec]:
@@ -700,6 +718,16 @@ def _recorded_duration_ms(run: RunSpec) -> float | None:
     duration = _as_number(_run_metadata(run, "durationSec", "duration"))
     if duration is not None and duration >= 0:
         return duration * 1000.0
+    return None
+
+
+def _reference_duration_ms(run: RunSpec) -> float | None:
+    duration_ms = _as_number(_run_metadata(run, "referenceDurationMs", "reference_duration_ms"))
+    if duration_ms is not None and duration_ms >= 0:
+        return duration_ms
+    duration_sec = _as_number(_run_metadata(run, "referenceDurationSec", "reference_duration_sec"))
+    if duration_sec is not None and duration_sec >= 0:
+        return duration_sec * 1000.0
     return None
 
 
@@ -1096,40 +1124,143 @@ def _evaluate_m4(runs: Sequence[RunSpec]) -> dict[str, Any]:
     return _combine(cases, "lagDroppedSamples16k / received16k")
 
 
-def _reference_cues_for_run(run: RunSpec) -> list[dict[str, Any]]:
-    if run.reference_path is None:
+def _pause_mapping_intervals(run: RunSpec) -> list[tuple[float, float]]:
+    """Return (continuous start after offset removal, wall duration), in ms."""
+
+    value = _run_metadata(run, "pauseIntervalsMs", "pauseIntervals")
+    if not isinstance(value, list):
         return []
+    candidates: list[tuple[float, float]] = []
+    for item in value:
+        if not isinstance(item, Mapping):
+            continue
+        start_ms = _as_number(item.get("startMs", item.get("start")))
+        if start_ms is None:
+            continue
+        wall_start = _as_number(item.get("startWallMs"))
+        wall_end = _as_number(item.get("endWallMs"))
+        if wall_start is not None and wall_end is not None:
+            wall_duration = wall_end - wall_start
+        else:
+            wall_duration = _as_number(item.get("wallDurationMs"))
+        if wall_duration is None or wall_duration <= 0:
+            continue
+        candidates.append((start_ms, wall_duration))
+
+    intervals: list[tuple[float, float]] = []
+    accumulated_wall_duration = 0.0
+    for start_ms, wall_duration in sorted(candidates, key=lambda item: item[0]):
+        intervals.append((start_ms + accumulated_wall_duration, wall_duration))
+        accumulated_wall_duration += wall_duration
+    return intervals
+
+
+def ref_to_media(
+    reference_ms: float,
+    offset_ms: float,
+    pause_intervals: Sequence[tuple[float, float]],
+) -> float:
+    """Map continuous reference time onto the pause-frozen media clock."""
+
+    continuous_ms = reference_ms - offset_ms
+    return continuous_ms - sum(
+        min(continuous_ms - start, duration)
+        for start, duration in pause_intervals if start <= continuous_ms
+    )
+
+
+def _estimate_reference_offset(
+    reference_cues: Sequence[Mapping[str, Any]],
+    output_cues: Sequence[Mapping[str, Any]],
+    first_pause_ms: float,
+) -> float | None:
+    """Match the unpaused output prefix before any missing pause text can bias the offset."""
+
+    prefix = [cue for cue in output_cues if cue["begin_ms"] < first_pause_ms]
+    if not prefix:
+        return None
+    reference_cues = [cue for cue in reference_cues if cue["begin_ms"] < first_pause_ms]
+    reference = [_normalise_text(cue["text"]) for cue in reference_cues]
+    output = [_normalise_text(cue["text"]) for cue in prefix]
+    anchors = difflib.SequenceMatcher(None, reference, output, autojunk=False)
+    offsets = [
+        reference_cues[ref_index + index]["begin_ms"] - prefix[out_index + index]["begin_ms"]
+        for ref_index, out_index, size in anchors.get_matching_blocks()
+        for index in range(size) if reference[ref_index + index]
+    ]
+    if not offsets:
+        matches, _, _ = _align_cues(reference_cues, prefix)
+        offsets = [match["referenceStartMs"] - match["outputStartMs"] for match in matches]
+    return _percentile(offsets, 50)
+
+
+def _reference_cues_for_run(
+    run: RunSpec,
+    output_cues: Sequence[Mapping[str, Any]] | None = None,
+    details: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    if details is None:
+        details = {}
     reference_cues = parse_srt(run.reference_path)
+    details["timestamped"] = bool(reference_cues)
     if not reference_cues:
         return []
+    pause_intervals = _pause_mapping_intervals(run)
+    offset_ms = _as_number(_run_metadata(run, "referenceOffsetMs", "reference_offset_ms"))
+    if offset_ms is None:
+        if output_cues is None:
+            output_cues = parse_srt(run.srt_path)
+        first_pause_ms = pause_intervals[0][0] if pause_intervals else math.inf
+        offset_ms = _estimate_reference_offset(reference_cues, output_cues, first_pause_ms)
+        details["estimatedOffsetMs"] = offset_ms
+        if offset_ms is None:
+            offset_ms = 0.0
+            details["estimatedOffsetMs"] = 0.0
+    else:
+        details["referenceOffsetMs"] = offset_ms
+
     duration_ms = _recorded_duration_ms(run)
-    if duration_ms is not None:
-        reference_cues = [
-            dict(cue)
-            for cue in reference_cues
-            if int(cue["begin_ms"]) < duration_ms
-            and int(cue["end_ms"]) > 0
-        ]
-        for cue in reference_cues:
-            cue["begin_ms"] = max(0, min(int(cue["begin_ms"]), int(duration_ms)))
-            cue["end_ms"] = max(0, min(int(cue["end_ms"]), int(duration_ms)))
-    intervals = _pause_intervals(run) if run.scenario == "T7" else []
-    if intervals:
-        filtered: list[dict[str, Any]] = []
-        for cue in reference_cues:
-            if any(cue["begin_ms"] < end and cue["end_ms"] > start for start, end in intervals):
-                continue
-            shift = sum(max(0.0, end - start) for start, end in intervals if cue["begin_ms"] >= end)
-            adjusted = dict(cue)
-            adjusted["begin_ms"] = max(0, int(round(adjusted["begin_ms"] - shift)))
-            adjusted["end_ms"] = max(0, int(round(adjusted["end_ms"] - shift)))
-            filtered.append(adjusted)
-        reference_cues = filtered
-    return reference_cues
+    mapped: list[dict[str, Any]] = []
+    dropped_during_pause = 0
+    for cue in reference_cues:
+        begin_ms, end_ms = cue["begin_ms"], cue["end_ms"]
+        if any(
+            begin_ms - offset_ms < start + duration and end_ms - offset_ms > start
+            for start, duration in pause_intervals
+        ):
+            dropped_during_pause += 1
+            continue
+        begin = ref_to_media(begin_ms, offset_ms, pause_intervals)
+        end = ref_to_media(end_ms, offset_ms, pause_intervals)
+        if end <= 0 or (duration_ms is not None and begin >= duration_ms):
+            continue
+        if duration_ms is not None:
+            end = min(end, duration_ms)
+        mapped.append(dict(cue, begin_ms=max(0, round(begin)), end_ms=round(end)))
+    details["pauseIntervalsUsed"] = len(pause_intervals)
+    details["droppedReferenceCuesDuringPause"] = dropped_during_pause
+    return mapped
 
 
-def _reference_texts_for_run(run: RunSpec) -> list[str]:
-    timestamped = _reference_cues_for_run(run)
+def _reference_analysis_for_run(
+    run: RunSpec,
+    output_cues: Sequence[Mapping[str, Any]] = (),
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    details: dict[str, Any] = {
+        "referenceExists": bool(run.reference_path and run.reference_path.is_file()),
+    }
+    mapped = _reference_cues_for_run(run, output_cues, details)
+    if not details.get("timestamped"):
+        details["reason"] = "reference lacks timestamps"
+    details["referenceCueCountAfterDurationCut"] = len(mapped)
+    return mapped, details
+
+
+def _reference_texts_for_run(
+    run: RunSpec,
+    output_cues: Sequence[Mapping[str, Any]] = (),
+) -> list[str]:
+    timestamped, _ = _reference_analysis_for_run(run, output_cues)
     if timestamped:
         return [str(cue["text"]) for cue in timestamped if str(cue["text"]).strip()]
     return _reference_items(run.reference_path, run.reference_inline)
@@ -1168,12 +1299,39 @@ def _evaluate_m5(runs: Sequence[RunSpec], match_threshold: float) -> dict[str, A
         offline_cers: list[float] = []
         omission_missing = False
         cer_missing = False
+        omission_reason = f"{scenario}: missing reference text or final SRT"
+        reference_mappings: list[dict[str, Any]] = []
         for run in selected:
-            reference = _reference_texts_for_run(run)
             cues = parse_srt(run.srt_path)
+            timestamped_cues, reference_details = _reference_analysis_for_run(run, cues)
+            reference_mappings.append({"run": run.key, **reference_details})
+            if timestamped_cues:
+                reference = [str(cue["text"]) for cue in timestamped_cues if str(cue["text"]).strip()]
+            elif reference_details.get("timestamped") is False and (
+                run.reference_path is not None or run.reference_inline is not None
+            ):
+                recorded_ms = _recorded_duration_ms(run)
+                reference_duration_ms = _reference_duration_ms(run)
+                if (
+                    recorded_ms is None
+                    or reference_duration_ms is None
+                    or recorded_ms < reference_duration_ms
+                ):
+                    reference = []
+                    omission_missing = True
+                    cer_missing = True
+                    omission_reason = (
+                        f"{scenario}: reference lacks timestamps; cannot cut to recorded duration"
+                    )
+                else:
+                    reference = _reference_items(run.reference_path, run.reference_inline)
+            else:
+                reference = []
             if not reference or not cues:
                 omission_missing = True
                 cer_missing = True
+                if not omission_reason:
+                    omission_reason = f"{scenario}: missing reference text or final SRT"
                 continue
             rate, missing_count, total = _subtitle_match_rate(reference, cues, match_threshold)
             missing_sentences += missing_count
@@ -1188,7 +1346,6 @@ def _evaluate_m5(runs: Sequence[RunSpec], match_threshold: float) -> dict[str, A
             else:
                 cer_missing = True
         omission_status = "insufficient_data"
-        omission_reason = f"{scenario}: missing reference text or final SRT"
         missing_rate = None
         if not omission_missing and total_sentences > 0:
             missing_rate = missing_sentences / total_sentences
@@ -1223,6 +1380,7 @@ def _evaluate_m5(runs: Sequence[RunSpec], match_threshold: float) -> dict[str, A
             "offlineCer": (sum(offline_cers) / len(offline_cers)) if offline_cers else None,
             "cerDeltaPercentagePoints": cer_delta,
             "matchThreshold": match_threshold,
+            "referenceMapping": reference_mappings,
             "omission": {
                 "status": omission_status,
                 "value": missing_rate,
@@ -1306,28 +1464,57 @@ def _fault_kind(run: RunSpec) -> str:
 def _exit_code_value(run: RunSpec) -> int | None:
     value = _run_metadata(run, "exitCode", "exit_code")
     if value is None:
+        value = _run_metadata(run, "exitCodeHex", "exit_code_hex")
+    if value is None:
         return None
     if isinstance(value, str):
         text = value.strip().casefold()
         try:
-            return int(text, 0)
+            parsed = int(text, 0)
+            if 0 <= parsed <= 0xFFFFFFFF and parsed >= 0x80000000:
+                return parsed - 0x100000000
+            return parsed
         except ValueError:
             try:
-                return int(text)
+                parsed = int(text)
+                if 0 <= parsed <= 0xFFFFFFFF and parsed >= 0x80000000:
+                    return parsed - 0x100000000
+                return parsed
             except ValueError:
                 return None
-    return _as_int(value)
+    parsed = _as_int(value)
+    if parsed is not None and 0 <= parsed <= 0xFFFFFFFF and parsed >= 0x80000000:
+        return parsed - 0x100000000
+    return parsed
+
+
+def _has_autotest_result(run: RunSpec) -> bool:
+    if run._parsed_log.get("autotest_results"):
+        return True
+    verdict = _run_metadata(run, "autotestVerdict", "autotestResult")
+    return str(verdict).strip().casefold() in {"pass", "fail"}
+
+
+def _process_terminated_from_evidence(run: RunSpec) -> bool | None:
+    explicit = _as_bool(_run_metadata(run, "processTerminated", "terminated", "processCrashed"))
+    if explicit is not None:
+        return explicit
+    exit_code = _exit_code_value(run)
+    if exit_code is None:
+        return None
+    if exit_code < 0 or exit_code == 124:
+        return True
+    if not _has_autotest_result(run) and exit_code != 0:
+        return True
+    return False
 
 
 def _evaluate_m8(runs: Sequence[RunSpec]) -> dict[str, Any]:
     selected = [run for run in runs if run.scenario in {"T1", "T2", "T3", "T4", "T5"}]
     cases: list[dict[str, Any]] = []
     for run in selected:
-        process_terminated = _as_bool(_run_metadata(run, "processTerminated", "terminated", "processCrashed"))
+        process_terminated = _process_terminated_from_evidence(run)
         mp4_finalized = _as_bool(_run_metadata(run, "mp4Finalized", "recordingFinalized", "mp4Closed"))
-        if process_terminated is None:
-            exit_code = _exit_code_value(run)
-            process_terminated = exit_code is not None and exit_code != 0
         if run.scenario == "T4":
             kind = _fault_kind(run)
             on_failed = _as_bool(_run_metadata(run, "onFailed", "failureIntercepted"))
@@ -1531,11 +1718,14 @@ def _evaluate_m9(runs: Sequence[RunSpec]) -> dict[str, Any]:
         matched_count = 0
         unmatched_reference = 0
         unmatched_output = 0
+        mapping_details: dict[str, Any] = {}
         if not errors:
             output_cues = parse_srt(run.srt_path)
             reference_cues = parse_srt(run.reference_path) if run.reference_path else []
             if output_cues and reference_cues:
-                matches, unmatched_reference, unmatched_output = _align_cues(reference_cues, output_cues)
+                mapping_details = {}
+                mapped_reference_cues = _reference_cues_for_run(run, output_cues, mapping_details)
+                matches, unmatched_reference, unmatched_output = _align_cues(mapped_reference_cues, output_cues)
                 matched_count = len(matches)
                 errors = [
                     abs(float(match["outputStartMs"]) - float(match["referenceStartMs"]))
@@ -1578,6 +1768,7 @@ def _evaluate_m9(runs: Sequence[RunSpec]) -> dict[str, Any]:
             "cueTiming": {"status": timing_status, "threshold": 30},
             "pauseCrossing": {"status": crossing_status, "threshold": 0},
             "pauseFinalLatency": {"status": latency_status, "threshold": 1000},
+            "referenceMapping": mapping_details,
         }
         cases.append(
             _metric(
@@ -1599,7 +1790,9 @@ def _evaluate_m9(runs: Sequence[RunSpec]) -> dict[str, Any]:
             output = parse_srt(run.srt_path)
             reference = parse_srt(run.reference_path) if run.reference_path else []
             if output and reference:
-                matches, _, _ = _align_cues(reference, output)
+                mapping_details = {}
+                mapped_reference = _reference_cues_for_run(run, output, mapping_details)
+                matches, _, _ = _align_cues(mapped_reference, output)
                 for match in matches:
                     reference_start = float(match["referenceStartMs"])
                     if abs(reference_start - 3_600_000.0) <= 120_000.0:

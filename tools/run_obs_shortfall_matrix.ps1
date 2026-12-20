@@ -2,6 +2,7 @@
 param(
     [switch]$DryRun,
     [switch]$RestoreOnly,
+    [switch]$Overwrite,
     [string[]]$Scenario = @("T1", "T2", "T3", "T4", "T5", "T6", "T7", "T8"),
     [string[]]$Group = @("G0", "G1", "G2"),
     [ValidateRange(0, 100)]
@@ -69,6 +70,60 @@ function Assert-PathInputs {
     param([string[]]$Values)
     foreach ($value in @($Values)) {
         Assert-SafePc3Path -Value $value -Label "matrix input"
+    }
+}
+
+function Assert-ReferenceTextFormat {
+    if ([string]::IsNullOrWhiteSpace($ReferenceText)) { return }
+    $extension = [System.IO.Path]::GetExtension($ReferenceText).ToLowerInvariant()
+    if ($extension -notin @(".srt", ".vtt")) {
+        throw "-ReferenceText only accepts timestamped .srt or .vtt files; got: $ReferenceText"
+    }
+}
+
+function Convert-ToSigned32Value {
+    param([object]$Value)
+    if ($null -eq $Value) { return $null }
+    try {
+        $number = [int64]$Value
+        if ($number -lt 0) {
+            if ($number -ge -2147483648) { return $number }
+            $number += 4294967296
+        }
+        if ($number -lt 0 -or $number -gt 4294967295) { return $null }
+        if ($number -ge 2147483648) { return $number - 4294967296 }
+        return $number
+    } catch {
+        return $null
+    }
+}
+
+function Convert-ToExitCodeHex {
+    param([object]$Value)
+    if ($null -eq $Value) { return $null }
+    try {
+        $number = [int64]$Value
+        if ($number -lt 0) { $number += 4294967296 }
+        if ($number -lt 0 -or $number -gt 4294967295) { return $null }
+        return ("0x{0}" -f $number.ToString("X8"))
+    } catch {
+        return $null
+    }
+}
+
+function Get-SafeTaskResult {
+    param([object]$Info)
+    if ($null -eq $Info) { return $null }
+    try {
+        $signed = Convert-ToSigned32Value -Value ([int64]$Info.LastTaskResult)
+        if ($null -eq $signed) { return $null }
+        return [pscustomobject]@{
+            Value = $signed
+            Hex = Convert-ToExitCodeHex -Value $signed
+        }
+    } catch {
+        Write-Warning "Unable to read scheduled-task LastTaskResult: $($_.Exception.Message)"
+        return $null
     }
 }
 
@@ -267,9 +322,11 @@ function Write-SettingsBackup {
         schema = "obs-p6-settings-backup/v1"
         createdUtc = [datetime]::UtcNow.ToString("o")
         registryRoot = $RegistryRoot
+        registryBackupPath = $RegistryBackupPath
         snapshots = @($Snapshots)
         ini = [ordered]@{
             path = $SettingsPath
+            managed = [bool]($SettingsBackend -in @("ini", "both"))
             exists = [bool]$IniHadFile
             backupPath = $IniBackupPath
         }
@@ -282,7 +339,10 @@ function Create-SettingsBackups {
     $BackupMarkerPath = Join-Path $OutputRoot "settings-backup.json"
     $script:BackupMarkerPath = $BackupMarkerPath
     $script:RegistryBackupPath = Join-Path $OutputRoot "SubRec-backup.reg"
-    $script:IniBackupPath = if ($SettingsPath) { $SettingsPath + ".bak" } else { $null }
+    $script:IniBackupPath = if ($SettingsBackend -in @("ini", "both")) { Join-Path $OutputRoot "SubRec.ini.bak" } else { $null }
+    if ($script:IniBackupPath -and (Test-Path -LiteralPath $script:IniBackupPath -PathType Leaf)) {
+        throw "INI backup target already exists: $script:IniBackupPath"
+    }
     if ($SettingsBackend -in @("registry", "both")) {
         $registryParent = "HKCU\Software\SubRec"
         if (Test-Path -LiteralPath "HKCU:\Software\SubRec") {
@@ -310,13 +370,15 @@ function Restore-SettingsBackups {
     param([object]$Backup)
     $errors = @()
     try {
-        if ($SettingsBackend -in @("ini", "both") -or $Backup.Data.ini) {
-            $ini = $Backup.Data.ini
-            $iniPath = if ($ini.path) { [string]$ini.path } else { $SettingsPath }
-            $iniBackup = if ($ini.backupPath) { [string]$ini.backupPath } elseif ($iniPath) { $iniPath + ".bak" } else { $null }
+        $ini = $Backup.Data.ini
+        if ($ini -and [bool]$ini.managed) {
+            $iniPath = if ($ini.path) { [string]$ini.path } else { $null }
+            $iniBackup = if ($ini.backupPath) { [string]$ini.backupPath } else { $null }
             if ($iniPath) {
                 if ([bool]$ini.exists -and $iniBackup -and (Test-Path -LiteralPath $iniBackup -PathType Leaf)) {
                     [System.IO.File]::Copy($iniBackup, $iniPath, $true)
+                } elseif ([bool]$ini.exists) {
+                    throw "INI backup file is missing: $iniBackup"
                 } elseif (-not [bool]$ini.exists -and (Test-Path -LiteralPath $iniPath -PathType Leaf)) {
                     [System.IO.File]::Delete($iniPath)
                 }
@@ -328,8 +390,8 @@ function Restore-SettingsBackups {
     try {
         if ($Backup.Snapshots.Count -gt 0) {
             Restore-RegistryOverrides -Snapshots $Backup.Snapshots
-        } elseif ($RegistryBackupPath -and (Test-Path -LiteralPath $RegistryBackupPath -PathType Leaf)) {
-            & reg.exe import $RegistryBackupPath | Out-Null
+        } elseif ($Backup.Data.registryBackupPath -and (Test-Path -LiteralPath ([string]$Backup.Data.registryBackupPath) -PathType Leaf)) {
+            & reg.exe import ([string]$Backup.Data.registryBackupPath) | Out-Null
             if ($LASTEXITCODE -ne 0) { throw "reg.exe import failed with exit code $LASTEXITCODE" }
         }
     } catch {
@@ -339,7 +401,15 @@ function Restore-SettingsBackups {
 }
 
 function Remove-SettingsBackups {
-    foreach ($path in @($BackupMarkerPath, $RegistryBackupPath, $IniBackupPath)) {
+    param([object]$Backup = $null)
+    $paths = @($BackupMarkerPath)
+    if ($Backup -and $Backup.Data.registryBackupPath) {
+        $paths += [string]$Backup.Data.registryBackupPath
+    }
+    if ($Backup -and $Backup.Data.ini -and [bool]$Backup.Data.ini.managed -and $Backup.Data.ini.backupPath) {
+        $paths += [string]$Backup.Data.ini.backupPath
+    }
+    foreach ($path in $paths) {
         if ($path -and (Test-Path -LiteralPath $path -PathType Leaf)) {
             Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
         }
@@ -531,23 +601,70 @@ function Invoke-InteractiveScheduledTask {
     Start-ScheduledTask -TaskName $TaskName
 }
 
+function Test-FreshFile {
+    param([string]$Path, [datetime]$StartedUtc)
+    if ([string]::IsNullOrWhiteSpace($Path) -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false }
+    try {
+        return (Get-Item -LiteralPath $Path).LastWriteTimeUtc -ge $StartedUtc
+    } catch {
+        return $false
+    }
+}
+
+function Test-RunPidExited {
+    param([string]$PidPath, [datetime]$StartedUtc)
+    if (-not (Test-FreshFile -Path $PidPath -StartedUtc $StartedUtc)) { return $false }
+    try {
+        $record = Get-Content -LiteralPath $PidPath -Raw -ErrorAction Stop | ConvertFrom-Json
+        $pidValue = [int]$record.Pid
+        $recordStart = [datetime]::Parse([string]$record.StartTimeUtc).ToUniversalTime()
+        if ($recordStart -lt $StartedUtc.AddSeconds(-2)) {
+            Write-Warning "Ignoring stale run.pid ${PidPath}: StartTimeUtc $recordStart predates the run start $StartedUtc."
+            return $false
+        }
+        $process = Get-Process -Id $pidValue -ErrorAction SilentlyContinue
+        if ($null -eq $process) { return $true }
+        try {
+            $actualStart = $process.StartTime.ToUniversalTime()
+            if ([math]::Abs(($actualStart - $recordStart).TotalSeconds) -gt 2) {
+                Write-Warning "PID $pidValue is no longer the recorded appSubRec process."
+                return $true
+            }
+        } catch {
+            Write-Warning "Cannot verify PID $pidValue start time; treating the recorded process as exited."
+            return $true
+        }
+        return $false
+    } catch {
+        Write-Warning "Cannot validate run.pid ${PidPath}: $($_.Exception.Message)"
+        return $false
+    }
+}
+
 function Wait-InteractiveScheduledTask {
-    param([string]$TaskName, [string]$ExitCodePath, [int]$TimeoutSeconds)
+    param([string]$TaskName, [string]$ExitCodePath, [string]$PidPath, [string]$ExpectedPath, [datetime]$StartedUtc, [int]$TimeoutSeconds)
     $deadline = [datetime]::UtcNow.AddSeconds($TimeoutSeconds)
     while ([datetime]::UtcNow -lt $deadline) {
-        if (Test-Path -LiteralPath $ExitCodePath -PathType Leaf) {
+        if (Test-FreshFile -Path $ExitCodePath -StartedUtc $StartedUtc) {
             $text = (Get-Content -LiteralPath $ExitCodePath -Raw -ErrorAction SilentlyContinue)
-            $parsed = 0
-            if ($null -ne $text -and [int]::TryParse($text.Trim(), [ref]$parsed)) {
+            $parsed = [int64]0
+            if ($null -ne $text -and [int64]::TryParse($text.Trim(), [ref]$parsed)) {
+                $pidExited = Test-RunPidExited -PidPath $PidPath -StartedUtc $StartedUtc
+                $launchErrorFresh = Test-FreshFile -Path ($ExitCodePath + ".error") -StartedUtc $StartedUtc
+                if (-not $pidExited -and -not $launchErrorFresh) {
+                    Start-Sleep -Seconds 1
+                    continue
+                }
                 $info = Get-ScheduledTaskInfo -TaskName $TaskName -ErrorAction SilentlyContinue
-                $taskResultValue = $null
-                if ($info) { $taskResultValue = [int]$info.LastTaskResult }
+                $safeTaskResult = Get-SafeTaskResult -Info $info
                 $markerTimedOut = Test-Path -LiteralPath ($ExitCodePath + ".timeout") -PathType Leaf
-                $markerKilled = Test-Path -LiteralPath ($ExitCodePath + ".killed") -PathType Leaf
+                $markerKilled = Test-FreshFile -Path ($ExitCodePath + ".killed") -StartedUtc $StartedUtc
                 return [pscustomobject]@{
                     ExitCode = $parsed
-                    TaskResult = $taskResultValue
-                    TimedOut = $markerTimedOut
+                    ExitCodeHex = Convert-ToExitCodeHex -Value $parsed
+                    TaskResult = if ($safeTaskResult) { $safeTaskResult.Value } else { $null }
+                    TaskResultHex = if ($safeTaskResult) { $safeTaskResult.Hex } else { $null }
+                    TimedOut = (Test-FreshFile -Path ($ExitCodePath + ".timeout") -StartedUtc $StartedUtc)
                     Killed = $markerKilled
                 }
             }
@@ -555,34 +672,115 @@ function Wait-InteractiveScheduledTask {
         Start-Sleep -Seconds 2
     }
     Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+    $processStopped = $false
+    try { $processStopped = Stop-RunAppProcess -PidPath $PidPath -ExpectedPath $ExpectedPath -StartedUtc $StartedUtc } catch { throw }
     $info = Get-ScheduledTaskInfo -TaskName $TaskName -ErrorAction SilentlyContinue
-    $taskResultValue = $null
-    if ($info) { $taskResultValue = [int]$info.LastTaskResult }
-    return [pscustomobject]@{ ExitCode = $null; TaskResult = $taskResultValue; TimedOut = $true; Killed = $false }
+    $safeTaskResult = Get-SafeTaskResult -Info $info
+    return [pscustomobject]@{
+        ExitCode = $null
+        ExitCodeHex = $null
+        TaskResult = if ($safeTaskResult) { $safeTaskResult.Value } else { $null }
+        TaskResultHex = if ($safeTaskResult) { $safeTaskResult.Hex } else { $null }
+        TimedOut = $true
+        Killed = $processStopped
+    }
 }
 
 function Stop-RunAppProcess {
-    param([string]$PidPath, [string]$ExpectedPath)
+    param([string]$PidPath, [string]$ExpectedPath, [datetime]$StartedUtc = [datetime]::MinValue)
     if ([string]::IsNullOrWhiteSpace($PidPath) -or -not (Test-Path -LiteralPath $PidPath -PathType Leaf)) { return $false }
-    $record = Get-Content -LiteralPath $PidPath -Raw | ConvertFrom-Json
-    $pidValue = [int]$record.Pid
+    if ($StartedUtc -ne [datetime]::MinValue) {
+        try {
+            if ((Get-Item -LiteralPath $PidPath).LastWriteTimeUtc -lt $StartedUtc) {
+                Write-Warning "Ignoring stale run.pid ${PidPath}: LastWriteTimeUtc predates the run start $StartedUtc."
+                return $false
+            }
+        } catch {
+            Write-Warning "Cannot read run.pid ${PidPath} timestamp; refusing to terminate a process."
+            return $false
+        }
+    }
+    try {
+        $record = Get-Content -LiteralPath $PidPath -Raw -ErrorAction Stop | ConvertFrom-Json
+        $pidValue = [int]$record.Pid
+        $recordStart = [datetime]::Parse([string]$record.StartTimeUtc).ToUniversalTime()
+    } catch {
+        Write-Warning "Cannot read run.pid $PidPath; refusing to terminate a process: $($_.Exception.Message)"
+        return $false
+    }
+    if ($StartedUtc -ne [datetime]::MinValue -and $recordStart -lt $StartedUtc.AddSeconds(-2)) {
+        Write-Warning "Ignoring stale run.pid ${PidPath}: StartTimeUtc $recordStart predates the run start $StartedUtc."
+        return $false
+    }
     $process = Get-Process -Id $pidValue -ErrorAction SilentlyContinue
     if ($null -eq $process) { return $false }
+    try {
+        $actualStart = $process.StartTime.ToUniversalTime()
+    } catch {
+        Write-Warning "Cannot read PID $pidValue start time; refusing to terminate it."
+        return $false
+    }
+    if ([math]::Abs(($actualStart - $recordStart).TotalSeconds) -gt 2) {
+        Write-Warning "PID $pidValue start time mismatch; refusing to terminate it."
+        return $false
+    }
+    if ([string]::IsNullOrWhiteSpace($ExpectedPath)) {
+        Write-Warning "Expected appSubRec path is unavailable; refusing to terminate PID $pidValue."
+        return $false
+    }
     $expectedFull = [System.IO.Path]::GetFullPath($ExpectedPath)
     $actualPath = $null
-    try { $actualPath = [System.IO.Path]::GetFullPath($process.Path) } catch { throw "Cannot read process path for PID $pidValue; refusing to terminate it." }
-    if ($actualPath -ne $expectedFull) { throw "PID $pidValue path mismatch; refusing to terminate $actualPath." }
-    $recordStart = $null
-    try { $recordStart = [datetime]::Parse([string]$record.StartTimeUtc).ToUniversalTime() } catch { throw "Invalid run.pid StartTimeUtc for PID $pidValue." }
-    $actualStart = $process.StartTime.ToUniversalTime()
-    if ([math]::Abs(($actualStart - $recordStart).TotalSeconds) -gt 2) {
-        throw "PID $pidValue start time mismatch; refusing to terminate it."
+    try {
+        if ([string]::IsNullOrWhiteSpace([string]$process.Path)) {
+            Write-Warning "Cannot read PID $pidValue path; refusing to terminate it."
+            return $false
+        }
+        $actualPath = [System.IO.Path]::GetFullPath($process.Path)
+    } catch {
+        Write-Warning "Cannot read PID $pidValue path; refusing to terminate it."
+        return $false
     }
-    Stop-Process -Id $pidValue -Force
-    Wait-Process -Id $pidValue -Timeout 30 -ErrorAction SilentlyContinue
-    $remaining = Get-Process -Id $pidValue -ErrorAction SilentlyContinue
-    if ($null -ne $remaining) { throw "PID $pidValue did not exit within 30 seconds." }
-    return $true
+    if ($actualPath -ne $expectedFull) {
+        Write-Warning "PID $pidValue path mismatch; refusing to terminate $actualPath."
+        return $false
+    }
+    Stop-Process -Id $pidValue -Force -ErrorAction SilentlyContinue
+    for ($attempt = 0; $attempt -lt 30; ++$attempt) {
+        $remaining = Get-Process -Id $pidValue -ErrorAction SilentlyContinue
+        if ($null -eq $remaining) { return $true }
+        Start-Sleep -Seconds 1
+    }
+    throw "PID $pidValue did not exit within 30 seconds after identity matched."
+}
+
+function Prepare-RunDirectory {
+    param([string]$RunDir)
+    if (Test-Path -LiteralPath $RunDir -PathType Container) {
+        $entries = @(Get-ChildItem -LiteralPath $RunDir -Force -ErrorAction SilentlyContinue)
+        if ($entries.Count -gt 0) {
+            if (-not $Overwrite) {
+                throw "Run directory already exists and is not empty: $RunDir. Use -Overwrite or choose a new -OutputRoot."
+            }
+            $oldPidPath = Join-Path $RunDir "run.pid"
+            if (Test-Path -LiteralPath $oldPidPath -PathType Leaf) {
+                try {
+                    Stop-RunAppProcess -PidPath $oldPidPath -ExpectedPath $SubRecPath | Out-Null
+                } catch {
+                    throw "Cannot archive active run directory ${RunDir}: $($_.Exception.Message)"
+                }
+            }
+            $stamp = [datetime]::UtcNow.ToString("yyyyMMddTHHmmssfffZ")
+            $archive = "$RunDir.prev-$stamp"
+            $suffix = 0
+            while (Test-Path -LiteralPath $archive) {
+                $suffix++
+                $archive = "$RunDir.prev-$stamp-$suffix"
+            }
+            Move-Item -LiteralPath $RunDir -Destination $archive -ErrorAction Stop
+            Write-Host "Archived previous run directory to $archive" -ForegroundColor Yellow
+        }
+    }
+    New-Item -ItemType Directory -Path $RunDir -Force | Out-Null
 }
 
 function Get-PerRunEvidencePath {
@@ -637,7 +835,15 @@ function Get-PauseEvidence {
             $resume = $resumes[$cycle]
             $boundaries += $resume.mediaMs
             $boundaryEvents += [ordered]@{ cycle = [int]$cycle; kind = "resume"; mediaMs = $resume.mediaMs; wallMs = $resume.wallMs }
-            $intervals += [ordered]@{ cycle = [int]$cycle; startMs = $pause.mediaMs; endMs = $resume.mediaMs; startWallMs = $pause.wallMs; endWallMs = $resume.wallMs }
+            $wallDurationMs = [math]::Max(0, [double]$resume.wallMs - [double]$pause.wallMs)
+            $intervals += [ordered]@{
+                cycle = [int]$cycle
+                startMs = $pause.mediaMs
+                endMs = $resume.mediaMs
+                startWallMs = $pause.wallMs
+                endWallMs = $resume.wallMs
+                wallDurationMs = [math]::Round($wallDurationMs, 3)
+            }
         }
     }
     return [ordered]@{
@@ -656,21 +862,25 @@ function Add-ArtifactPath {
 }
 
 function Get-LogEvidence {
-    param([string]$LogPath, [int]$ExitCode, [bool]$ExitCodeKnown, [string]$Mp4Path)
+    param([string]$LogPath, [int64]$ExitCode, [bool]$ExitCodeKnown, [string]$Mp4Path)
     $text = ""
     if ($LogPath -and (Test-Path -LiteralPath $LogPath -PathType Leaf)) {
         $text = Get-Content -LiteralPath $LogPath -Raw -ErrorAction SilentlyContinue
     }
-    $pass = $text -match '(?im)^\s*\[AutoTest\].*\bresult\s*=\s*PASS\b'
-    $failure = $text -match '(?im)^\s*\[AutoTest\].*\bresult\s*=\s*FAIL\b'
-    $abnormalExit = $ExitCodeKnown -and $ExitCode -ne 0 -and -not $pass -and -not $failure
-    $bytesMatch = [regex]::Match($text, '(?im)^\s*\[AutoTest\].*\bbytes\s*=\s*(-?\d+)(?:\s|$)')
+    $resultMatches = @([regex]::Matches($text, '(?im)\[AutoTest\][^\r\n]*?\bresult\s*=\s*(PASS|FAIL)\b'))
+    $lastResult = if ($resultMatches.Count -gt 0) { $resultMatches[$resultMatches.Count - 1] } else { $null }
+    $verdict = if ($lastResult) { $lastResult.Groups[1].Value.ToUpperInvariant() } else { $null }
+    $pass = $verdict -eq "PASS"
+    $failure = $verdict -eq "FAIL"
+    $hasResult = $null -ne $lastResult
+    $abnormalExit = $ExitCodeKnown -and (($ExitCode -lt 0) -or ($ExitCode -eq 124) -or ((-not $hasResult) -and $ExitCode -ne 0))
+    $bytesMatches = @([regex]::Matches($text, '(?im)\[AutoTest\][^\r\n]*?result=\s*\S+\s+file=[^\r\n]*?\s+bytes=\s*(-?\d+)'))
+    $bytesMatch = if ($bytesMatches.Count -gt 0) { $bytesMatches[$bytesMatches.Count - 1] } else { $null }
     $bytes = $null
-    if ($bytesMatch.Success) { $bytes = [int64]$bytesMatch.Groups[1].Value }
+    if ($bytesMatch -and $bytesMatch.Success) { $bytes = [int64]$bytesMatch.Groups[1].Value }
     $mp4Exists = $Mp4Path -and (Test-Path -LiteralPath $Mp4Path -PathType Leaf)
-    $result = [ordered]@{ Text = $text; HasPass = $pass; HasFailure = $failure; Crash = $abnormalExit; Bytes = $bytes }
-    if ($ExitCodeKnown -and ($pass -or $failure) -and -not $abnormalExit) { $result["processTerminated"] = $false }
-    elseif ($abnormalExit) { $result["processTerminated"] = $true }
+    $result = [ordered]@{ Text = $text; HasPass = $pass; HasFailure = $failure; HasResult = $hasResult; Verdict = $verdict; Crash = $abnormalExit; Bytes = $bytes }
+    if ($ExitCodeKnown) { $result["processTerminated"] = [bool]$abnormalExit }
     if ($pass -and $mp4Exists -and ((Get-Item -LiteralPath $Mp4Path).Length -gt 0)) {
         $result["mp4Finalized"] = $true
         $result["recordingUnaffected"] = $true
@@ -690,9 +900,11 @@ function Collect-RunArtifacts {
         [string]$LogPath,
         [string]$OutputFile,
         [string]$SourceRoot,
-        [int]$ExitCode,
+        [int64]$ExitCode,
         [bool]$ExitCodeKnown,
         [object]$TaskResult,
+        [string]$ExitCodeHex,
+        [string]$TaskResultHex,
         [bool]$TimedOut,
         [bool]$Killed,
         [int[]]$PlannedPauseMs,
@@ -736,7 +948,9 @@ function Collect-RunArtifacts {
         )
     }
     if ($ExitCodeKnown) { $metadata["exitCode"] = $ExitCode }
+    if ($ExitCodeKnown) { $metadata["exitCodeHex"] = $ExitCodeHex }
     if ($null -ne $TaskResult) { $metadata["taskResult"] = $TaskResult }
+    if ($null -ne $TaskResult) { $metadata["taskResultHex"] = $TaskResultHex }
     if ($TimedOut) { $metadata["timedOut"] = $true; $metadata["pendingManual"] = $true }
     if ($Killed) { $metadata["killed"] = $true }
     if ($launchFailed) { $metadata["launchFailed"] = $true }
@@ -746,6 +960,8 @@ function Collect-RunArtifacts {
     foreach ($key in @("processTerminated", "mp4Finalized", "recordingUnaffected")) {
         if ($logEvidence.Contains($key)) { $metadata[$key] = $logEvidence[$key] }
     }
+    if ($logEvidence.Contains("Verdict") -and $logEvidence["Verdict"]) { $metadata["autotestVerdict"] = $logEvidence["Verdict"] }
+    if ($logEvidence.Contains("HasResult")) { $metadata["autotestResultSeen"] = [bool]$logEvidence["HasResult"] }
     if ($PreparationNote) { $metadata["preparationNote"] = $PreparationNote }
 
     $manifest = [ordered]@{
@@ -767,6 +983,14 @@ function Collect-RunArtifacts {
         launchFailed = [bool]$launchFailed
         timedOut = [bool]$TimedOut
         killed = [bool]$Killed
+    }
+    if ($ExitCodeKnown) {
+        $manifest["exitCode"] = $ExitCode
+        $manifest["exitCodeHex"] = $ExitCodeHex
+    }
+    if ($null -ne $TaskResult) {
+        $manifest["taskResult"] = $TaskResult
+        $manifest["taskResultHex"] = $TaskResultHex
     }
     $manifestPath = Join-Path $RunDir "manifest.json"
     $manifest | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $manifestPath -Encoding UTF8
@@ -833,6 +1057,7 @@ Assert-PathInputs -Values @(
     $ReferenceText, $OfflineSrt, $MemoryCsv, $FaultKind, $DllScenario,
     $ExternalPreparationNote, $SettingsOverride
 )
+Assert-ReferenceTextFormat
 
 $plan = @()
 foreach ($scenarioName in $scenarios) {
@@ -859,16 +1084,19 @@ Assert-SafePc3Path -Value $PerRunEvidenceRoot -Label "per-run evidence root"
 Assert-SafePc3Path -Value $OutputRoot -Label "output root"
 $script:BackupMarkerPath = Join-Path $OutputRoot "settings-backup.json"
 $script:RegistryBackupPath = Join-Path $OutputRoot "SubRec-backup.reg"
-$script:IniBackupPath = if ($SettingsPath) { $SettingsPath + ".bak" } else { $null }
+$script:IniBackupPath = $null
 
 if ($RestoreOnly) {
     $backup = Read-SettingsBackup
-    if ($backup.Data.ini -and $backup.Data.ini.backupPath) {
+    if ($backup.Data.registryBackupPath) {
+        $script:RegistryBackupPath = [string]$backup.Data.registryBackupPath
+    }
+    if ($backup.Data.ini -and [bool]$backup.Data.ini.managed -and $backup.Data.ini.backupPath) {
         $script:IniBackupPath = [string]$backup.Data.ini.backupPath
     }
     $restoreErrors = @(Restore-SettingsBackups -Backup $backup)
     if ($restoreErrors.Count -eq 0) {
-        Remove-SettingsBackups
+        Remove-SettingsBackups -Backup $backup
         Write-Host "Settings restored from $BackupMarkerPath" -ForegroundColor Green
         exit 0
     }
@@ -911,6 +1139,7 @@ try {
     foreach ($item in $plan) {
         $runDir = Join-Path (Join-Path (Join-Path $OutputRoot $item.Scenario) $item.Group) ("run{0:D2}" -f $item.Run)
         Assert-SafePc3Path -Value $runDir -Label "run output directory"
+        Prepare-RunDirectory -RunDir $runDir
         if ($item.Scenario -eq "T6") {
             $manifestPath = New-T6Manifest -Item $item -RunDir $runDir
             Write-Host "T6 manifest: $manifestPath"
@@ -923,7 +1152,6 @@ try {
         if ($SettingsBackend -in @("registry", "both")) { Set-RegistryOverrides -Overrides $overrides }
         if ($SettingsBackend -in @("ini", "both")) { Set-IniOverrides -Path $SettingsPath -Overrides $overrides }
 
-        New-Item -ItemType Directory -Path $runDir -Force | Out-Null
         $artifactDir = Join-Path $runDir "artifacts"
         New-Item -ItemType Directory -Path $artifactDir -Force | Out-Null
         $outputFile = Join-Path $artifactDir "record.mp4"
@@ -934,7 +1162,8 @@ try {
         $workingDirectory = Split-Path -Parent $SubRecPath
         $taskName = "SubRec-ObsP6-$($item.Scenario)-$($item.Group)-$($item.Run)-$([guid]::NewGuid().ToString('N').Substring(0, 8))"
         $TaskNames += $taskName
-        $RunRecords += [pscustomobject]@{ TaskName = $taskName; PidPath = $pidPath; RunDir = $runDir }
+        $runRecord = [pscustomobject]@{ TaskName = $taskName; PidPath = $pidPath; RunDir = $runDir; StartedUtc = [datetime]::MinValue; ProcessExited = $false }
+        $RunRecords += $runRecord
         $note = Get-ScenarioNote -Name $item.Scenario
         if ($ExternalPreparationNote) { $note = "$note $ExternalPreparationNote" }
         if ($FaultKind) { $note = "$note faultKind=$FaultKind" }
@@ -944,16 +1173,18 @@ try {
         New-AutoTestWrapper -Item $item -WrapperPath $wrapperPath -OutputFile $outputFile -LogPath $logPath -ExitCodePath $exitCodePath -PidPath $pidPath -WorkingDirectory $workingDirectory -PauseMsList $pauseList
 
         $startedUtc = [datetime]::UtcNow
+        $runRecord.StartedUtc = $startedUtc
         Write-Host ("Starting {0}/{1}/run{2:D2} via Interactive scheduled task; AutoTest controls start/stop/exit." -f $item.Scenario, $item.Group, $item.Run) -ForegroundColor Cyan
         Invoke-InteractiveScheduledTask -TaskName $taskName -WrapperPath $wrapperPath -WorkingDirectory $workingDirectory
-        $wait = Wait-InteractiveScheduledTask -TaskName $taskName -ExitCodePath $exitCodePath -TimeoutSeconds $WaitTimeoutSec
+        $wait = Wait-InteractiveScheduledTask -TaskName $taskName -ExitCodePath $exitCodePath -PidPath $pidPath -ExpectedPath $SubRecPath -StartedUtc $startedUtc -TimeoutSeconds $WaitTimeoutSec
         $endedUtc = [datetime]::UtcNow
         $exitKnown = $null -ne $wait.ExitCode
-        $exitCode = if ($exitKnown) { [int]$wait.ExitCode } else { 0 }
-        $taskResult = if ($null -ne $wait.TaskResult) { [int]$wait.TaskResult } else { $null }
+        $exitCode = if ($exitKnown) { [int64]$wait.ExitCode } else { [int64]0 }
+        $taskResult = if ($null -ne $wait.TaskResult) { [int64]$wait.TaskResult } else { $null }
         $killed = [bool]$wait.Killed
         try {
-            if (Stop-RunAppProcess -PidPath $pidPath -ExpectedPath $SubRecPath) { $killed = $true }
+            if (Stop-RunAppProcess -PidPath $pidPath -ExpectedPath $SubRecPath -StartedUtc $startedUtc) { $killed = $true }
+            $runRecord.ProcessExited = $true
         } catch {
             throw "Run cleanup failed for ${runDir}: $($_.Exception.Message)"
         }
@@ -961,7 +1192,7 @@ try {
         $memoryPath = Get-PerRunEvidencePath -RunDir $runDir -ScenarioName $item.Scenario -GroupName $item.Group -RunNumber $item.Run -Name "memory.csv"
         $manifestPath = Collect-RunArtifacts -Item $item -StartedUtc $startedUtc -EndedUtc $endedUtc `
             -RunDir $runDir -LogPath $logPath -OutputFile $outputFile -SourceRoot $AppOutputRoot `
-            -ExitCode $exitCode -ExitCodeKnown $exitKnown -TaskResult $taskResult -TimedOut $wait.TimedOut `
+            -ExitCode $exitCode -ExitCodeKnown $exitKnown -TaskResult $taskResult -ExitCodeHex $wait.ExitCodeHex -TaskResultHex $wait.TaskResultHex -TimedOut $wait.TimedOut `
             -Killed $killed -PlannedPauseMs $plannedPauseMs -ReferencePath $ReferenceText -OfflinePath $offlinePath -MemoryPath $memoryPath `
             -FaultKindValue $FaultKind -DllScenarioValue $DllScenario -PreparationNote $note
         if ((Test-Path -LiteralPath ($exitCodePath + ".error") -PathType Leaf) -or ($exitKnown -and $exitCode -eq 125)) {
@@ -977,26 +1208,30 @@ finally {
     foreach ($taskName in $TaskNames) {
         try { Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue } catch { $RestoreErrors += "Stop-ScheduledTask ${taskName}: $($_.Exception.Message)" }
     }
-    foreach ($record in $RunRecords) {
-        try { Stop-RunAppProcess -PidPath $record.PidPath -ExpectedPath $SubRecPath | Out-Null } catch { $RestoreErrors += "process cleanup $($record.RunDir): $($_.Exception.Message)" }
+    foreach ($record in $RunRecords | Where-Object { -not $_.ProcessExited }) {
+        try {
+            Stop-RunAppProcess -PidPath $record.PidPath -ExpectedPath $SubRecPath -StartedUtc $record.StartedUtc | Out-Null
+            $record.ProcessExited = $true
+        } catch { $RestoreErrors += "process cleanup $($record.RunDir): $($_.Exception.Message)" }
     }
     try {
-        if ($SettingsBackend -in @("ini", "both") -and $SettingsPath) {
-            if ($IniHadFile -and $IniBackupPath -and (Test-Path -LiteralPath $IniBackupPath -PathType Leaf)) {
-                [System.IO.File]::Copy($IniBackupPath, $SettingsPath, $true)
-            } elseif (-not $IniHadFile -and (Test-Path -LiteralPath $SettingsPath -PathType Leaf)) {
-                [System.IO.File]::Delete($SettingsPath)
+        $activeBackup = $null
+        if (Test-Path -LiteralPath $BackupMarkerPath -PathType Leaf) {
+            $activeBackup = Read-SettingsBackup
+            if ($activeBackup.Data.registryBackupPath) {
+                $script:RegistryBackupPath = [string]$activeBackup.Data.registryBackupPath
             }
+            if ($activeBackup.Data.ini -and [bool]$activeBackup.Data.ini.managed -and $activeBackup.Data.ini.backupPath) {
+                $script:IniBackupPath = [string]$activeBackup.Data.ini.backupPath
+            }
+            $RestoreErrors += @(Restore-SettingsBackups -Backup $activeBackup)
         }
     } catch { $RestoreErrors += "INI restore: $($_.Exception.Message)" }
-    try {
-        if ($RegistrySnapshot.Count -gt 0) { Restore-RegistryOverrides -Snapshots $RegistrySnapshot }
-    } catch { $RestoreErrors += "registry restore: $($_.Exception.Message)" }
     foreach ($taskName in $TaskNames) {
         try { Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue } catch { $RestoreErrors += "Unregister-ScheduledTask ${taskName}: $($_.Exception.Message)" }
     }
     if ($RestoreErrors.Count -eq 0) {
-        Remove-SettingsBackups
+        Remove-SettingsBackups -Backup $activeBackup
     } else {
         foreach ($errorText in $RestoreErrors) { Write-Host $errorText -ForegroundColor Red }
     }
