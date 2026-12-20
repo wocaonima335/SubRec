@@ -70,7 +70,8 @@ if(WIN32)
         SIBLING_DLL="$<TARGET_FILE:capi_with_sibling>"
         SIBLING_DEPENDENCY_NAME="$<TARGET_FILE_NAME:capi_sibling_dependency>")
     add_dependencies(capi_loader_tests capi_with_sibling)
-    list(APPEND capi_loader_cases capi_altered_search_path_resolves_sibling_dependency)
+    list(APPEND capi_loader_cases capi_altered_search_path_resolves_sibling_dependency
+                                 capi_missing_sibling_dependency_is_301)
 elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_libraries(capi_loader_tests PRIVATE ${CMAKE_DL_LIBS})
     list(APPEND capi_loader_cases capi_load_failure_includes_dlerror)

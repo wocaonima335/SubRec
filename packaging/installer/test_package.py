@@ -125,8 +125,8 @@ class PackagingTests(unittest.TestCase):
 
     def add_asr(self):
         (self.payload / "asr").mkdir()
-        for name in ("subrec-asr.exe", "sherpa-onnx-c-api.dll", "onnxruntime.dll",
-                     "onnxruntime_providers_shared.dll"):
+        for name in ("subrec-asr.exe", "subrec_asr_engine.dll", "sherpa-onnx-c-api.dll",
+                     "onnxruntime.dll", "onnxruntime_providers_shared.dll"):
             (self.payload / "asr" / name).write_bytes(b"TEST ASR FIXTURE ONLY")
         shutil.copytree(Path(__file__).resolve().parents[1] / "licenses/asr",
                         self.payload / "licenses/asr")
@@ -144,6 +144,17 @@ class PackagingTests(unittest.TestCase):
         generated = (self.here / "installdelete.generated.iss").read_text(encoding="utf-8-sig")
         self.assertIn('Name: "{app}\\asr"', generated)
 
+    def test_asr_requires_nonempty_host_and_engine_together(self):
+        self.add_asr()
+        self.assertEqual(self.prepare(), self.stem)
+        for name in ("subrec-asr.exe", "subrec_asr_engine.dll"):
+            path = self.payload / "asr" / name
+            original = path.read_bytes()
+            path.write_bytes(b"")
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "ASR payload file.*" + name):
+                self.prepare()
+            path.write_bytes(original)
+
     def test_asr_missing_required_files_fails(self):
         self.add_asr()
         required = list((self.payload / "asr").iterdir()) + list((self.payload / "licenses/asr").iterdir())
@@ -151,7 +162,7 @@ class PackagingTests(unittest.TestCase):
             original = path.read_bytes()
             path.unlink()
             try:
-                with self.subTest(name=path.name), self.assertRaisesRegex(ValueError, "ASR payload file"):
+                with self.subTest(name=path.name), self.assertRaisesRegex(ValueError, "ASR payload file.*" + path.name):
                     self.prepare()
             finally:
                 path.write_bytes(original)

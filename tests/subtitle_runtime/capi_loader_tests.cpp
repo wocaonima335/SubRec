@@ -182,6 +182,34 @@ TEST(capi_missing_dll_is_301)
 }
 
 #ifdef _WIN32
+TEST(capi_missing_sibling_dependency_is_301)
+{
+    namespace fs = std::filesystem;
+    const auto directory = fs::temp_directory_path()
+        / ("subrec-capi-missing-sibling-" + std::to_string(
+            std::chrono::steady_clock::now().time_since_epoch().count()));
+    CHECK(fs::create_directory(directory));
+    struct Cleanup {
+        fs::path path;
+        ~Cleanup() { std::error_code error; fs::remove_all(path, error); }
+    } cleanup{directory};
+
+    const auto source = fs::u8path(SIBLING_DLL);
+    const auto copied = directory / source.filename();
+    CHECK(fs::copy_file(source, copied));
+    const auto dependency = fs::u8path(SIBLING_DEPENDENCY_NAME);
+    CHECK(!fs::exists(directory / dependency));
+    CHECK(!GetModuleHandleW(dependency.c_str()));
+    CHECK(!SearchPathW(nullptr, dependency.c_str(), nullptr, 0, nullptr, nullptr));
+
+    auto library = AsrEngineLibrary::isolated();
+    const auto status = library.load(copied);
+    CHECK_MSG(status.code == ErrorCode::EngineRuntimeMissing, status.message);
+    CHECK_MSG(status.message.find("cannot load") != std::string::npos, status.message);
+    CHECK_MSG(status.message.find("GetLastError=126") != std::string::npos, status.message);
+    CHECK(!library.loaded());
+}
+
 TEST(capi_altered_search_path_resolves_sibling_dependency)
 {
     const std::filesystem::path path = std::filesystem::u8path(SIBLING_DLL).generic_wstring();

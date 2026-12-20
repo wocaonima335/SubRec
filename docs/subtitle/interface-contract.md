@@ -621,6 +621,7 @@ public:
 进程内单例，初始 `NotReady`；任意线程可 `load`，只尝试一次（`std::call_once` 语义），成功或失败都缓存，加载后不卸载。
 测试可用 `isolated()` 创建独立的单次加载器，既不重置也不共享单例缓存。未通过符号或版本检查的模块不发布。
 调用方可传入 Qt 风格的正斜杠路径；加载器负责转换为绝对路径，并在 Windows 上规范化路径、改用反斜杠。
+Windows 安装路径需在 `MAX_PATH` 限制内。
 Windows 用 `LoadLibraryExW(path, nullptr, LOAD_WITH_ALTERED_SEARCH_PATH)` 加载 `{app}/asr/subrec_asr_engine.dll`，
 让 `onnxruntime.dll` 等依赖从同目录解析；`GetProcAddress` 解析 §16 全部符号并校验版本。其他平台仅测试用 `dlopen`。
 主库缺失或加载失败（含依赖缺失）→ `EngineRuntimeMissing(301)`，系统加载失败的详情包含 `GetLastError()` 数值或 `dlerror()` 文本；
@@ -694,7 +695,8 @@ typedef struct subrec_asr_result {
   `NULL` 或空串时取引擎 DLL / 共享库自身目录下的 `silero_vad.onnx`，不回退到宿主可执行文件目录，也不读取 legacy 环境变量
   `SUBREC_ASR_VAD_MODEL`。`language` 如 `zh` / `auto`；录制中建议 `num_threads=1`，让 ORT 在低优先级调用线程计算。
 - `stream_model_dir_utf8` 为 `NULL` 或空串时关闭草稿；`stream_kind` 支持 `paraformer` / `zipformer2-ctc` / `transducer`，
-  三条端点规则用毫秒（§3）。结果 `kind` 取 `subrec_asr_result_kind`，其他识别字段语义同 §15.1。
+  三条端点规则用毫秒（§3）。真引擎启用草稿而未指定种类时使用 `paraformer`；草稿模型加载失败或流式解码发生运行错误时，记录日志并继续 SenseVoice 定稿。
+  结果 `kind` 取 `subrec_asr_result_kind`，其他识别字段语义同 §15.1。
 
 ### 16.2 导出函数与调用约定
 

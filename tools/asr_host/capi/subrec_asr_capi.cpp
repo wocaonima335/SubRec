@@ -19,12 +19,17 @@
 #include <cmath>
 #include <cstring>
 #include <deque>
+#include <filesystem>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <new>
 #include <stdexcept>
+#include <string>
 #include <thread>
 #include <type_traits>
+#include <utility>
+#include <vector>
 
 namespace {
 using subtitle::kAsrSamplesPerMs;
@@ -95,8 +100,16 @@ subrec_asr_status fail(subrec_asr_status code, const char *message) noexcept
 
 subrec_asr_status failure(const subtitle::Status &status)
 {
-    const auto code = status.code == subtitle::ErrorCode::EngineUnknown
-        ? SUBREC_ASR_E_ENGINE_LOAD_FAILED : static_cast<subrec_asr_status>(status.code);
+    using subtitle::ErrorCode;
+    auto code = static_cast<subrec_asr_status>(status.code);
+    switch (status.code) {
+    case ErrorCode::EngineUnknown:
+    case ErrorCode::ModelNotInstalled:
+    case ErrorCode::NotSupported: code = SUBREC_ASR_E_ENGINE_LOAD_FAILED; break;
+    case ErrorCode::EngineNotLoaded: code = SUBREC_ASR_E_NOT_READY; break;
+    case ErrorCode::EngineInputTooLong: code = SUBREC_ASR_E_INVALID_ARGUMENT; break;
+    default: break;
+    }
     return fail(code, status.message.c_str());
 }
 
@@ -205,13 +218,19 @@ public:
         m_vad = asrhost::createVad(request, &status);
 #else
         request.engineId = "sherpa-onnx";
+        const auto bufferMs = int64_t(vad.maxSegmentMs) + vad.minSpeechMs + vad.minSilenceMs + 1000;
+        if (vad.threshold >= 1.f || bufferMs > INT32_MAX / kAsrSamplesPerMs)
+            return fail(SUBREC_ASR_E_INVALID_ARGUMENT, "invalid Silero VAD configuration");
         const auto model = resolveVadModel(config.vad_model_utf8);
         if (model.empty()) return fail(SUBREC_ASR_E_VAD_LOAD_FAILED, "cannot locate ASR engine library for Silero VAD");
+        std::error_code error;
+        if (!std::filesystem::is_regular_file(model, error))
+            return fail(SUBREC_ASR_E_VAD_LOAD_FAILED, ("Silero model missing: " + model.u8string()).c_str());
+#if defined(_WIN32) && defined(PF_AVX2_INSTRUCTIONS_AVAILABLE)
+        if (!IsProcessorFeaturePresent(PF_AVX2_INSTRUCTIONS_AVAILABLE))
+            return fail(SUBREC_ASR_E_CPU_UNSUPPORTED, "ASR requires AVX2 support");
+#endif
         m_vad = asrhost::createSherpaVad(request, &status, model);
-        if (!m_vad && status.code == subtitle::ErrorCode::VadLoadFailed) {
-            std::error_code error;
-            if (!std::filesystem::is_regular_file(model, error)) status.message = "Silero model missing: " + model.u8string();
-        }
 #endif
         if (!m_vad) return failure(status);
         m_engine = asrhost::createEngine(request.engineId, options, &status);
@@ -227,6 +246,10 @@ public:
             asrhost::StreamRequest stream;
             stream.engineId = request.engineId;
             stream.modelDir = std::filesystem::u8path(config.stream_model_dir_utf8);
+#if !SUBREC_ASR_CAPI_FAKE
+            stream.kind = "paraformer";
+            stream.endpoint.rule3MaxMs = subtitle::StreamRequest::Endpoint{}.rule3MaxMs;
+#endif
             if (config.stream_kind && *config.stream_kind) stream.kind = config.stream_kind;
             if (stream.kind != "paraformer" && stream.kind != "zipformer2-ctc" && stream.kind != "transducer")
                 return fail(SUBREC_ASR_E_INVALID_ARGUMENT, "invalid stream kind");
@@ -234,9 +257,15 @@ public:
             stream.endpoint.rule2SilenceMs = config.stream_rule2_ms;
             if (config.stream_rule3_ms) stream.endpoint.rule3MaxMs = config.stream_rule3_ms;
             m_stream = asrhost::createStreamEngine(stream.engineId, {}, &status);
-            if (!m_stream) return failure(status);
-            status = m_stream->load(stream, nullptr);
-            if (!status.ok()) return failure(status);
+            if (m_stream) status = m_stream->load(stream, nullptr);
+            if (!m_stream || !status.ok()) {
+#if SUBREC_ASR_CAPI_FAKE
+                return failure(status);
+#else
+                m_stream.reset();
+                logMessage(("stream disabled: " + status.message).c_str());
+#endif
+            }
         }
         logMessage("ASR engine ready");
         return SUBREC_ASR_OK;
@@ -257,14 +286,8 @@ public:
         }
         m_pcm.insert(m_pcm.end(), pcm, pcm + count);
         m_end = first16k + static_cast<int64_t>(count);
-        if (m_stream) {
-            if (m_streamBegin < 0) {
-                m_stream->begin(first16k);
-                m_streamBegin = first16k;
-            }
-            m_stream->accept(pcm, count);
-            draft(false);
-        }
+        if (m_stream && !m_streamFailed) draft(pcm, count, first16k);
+        if (m_cancelled) return cancelled();
         return advance(false, false);
     }
 
@@ -274,7 +297,8 @@ public:
         if (m_cancelled) return cancelled();
         if (m_finished) return boundary ? fail(SUBREC_ASR_E_NOT_READY, "engine already flushed") : SUBREC_ASR_OK;
         if (!m_restart) {
-            if (m_streamBegin >= 0) draft(true);
+            if (m_streamBegin >= 0) draft(nullptr, 0, m_end);
+            if (m_cancelled) return cancelled();
             const auto code = advance(true, boundary);
             if (code != SUBREC_ASR_OK) return code;
             m_pcm.clear();
@@ -297,16 +321,36 @@ public:
         return code;
     }
 
-    void requestCancel() noexcept { m_cancelled.store(true); }
+    void requestCancel() noexcept
+    {
+        m_cancelled.store(true);
+#if !SUBREC_ASR_CAPI_FAKE
+        m_engine->requestCancel();
+        if (m_stream) m_stream->requestCancel();
+#endif
+    }
 
 private:
     static subrec_asr_status cancelled() { return fail(SUBREC_ASR_E_CANCELLED, "cancelled"); }
 
-    void draft(bool finish)
+    void draft(const float *pcm, size_t count, int64_t first16k)
+    try
     {
-        if (finish) m_stream->inputFinished();
+        if (pcm) {
+            if (m_streamBegin < 0) {
+                m_stream->begin(first16k);
+                m_streamBegin = first16k;
+            }
+            m_stream->accept(pcm, count);
+        } else {
+            m_stream->inputFinished();
+        }
+#if !SUBREC_ASR_CAPI_FAKE
+        const auto start = std::chrono::steady_clock::now();
+#endif
         m_stream->decodeAvailable();
-        const bool endpoint = finish || m_stream->endpoint();
+        if (m_cancelled) return;
+        const bool endpoint = !pcm || m_stream->endpoint();
         auto stream = m_stream->result();
         if (!stream.text.empty()) {
             QueuedResult result;
@@ -315,6 +359,10 @@ private:
             result.endpoint = endpoint;
             result.segment.begin16k = m_streamBegin;
             result.segment.end16k = m_end;
+#if !SUBREC_ASR_CAPI_FAKE
+            result.segment.decodeMs = std::chrono::duration<float, std::milli>(
+                std::chrono::steady_clock::now() - start).count();
+#endif
             result.segment.text = std::move(stream.text);
             result.segment.words = std::move(stream.tokens);
             m_results.push_back(std::move(result));
@@ -322,6 +370,15 @@ private:
         if (endpoint) {
             ++m_utt;
             m_streamBegin = -1;
+        }
+    }
+    catch (const std::runtime_error &error) {
+        if constexpr (SUBREC_ASR_CAPI_FAKE) {
+            throw;
+        } else {
+            m_streamFailed = true;
+            m_streamBegin = -1;
+            logMessage((std::string("stream disabled: ") + error.what()).c_str());
         }
     }
 
@@ -374,6 +431,7 @@ private:
         }
         const auto natural = closed.size();
         if (finish) m_vad->finish(closed);
+        if (m_cancelled) return cancelled();
         for (size_t index = 0; index < closed.size(); ++index) {
             auto [begin, end] = closed[index];
             begin = std::max({begin, m_base, m_decodedThrough});
@@ -412,7 +470,7 @@ private:
     int64_t m_base = 0, m_end = 0, m_vadThrough = 0, m_decodedThrough = 0;
     int64_t m_maxSegment = 0, m_history = 0, m_nextId = 0;
     int64_t m_streamBegin = -1, m_utt = 0;
-    bool m_restart = true, m_finished = false;
+    bool m_restart = true, m_finished = false, m_streamFailed = false;
 #if SUBREC_ASR_CAPI_FAKE
     std::string m_fakeMode;
 #endif

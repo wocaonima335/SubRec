@@ -41,14 +41,15 @@ def sha256(path):
 
 
 def validate_asr(payload):
-    """ASR is optional until the separately approved MSVC CI job supplies it."""
+    """ASR is optional; a test payload must include both the legacy host and the C ABI engine."""
     directory = payload / "asr"
     if not directory.exists() and not directory.is_symlink():
         return
     if not directory.is_dir() or directory.is_symlink():
         raise ValueError("Payload asr must be a directory, not a file or symlink")
     pins = json.loads(ASR_MANIFEST.read_text(encoding="utf-8"))
-    required = ["asr/subrec-asr.exe", *["asr/" + name for name in pins["runtime"]["ship"]],
+    runtime = {pins["host"]["name"], pins["host"]["engine_dll"], *pins["runtime"]["ship"]}
+    required = [*["asr/" + name for name in sorted(runtime)],
                 *["licenses/asr/" + name for name in pins["licenses"]], "licenses/asr/NOTICE.txt"]
     for name in required:
         path = payload / name
@@ -58,7 +59,7 @@ def validate_asr(payload):
         path = payload / "licenses/asr" / name
         if path.stat().st_size != pin["size_bytes"] or sha256(path) != pin["sha256"]:
             raise ValueError(f"ASR license size/SHA256 mismatch: {name}")
-    allowed = {"subrec-asr.exe", *pins["runtime"]["ship"], "silero_vad.onnx"}
+    allowed = runtime | {"silero_vad.onnx"}
     for path in directory.iterdir():
         if path.name not in allowed or not path.is_file() or path.is_symlink():
             raise ValueError(f"Unexpected ASR payload entry: {path.name}")

@@ -1,8 +1,10 @@
 {
   "schema_version": 1,
-  "scope": "M1 Windows phase 1; standalone packaging, not wired into default CMake or CI (decision 8 excluded).",
+  "scope": "Windows ASR test payload (D3-A), assembled by asr-msvc; not included in official packages.",
   "host": {
     "name": "subrec-asr.exe",
+    "engine_dll": "subrec_asr_engine.dll",
+    "verification": "Both self-built artifacts (--exe and --engine-dll) must be nonempty; no size pin, log SHA256 during assembly.",
     "toolchain": "MSVC x64 Release, static CRT /MT (D12)",
     "SUBREC_ASR_WITH_SHERPA_default": "OFF",
     "api": "C API only; use include/sherpa-onnx/c-api/c-api.h from the Windows full package; no fallback needed"
@@ -66,11 +68,12 @@
   },
   "runtime": {
     "destination": "asr/ next to subrec-asr.exe",
-    "source": "lib/ of the verified full Windows package",
+    "source": "Self-built engine from --engine-dll; third-party DLLs from lib/ of the verified full Windows package",
     "ship": [
       "sherpa-onnx-c-api.dll",
       "onnxruntime.dll",
-      "onnxruntime_providers_shared.dll"
+      "onnxruntime_providers_shared.dll",
+      "subrec_asr_engine.dll"
     ],
     "lib_files": {
       "sherpa-onnx-c-api.dll": 4193280,
@@ -103,7 +106,7 @@
       "*.lib",
       "include/"
     ],
-    "verification_limit": "Only archive SHA256 and individual DLL sizes are pinned here. Assembly expects an unmodified extraction of the verified archive; size checks do not authenticate individual DLL contents or the built host."
+    "verification_limit": "Only archive SHA256 and third-party DLL sizes are pinned here. Assembly expects an unmodified extraction of the verified archive; size checks do not authenticate individual DLL contents or the self-built artifacts."
   },
   "licenses": {
     "sherpa-onnx.LICENSE": {

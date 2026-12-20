@@ -635,15 +635,15 @@ jobs:
           capture/autotest_subtitle.h also requires service->available() and asr/mode != off.
           Configure asr/mode=live and asr/modelDir pointing to your SenseVoice model directory
           in the application's SubRec/SubRec settings before starting. SenseVoice is not shipped.
-          available() uses QFileInfo::exists(hostPath()), normally
-          applicationDirPath()/asr/subrec-asr (.exe appended on Windows).
-          The hooks-on SUBREC_TEST_ASR_EXE override, if set, changes this host path.
+          The default obs pipeline checks for asr/subrec_asr_engine.dll.
+          The legacy pipeline checks for asr/subrec-asr.exe; the hooks-on
+          SUBREC_TEST_ASR_EXE override, if set, changes that legacy host path.
 
           The intermediate *-win64-autotest-app artifact has no asr/ directory. Copy asr/
           from subrec-asr-win64 beside appSubRec.exe (and licenses/asr into licenses/),
           or use the final *-win64-autotest artifact assembled by the autotest job.
-          That final artifact includes asr/subrec-asr.exe, sherpa/onnxruntime DLLs and
-          optional silero_vad.onnx from subrec-asr-win64, plus its ASR licenses.
+          That final artifact includes asr/subrec-asr.exe, asr/subrec_asr_engine.dll,
+          sherpa/onnxruntime DLLs and silero_vad.onnx, plus the ASR licenses.
 
           The independent asr-msvc job produces subrec-asr-win64. The official portable
           and installer do NOT consume it: both use dist/SubRec with subtitles linked,
@@ -727,7 +727,7 @@ jobs:
 
       - name: Build ASR host and tests
         shell: pwsh
-        run: cmake --build build/asr-msvc --parallel --target subrec-asr asr_host_tests
+        run: cmake --build build/asr-msvc --parallel --target subrec-asr subrec_asr_engine asr_host_tests
 
       - name: Run ASR tests without models
         shell: pwsh
@@ -742,6 +742,7 @@ jobs:
           python packaging/asr/assemble.py `
             --sherpa-onnx-root "$env:SHERPA_ONNX_ROOT" `
             --exe build/asr-msvc/subrec-asr.exe `
+            --engine-dll build/asr-msvc/subrec_asr_engine.dll `
             --payload "$env:ASR_PAYLOAD" `
             --vad v6.2.3 --vad-file "$env:ASR_VAD_FILE"
           if ($LASTEXITCODE -ne 0) { throw 'ASR payload assembly failed' }
@@ -764,6 +765,7 @@ jobs:
           $files = @(
             'build/asr-msvc/asr_host_tests/asr_host_tests.exe'
             'build/asr-msvc/subrec-asr.exe'
+            'build/asr-msvc/subrec_asr_engine.dll'
             "$env:SHERPA_ONNX_ROOT/lib/sherpa-onnx-c-api.dll"
             "$env:SHERPA_ONNX_ROOT/lib/onnxruntime.dll"
             "$env:SHERPA_ONNX_ROOT/lib/onnxruntime_providers_shared.dll"
@@ -778,12 +780,13 @@ jobs:
           Run from the extracted artifact directory (cmd.exe):
             asr_host_tests.exe sherpa_vad_stream_boundaries
             asr_host_tests.exe sherpa_growing_wav_keywords_rtf
+            asr_host_tests.exe capi_sensevoice_growing_wav_keywords_rtf
 
           The custom runTestsSelected harness accepts exact registered test names
           as argv entries after the executable, scanning the registry in registration
           order. CTest uses COMMAND asr_host_tests ${case}.
 
-          Required for sherpa_growing_wav_keywords_rtf:
+          Required for both growing WAV tests:
             SUBREC_ASR_MODEL_DIR
             SUBREC_ASR_TEST_WAV     (mono 16 kHz, 3..120 s)
             SUBREC_ASR_TEST_KEYWORD (UTF-8, occurring early in a >=3 s speech segment)
@@ -792,14 +795,24 @@ jobs:
             SUBREC_ASR_TEST_WAV     (mono 16 kHz, at least 3 s;
                                     must contain speech Silero detects)
 
-          VAD (both tests, loaded by createVad or by the spawned host):
-            Set SUBREC_ASR_VAD_MODEL to the full path to silero_vad.onnx,
-            or place silero_vad.onnx beside the process executable.
-            The VAD test runs in-process: beside asr_host_tests.exe.
-            growing_wav loads VAD inside subrec-asr.exe: beside that host,
-            or set the environment variable so the child inherits it.
+          C ABI engine path override (cmd.exe, from the extracted directory):
+            set "SUBREC_ASR_ENGINE_DLL=%CD%\subrec_asr_engine.dll"
+            asr_host_tests.exe capi_sensevoice_growing_wav_keywords_rtf
 
-          Optional for sherpa_growing_wav_keywords_rtf:
+            Without this override, the test tries the build path and then the
+            current directory. It calls the DLL directly, feeds the growing WAV
+            in 200 ms batches, checks the final keyword and decode RTF, and
+            verifies that a missing optional draft model does not block finals.
+
+          VAD (all three tests):
+            Set SUBREC_ASR_VAD_MODEL to the full path to silero_vad.onnx,
+            or place silero_vad.onnx beside the corresponding binary.
+            The VAD test runs in-process: beside asr_host_tests.exe.
+            sherpa_growing_wav loads VAD inside subrec-asr.exe: beside that host.
+            capi_sensevoice uses the DLL directory by default. The test passes
+            the environment override explicitly; the DLL does not read it.
+
+          Optional for both growing WAV tests:
             SUBREC_ASR_TEST_LANGUAGE (default zh)
             SUBREC_ASR_TEST_MAX_RTF  (default 1.0)
 
@@ -811,7 +824,7 @@ jobs:
             asr_host_tests still has a compile-time fallback path from CI, but at
             runtime a non-empty SUBREC_ASR_EXE is preferred (UTF-8; Windows reads
             the wide environment). SUBREC_ASR_FAKEHOST_EXE works the same for tests
-            that spawn the fake host (not needed for the two needs_asr_model tests).
+            that spawn the fake host (not needed for the needs_asr_model tests).
 
             From the extracted artifact directory (cmd.exe):
 
@@ -830,7 +843,8 @@ jobs:
           CI does not put the model in this tests artifact; take silero_vad.onnx
           from subrec-asr-win64 (asr/silero_vad.onnx) or set SUBREC_ASR_VAD_MODEL.
           SenseVoice is still not bundled.
-          '@ | Set-Content -LiteralPath (Join-Path $env:ASR_TESTS_PAYLOAD 'README.txt') -Encoding utf8
+          '@ | Set-Content -LiteralPath (Join-Path $env:ASR_TESTS_PAYLOAD 'README-PC3.txt') -Encoding utf8
+          Copy-Item (Join-Path $env:ASR_TESTS_PAYLOAD 'README-PC3.txt') (Join-Path $env:ASR_TESTS_PAYLOAD 'README.txt')
 
       - uses: actions/upload-artifact@v4
         with:
@@ -865,7 +879,7 @@ jobs:
           foreach ($file in 'appSubRec.exe', 'README.txt') {
             if (-not (Test-Path "$out/$file" -PathType Leaf)) { throw "Autotest payload is missing $file" }
           }
-          foreach ($file in 'subrec-asr.exe', 'sherpa-onnx-c-api.dll', 'onnxruntime.dll', 'onnxruntime_providers_shared.dll') {
+          foreach ($file in 'subrec-asr.exe', 'subrec_asr_engine.dll', 'sherpa-onnx-c-api.dll', 'onnxruntime.dll', 'onnxruntime_providers_shared.dll') {
             if (-not (Test-Path "asr-payload/asr/$file" -PathType Leaf)) { throw "ASR payload is missing $file" }
           }
           Copy-Item 'asr-payload/asr' "$out/asr" -Recurse
