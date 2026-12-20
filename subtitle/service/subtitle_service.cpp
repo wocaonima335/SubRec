@@ -8,6 +8,7 @@
 #include <atomic>
 #include "subtitle/service/subtitle_job_runner.h"
 #include "subtitle/service/subtitle_session.h"
+#include "subtitle/core/diagnostic_log.h"
 #include "subtitle/live/recording_health.h"
 #include "subtitle/host/asr_host_client_factory.h"
 #include "subtitle/audio/ingest_worker.h"
@@ -31,6 +32,7 @@
 
 namespace subtitle::detail {
 std::string runnerStreamFallbackReason(const SubtitleJobRunner *runner, uint64_t job);
+bool defaultAsrEnginePresent(DefaultAsrBackendFactory &factory);
 }
 
 namespace {
@@ -94,7 +96,6 @@ struct ServiceWorker : QObject {
     QTimer timer;
     std::map<JobId, Ingest> ingests;
     std::map<JobId, SubtitleSession *> sessions;
-    JobId recordingSession = 0;
     void beginObs(ServiceState *receiver, JobId id, QString video, std::shared_ptr<AudioTap> tap,
                   EngineRequest request, LiveConfig live, ObsConfig config, bool realtime);
     void cancel(JobId id) {
@@ -152,7 +153,6 @@ struct ServiceWorker : QObject {
     }
     void end(JobId id, bool finalized) {
         if (auto it = sessions.find(id); it != sessions.end()) {
-            recordingSession = 0;
             it->second->endRecording(finalized);
             return;
         }
@@ -166,15 +166,16 @@ struct ServiceWorker : QObject {
     }
     void shutdown(int timeoutMs) {
         QElapsedTimer elapsed; elapsed.start();
-        if (auto it = sessions.find(recordingSession); it != sessions.end()) it->second->cancel();
+        for (auto &[id, session] : sessions) session->shutdown(false);
         while (!sessions.empty() && elapsed.elapsed() < timeoutMs) {
             QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
             QThread::msleep(1);
         }
         for (auto &[id, session] : sessions) {
-            session->cancel();
-            delete session;
+            QCoreApplication::sendPostedEvents(session, QEvent::MetaCall);
+            session->shutdown(true);
         }
+        for (auto &[id, session] : sessions) delete session;
         sessions.clear();
         // An active recording has no successful MP4 finalization yet. Drain it
         // without inventing endRecording(false), so Runner marks it incomplete.
@@ -193,6 +194,7 @@ struct ServiceWorker : QObject {
 struct ServiceState : QObject {
     explicit ServiceState(SubtitleService *q) : QObject(q), q(q), lineTimer(this) {
         qRegisterSubtitleMetaTypes();
+        diagnostic::sink.store(+[](const char *line) { qInfo().noquote() << line; }, std::memory_order_release);
         auto args = QStringList{}; auto fake = hook("SUBREC_TEST_ASR_FAKE");
         if (!fake.isEmpty()) args << "--engine=fake" << "--fake=" + fake;
         factory = std::make_unique<DefaultAsrHostClientFactory>(hostPath(), args);
@@ -284,7 +286,8 @@ struct ServiceState : QObject {
         if (!cancelled) qWarning() << "[SubDiag:obs] job=" << id << "code=" << code << message;
         if (unavailable) available = false;
         state = name; level = cancelled ? 0 : 4;
-        error = cancelled ? QString{} : QStringLiteral("字幕处理失败（%1）").arg(code);
+        error = cancelled ? QString{} : failure == ErrorCode::ShutdownIncomplete ?
+            QStringLiteral("字幕未完成，已保存恢复数据") : QStringLiteral("字幕处理失败（%1）").arg(code);
         reason = error;
         pendingConfirmed.clear(); pendingTentative.clear(); emit q->changed();
     }
@@ -296,7 +299,7 @@ struct ServiceState : QObject {
     std::map<JobId, QString> videos;
     std::map<JobId, std::string> serviceStreamReason;
     bool available = false, closing = false, recording = false;
-    bool useObs = true, currentObs = false;
+    bool useObs = true, currentObs = false, warnedInvalidLag = false;
     ObsConfig obs;
     ServiceDiagnostics obsDiagnostic;
     QString mode = "off", state = "off", lastSrt, error, video, confirmed, tentative, pendingConfirmed, pendingTentative, reason;
@@ -329,7 +332,6 @@ void ServiceWorker::beginObs(ServiceState *receiver, JobId id, QString video, st
     }
     auto *session = new SubtitleSession(id, std::move(deps), this);
     sessions.emplace(id, session);
-    recordingSession = id;
     connect(session, &SubtitleSession::stateChanged, session, [session, receiver](JobId job, QString name, double) {
         QMetaObject::invokeMethod(receiver, [receiver, job, name, snapshot = session->diagnostics()] {
             receiver->obsProgress(job, name, snapshot);
@@ -368,10 +370,24 @@ void SubtitleService::reloadSettings() {
     s->useObs = cfg->value("asr/pipeline", injectedHostOnly ? "legacy" : "obs").toString() != "legacy";
     s->obs.executor = cfg->value("asr/executor", "inproc").toString() == "child" ? AsrExecutor::ChildProcess : AsrExecutor::InProcess;
     auto &lag = s->obs.lag;
-    lag.maxLagMs = std::max(0, cfg->value("asr/maxLagMs", LagPolicy{}.maxLagMs).toInt());
-    lag.keepMs = std::clamp(cfg->value("asr/keepMs", LagPolicy{}.keepMs).toInt(), 0, lag.maxLagMs);
-    s->available = s->useObs ? s->obs.factory != nullptr : QFileInfo::exists(hostPath());
-    if (!s->recording && s->state != "finishing") s->state = s->mode == "off" ? "off" : s->available ? "idle" : "unavailable";
+    const int maxLagMs = cfg->value("asr/maxLagMs", LagPolicy{}.maxLagMs).toInt();
+    const int keepMs = cfg->value("asr/keepMs", LagPolicy{}.keepMs).toInt();
+    lag.maxLagMs = std::max({maxLagMs, lag.feedChunkMs + 1, 1000});
+    lag.keepMs = std::clamp(keepMs, lag.feedChunkMs, lag.maxLagMs - 1);
+    const bool invalidLag = s->useObs && (maxLagMs != lag.maxLagMs || keepMs != lag.keepMs);
+    if (invalidLag && !s->warnedInvalidLag)
+        qWarning() << "[SubDiag:obs] clamped maxLagMs=" << lag.maxLagMs << "keepMs=" << lag.keepMs;
+    s->warnedInvalidLag = invalidLag;
+    if (s->useObs) {
+        auto *factory = dynamic_cast<DefaultAsrBackendFactory *>(s->obs.factory);
+        s->available = factory ? detail::defaultAsrEnginePresent(*factory) : s->obs.factory != nullptr;
+    } else {
+        s->available = QFileInfo::exists(hostPath());
+    }
+    if (!s->recording && s->state != "finishing") {
+        if (s->mode == "off" && (!s->useObs || s->available)) s->state = "off";
+        else s->state = s->available ? "idle" : "unavailable";
+    }
     auto runner = s->runner; auto live = s->live;
     QMetaObject::invokeMethod(runner, [runner, live] { runner->setLiveConfig(live); }, Qt::QueuedConnection);
     emit changed();

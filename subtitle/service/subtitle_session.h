@@ -29,6 +29,7 @@ public:
     ~SubtitleSession() override;
     subtitle::ServiceDiagnostics diagnostics() const;
     bool isStopped() const;
+    void shutdown(bool timedOut);
 
 public slots:
     void start(QString mp4, std::shared_ptr<subtitle::AudioTap> tap, subtitle::EngineRequest request,

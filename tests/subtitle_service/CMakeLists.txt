@@ -41,10 +41,17 @@ if(SUBREC_TAP_HAS_FFMPEG)
     add_dependencies(subtitle_session_tests subrec-asr)
     foreach(case IN ITEMS session_final_to_srt_part_throttled session_finalize_writes_srt_atomically
             session_boundary_blocks_cue_crossing session_backend_open_failure_sets_unavailable
-            session_dropped_ranges_logged service_pipeline_switch_obs_legacy)
+            session_dropped_ranges_logged service_pipeline_switch_obs_legacy
+            service_obs_engine_preflight service_pipeline_compatibility_defaults
+            service_shutdown_while_finishing service_shutdown_drains_recording
+            service_backend_failure_preserves_part service_cancel_preserves_part
+            session_pts_gap_is_not_lag session_drop_boundary_and_finalize_context
+            session_auxiliary_write_failures session_progress_throttled)
         add_test(NAME ${case} COMMAND subtitle_session_tests ${case})
         set_tests_properties(${case} PROPERTIES TIMEOUT 20 LABELS "subtitle;service;obs")
     endforeach()
+else()
+    message(WARNING "FFmpeg headers not found: OBS session/service tests are NOT registered.")
 endif()
 include("${CMAKE_CURRENT_LIST_DIR}/../../cmake/SubRecTests.cmake")
 subrec_configure_tests()

@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <deque>
 #include <optional>
 #include <thread>
 #include <utility>
@@ -35,7 +36,11 @@ struct SubtitleSession::Impl final : IAsrResultSink {
         timer.stop();
         if (worker && !joined) {
             worker->requestStop();
-            worker->join(std::chrono::seconds(3));
+            // 3 s is a diagnostic threshold, not an exit bound: destruction waits for the in-process call.
+            if (!worker->join(std::chrono::seconds(3))) {
+                qWarning() << "[SubDiag:obs] job=" << id << "join timed out after 3s; exit waits for the backend call";
+                while (!worker->join(std::chrono::minutes(1))) {}
+            }
         }
         worker.reset();
         if (offline.joinable()) offline.join();
@@ -60,10 +65,19 @@ struct SubtitleSession::Impl final : IAsrResultSink {
     SegId nextSegment = 0;
     int64_t lastBoundary = -1, lastResultEnd = 0;
     QString confirmed, tentative;
-    int partIntervalMs = 0;
-    std::optional<int64_t> lastPartMs, droppedAtFed;
+    int partIntervalMs = 0, ticksSinceReport = 0;
+    std::optional<int64_t> lastPartMs, lastLagDropMs;
+    struct PendingDrop {
+        DroppedRange range;
+        uint64_t gapSamplesBefore = 0;
+        bool boundarySeen = false;
+    };
+    std::deque<PendingDrop> pendingWorkerDrops;
+    std::optional<int64_t> lastPtsGapEnd16k;
+    uint64_t classifiedGapSamples = 0;
     bool dirty = false, streaming = false, archiveOpen = false;
     bool ended = false, eof = false, joined = false, stopped = false;
+    bool shuttingDown = false, srtSaved = false;
     std::atomic<bool> cancelled{false};
     std::thread offline;
 
@@ -73,8 +87,9 @@ struct SubtitleSession::Impl final : IAsrResultSink {
         QMetaObject::invokeMethod(session, std::move(callback), Qt::QueuedConnection);
     }
 
-    void report(bool justDropped = false)
+    void report()
     {
+        ticksSinceReport = 0;
         const auto stats = worker ? worker->stats() : LiveAsrStats{};
         metrics.sampledUtcMs = QDateTime::currentMSecsSinceEpoch();
         if (stats.fed16k > metrics.fed16k) metrics.lastProgressUtcMs = metrics.sampledUtcMs;
@@ -83,13 +98,12 @@ struct SubtitleSession::Impl final : IAsrResultSink {
         metrics.splices = stats.splices;
         metrics.lagSec = stats.lagSec;
         metrics.rtfEwma = stats.rtfEwma;
-        metrics.lagDropEvents = stats.lagDropEvents;
-        metrics.lagDroppedSamples16k = stats.lagDroppedSamples16k;
         metrics.tapEmergencyDrops = stats.tapEmergencyDrops;
         metrics.backlogSamples48k = tap ? tap->backlogSamples() : 0;
-        if (!justDropped && droppedAtFed && stats.fed16k > *droppedAtFed) droppedAtFed.reset();
+        if (lastLagDropMs && deps.clock->nowMs() - *lastLagDropMs >= 3000 && stats.lagSec < deps.lag.keepMs / 1000.0)
+            lastLagDropMs.reset();
         const auto name = state == State::Failed ? "failed" : state == State::Done ? "done" :
-                          state == State::Finishing ? "finishing" : droppedAtFed ? "lagging" : "live";
+                          state == State::Finishing ? "finishing" : lastLagDropMs ? "lagging" : "live";
         emit session->stateChanged(id, name, stats.lagSec);
     }
 
@@ -108,6 +122,10 @@ struct SubtitleSession::Impl final : IAsrResultSink {
     void fail(Status status)
     {
         if (state == State::Failed || state == State::Done) return;
+        if (merger && !srtSaved) {
+            const auto saved = merger->flushPart(srtPartPath(context.srt), {});
+            if (!saved.ok()) qWarning() << "[SubDiag:obs] job=" << id << "recovery part write failed code=" << int(saved.code);
+        }
         state = State::Failed;
         display(true);
         report();
@@ -155,6 +173,9 @@ struct SubtitleSession::Impl final : IAsrResultSink {
 
     void onBoundary(int64_t at16k) override
     {
+        if (!pendingWorkerDrops.empty() && pendingWorkerDrops.front().range.end16k == at16k) {
+            pendingWorkerDrops.front().boundarySeen = true;
+        }
         post([this, at16k] {
             lastBoundary = at16k;
             merger->onSplice(at16k);
@@ -164,14 +185,48 @@ struct SubtitleSession::Impl final : IAsrResultSink {
 
     void onDropped(DroppedRange range) override
     {
-        post([this, range] {
+        pendingWorkerDrops.push_back({range, worker->stats().gapSamples, false});
+    }
+
+    void classifyDrops()
+    {
+        if (!worker) return;
+        const auto currentGapSamples = worker->stats().gapSamples;
+        while (!pendingWorkerDrops.empty() && pendingWorkerDrops.front().boundarySeen) {
+            const auto pending = pendingWorkerDrops.front();
+            pendingWorkerDrops.pop_front();
+            const bool ptsGap = pending.range.archived && currentGapSamples > classifiedGapSamples &&
+                currentGapSamples > pending.gapSamplesBefore;
+            if (ptsGap) classifiedGapSamples = currentGapSamples;
+            postDrop(pending.range, ptsGap);
+        }
+    }
+
+    void postDrop(DroppedRange range, bool ptsGap)
+    {
+        const bool archive = archiveOpen && deps.archive->enabled();
+        post([this, range, ptsGap, archive] {
             context.dropped.push_back(range);
-            const auto line = "[SubDiag:obs] job=" + std::to_string(id) + " dropped begin16k=" +
+            const auto rangeSamples = range.end16k - range.begin16k;
+            const bool gapTail = range.archived && lastPtsGapEnd16k && range.begin16k == *lastPtsGapEnd16k &&
+                rangeSamples < int64_t(deps.lag.feedChunkMs) * kAsrSamplesPerMs;
+            const bool hole = ptsGap || gapTail;
+            int64_t lagSamples = hole ? 0 : rangeSamples;
+            if (hole) lastPtsGapEnd16k = range.end16k;
+            else lastPtsGapEnd16k.reset();
+            const bool silence = range.archived && hole;
+            const auto line = "[SubDiag:obs] job=" + std::to_string(id) + (silence ? " gap" : " dropped") + " begin16k=" +
                 std::to_string(range.begin16k) + " end16k=" + std::to_string(range.end16k) +
-                " archived=" + (range.archived ? "1" : "0");
+                " archived=" + (range.archived ? "1" : "0") + " archive=" + (archive ? "1" : "0");
             diagnostic::log(line.c_str());
-            droppedAtFed = metrics.fed16k;
-            if (state == State::Live) report(true);
+            if (silence) return;
+            if (range.archived) {
+                ++metrics.lagDropEvents;
+                metrics.lagDroppedSamples16k += uint64_t(lagSamples);
+            }
+            const bool alreadyLagging = lastLagDropMs.has_value();
+            lastLagDropMs = deps.clock->nowMs();
+            if (!alreadyLagging && state == State::Live) report();
         });
     }
 
@@ -189,11 +244,24 @@ struct SubtitleSession::Impl final : IAsrResultSink {
         });
     }
 
-    Status writeSidecar()
+    void writeSidecar(bool incomplete)
     {
         auto path = context.srt;
         path.replace_extension(".subrec.json");
-        return writeFileAtomic(path, "{\"incomplete\":false,\"segments\":" + toJson(doc.segmentsForSidecar()) + "}");
+        const auto status = writeFileAtomic(path, std::string("{\"incomplete\":") + (incomplete ? "true" : "false") +
+            ",\"segments\":" + toJson(doc.segmentsForSidecar()) + "}");
+        if (!status.ok()) qWarning() << "[SubDiag:obs] job=" << id << "sidecar write failed code=" << int(status.code);
+    }
+
+    Status saveSrt(bool incomplete)
+    {
+        const auto status = merger->finalize(context.srt, {});
+        if (!status.ok()) return status;
+        srtSaved = true;
+        writeSidecar(incomplete);
+        std::error_code error;
+        std::filesystem::remove(srtPartPath(context.srt), error);
+        return status;
     }
 
     void done()
@@ -216,9 +284,9 @@ struct SubtitleSession::Impl final : IAsrResultSink {
             offline.join();
             if (cancelled) { stopped = true; return; }
             if (status.ok()) {
-                auto saved = merger->finalizeRefined(context.srt, {}, false);
-                if (saved.ok()) saved = writeSidecar();
+                const auto saved = merger->finalizeRefined(context.srt, {}, false);
                 if (!saved.ok()) { fail(saved); stopped = true; return; }
+                writeSidecar(false);
             } else {
                 qWarning() << "[SubDiag:obs] keeping live SRT, finalizer code=" << int(status.code);
             }
@@ -237,16 +305,12 @@ struct SubtitleSession::Impl final : IAsrResultSink {
         }
         if (state == State::Failed) { stopped = true; return; }
         if (!context.mp4Finalized) {
-            const auto status = merger->flushPart(srtPartPath(context.srt), {});
-            fail(status.ok() ? Status::error(ErrorCode::JobCancelled) : status);
+            fail(Status::error(shuttingDown ? ErrorCode::ShutdownIncomplete : ErrorCode::JobCancelled));
             stopped = true;
             return;
         }
-        auto status = merger->finalize(context.srt, {});
-        if (status.ok()) status = writeSidecar();
+        const auto status = saveSrt(false);
         if (!status.ok()) { fail(status); stopped = true; return; }
-        std::error_code error;
-        std::filesystem::remove(srtPartPath(context.srt), error);
         try {
             if (deps.finalizer && deps.finalizer->accepts(context)) {
                 offline = std::thread([this] { refine(); });
@@ -261,6 +325,7 @@ struct SubtitleSession::Impl final : IAsrResultSink {
     void tick()
     {
         if (!joined && worker->join(std::chrono::milliseconds(0))) {
+            classifyDrops();
             timer.stop();
             post([this] {
                 joined = true;
@@ -275,9 +340,10 @@ struct SubtitleSession::Impl final : IAsrResultSink {
         }
         if (joined && ended) { complete(); return; }
         if (state == State::Failed) return;
+        classifyDrops();
         display();
         flushPart();
-        report();
+        if (++ticksSinceReport >= 3) report();
     }
 };
 
@@ -303,7 +369,11 @@ void SubtitleSession::start(QString mp4, std::shared_ptr<AudioTap> tap, EngineRe
     impl.merger = std::make_unique<SubtitleMerger>(impl.doc, cue, impl.fixer, impl.agreement, *impl.deps.clock);
     impl.merger->setLiveConfig(live);
     auto &deps = impl.deps;
-    if (deps.archive) impl.archiveOpen = deps.archive->begin(impl.context.mp4).ok();
+    if (deps.archive) {
+        const auto status = deps.archive->begin(impl.context.mp4);
+        impl.archiveOpen = status.ok();
+        if (!status.ok()) qWarning() << "[SubDiag:obs] job=" << impl.id << "archive begin failed code=" << int(status.code);
+    }
     request.vad.maxSegmentMs = live.maxSegmentMs;
     LiveAsrWorker::Deps inputs{impl.tap, deps.backend.get(), impl.archiveOpen ? deps.archive.get() : nullptr,
                                deps.timeline.get(), &impl, deps.clock, deps.lag, std::move(request)};
@@ -341,4 +411,23 @@ void SubtitleSession::cancel()
     if (impl.worker) impl.worker->requestStop();
     else impl.stopped = true;
     impl.fail(Status::error(ErrorCode::JobCancelled));
+}
+
+void SubtitleSession::shutdown(bool timedOut)
+{
+    auto &impl = *m_impl;
+    if (impl.stopped || !impl.worker) return;
+    if (!impl.ended) {
+        impl.shuttingDown = true;
+        endRecording(false);
+    }
+    if (!timedOut || impl.state == Impl::State::Failed) return;
+    impl.timer.stop();
+    impl.cancelled = true;
+    impl.worker->requestStop();
+    if (impl.context.mp4Finalized && !impl.srtSaved) {
+        const auto status = impl.saveSrt(true);
+        if (!status.ok()) qWarning() << "[SubDiag:obs] job=" << impl.id << "incomplete SRT write failed code=" << int(status.code);
+    }
+    impl.fail(Status::error(ErrorCode::ShutdownIncomplete));
 }

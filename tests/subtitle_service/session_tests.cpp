@@ -7,10 +7,14 @@
 #include "tests/subtitle_tap/test_support.h"
 
 #include <QFile>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QSettings>
 #include <QTemporaryDir>
 #include <QThread>
 #include <QtTest>
+#include <future>
 
 using namespace subtitle;
 
@@ -41,6 +45,31 @@ struct TestClock final : IClock {
     int64_t nowMs() const override { return now.load(); }
 };
 
+struct HostLaunchSpy {
+    static inline std::atomic<int> starts{0};
+    static inline QtMessageHandler previous = nullptr;
+
+    HostLaunchSpy()
+    {
+        starts = 0;
+        previous = qInstallMessageHandler([](QtMsgType type, const QMessageLogContext &context, const QString &message) {
+            if (message.startsWith("[SubDiag:client] process started")) ++starts;
+            if (previous) previous(type, context, message);
+        });
+    }
+    ~HostLaunchSpy() { qInstallMessageHandler(previous); }
+};
+
+struct FailedArchive final : IAudioArchiveSink {
+    bool enabled() const noexcept override { return true; }
+    Status begin(const std::filesystem::path &) override { return Status::error(ErrorCode::SpoolOpenFailed); }
+    Status append(const float *, size_t, int64_t) override { return Status::error(ErrorCode::NotReady); }
+    void markBoundary(int64_t) noexcept override {}
+    Status finish(bool) override { return Status::error(ErrorCode::NotReady); }
+    std::filesystem::path path() const override { return {}; }
+    Status lastError() const override { return Status::error(ErrorCode::SpoolOpenFailed); }
+};
+
 struct Fixture : QObject {
     QTemporaryDir dir;
     QString video = dir.filePath("record.mp4"), srt = dir.filePath("record.srt"), part = srt + ".part";
@@ -51,6 +80,7 @@ struct Fixture : QObject {
     QString finished;
     QStringList states, lines;
     std::atomic<uint64_t> splices{0};
+    std::atomic<int64_t> fed{0};
     int failure = 0;
 
     void start(SubtitleSessionDeps deps = {}, EngineRequest request = {})
@@ -64,7 +94,11 @@ struct Fixture : QObject {
         connect(session, &SubtitleSession::finished, this, [this](JobId, QString path) { finished = path; });
         connect(session, &SubtitleSession::failed, this, [this](JobId, int code, QString) { failure = code; });
         connect(session, &SubtitleSession::stateChanged, this, [this](JobId, QString state, double) { states << state; });
-        connect(session, &SubtitleSession::stateChanged, session, [this] { splices = session->diagnostics().splices; });
+        connect(session, &SubtitleSession::stateChanged, session, [this] {
+            const auto snapshot = session->diagnostics();
+            splices = snapshot.splices;
+            fed = snapshot.fed16k;
+        });
         connect(session, &SubtitleSession::currentSplitChanged, this, [this](JobId, QString solid, QString draft) {
             lines << solid + "|" + draft;
         });
@@ -103,8 +137,10 @@ struct Factory final : AsrBackendFactory {
 };
 
 struct Finalizer final : IOfflineSubtitleFinalizer {
+    mutable std::promise<FinalizeContext> observed;
     bool accepts(const FinalizeContext &context) const override
     {
+        observed.set_value(context);
         return QThread::currentThread()->objectName() == "subtitle" && context.mp4Finalized &&
             context.total16k == 8000 && !cues(QString::fromStdString(context.srt.u8string())).empty();
     }
@@ -124,6 +160,60 @@ class SessionTests : public QObject {
     Q_OBJECT
     QTemporaryDir dir;
     QSettings settings{dir.filePath("asr.ini"), QSettings::IniFormat};
+
+    enum class Exit { Timeout, Failure, Cancel };
+
+    void checkRecovery(Exit exit)
+    {
+        QTemporaryDir output;
+        Factory factory;
+        auto *backend = factory.next.get();
+        SubtitleService service;
+        service.setBackendFactory(&factory);
+        auto tap = service.beginRecording(output.filePath("recover.mp4").toStdString());
+        QVERIFY(tap);
+        const auto srt = output.filePath("recover.srt");
+        const auto part = srt + ".part";
+        for (int segment = 0; segment < 3; ++segment) {
+            feed(*tap, segment * 500);
+            tap->markSplice();
+        }
+        QTRY_COMPARE(serviceDiagnostics(&service).fed16k, 24000);
+        QTRY_COMPARE(cues(part).size(), size_t(1));
+        if (exit == Exit::Timeout) {
+            backend->hold = true;
+            const int before = backend->accepts;
+            feed(*tap, 1500);
+            QTRY_VERIFY(backend->accepts > before);
+            service.endRecording(true);
+            QCOMPARE(service.state(), "finishing");
+            service.shutdown(50);
+            QTRY_COMPARE(service.lastError(), QStringLiteral("字幕未完成，已保存恢复数据"));
+            QCOMPARE(service.state(), "failed");
+            QCOMPARE(service.degradeLevel(), 4);
+            const auto sidecar = QJsonDocument::fromJson(read(output.filePath("recover.subrec.json"))).object();
+            QVERIFY(sidecar["incomplete"].toBool());
+            QCOMPARE(sidecar["segments"].toArray().size(), 3);
+            QVERIFY(!QFileInfo::exists(part));
+        } else if (exit == Exit::Failure) {
+            backend->acceptStatus = Status::error(ErrorCode::EngineRecognizeFailed);
+            feed(*tap, 1500);
+            QTRY_COMPARE(service.state(), "failed");
+            QVERIFY(service.lastError().contains("306"));
+            service.endRecording(true);
+        } else {
+            service.cancelCurrent();
+            QTRY_COMPARE(service.state(), "idle");
+        }
+        if (exit != Exit::Timeout) QVERIFY(!QFileInfo::exists(srt));
+        const auto saved = cues(exit == Exit::Timeout ? srt : part);
+        QCOMPARE(saved.size(), size_t(3));
+        for (int segment = 0; segment < 3; ++segment) {
+            QCOMPARE(saved[segment].beginMs, segment * 500);
+            QCOMPARE(saved[segment].endMs, (segment + 1) * 500);
+        }
+    }
+
 private slots:
     void init()
     {
@@ -236,27 +326,129 @@ private slots:
         QVERIFY(!service.beginRecording(dir.filePath("retry.mp4").toStdString()));
     }
 
+    void service_obs_engine_preflight()
+    {
+        qputenv("SUBREC_TEST_ASR_EXE", ASR_EXE);
+        qputenv("SUBREC_TEST_ASR_FAKE", "rtf=0.01");
+        settings.setValue("asr/pipeline", "obs");
+        settings.sync();
+        HostLaunchSpy spy;
+        QTemporaryDir layout;
+        const auto folder = layout.filePath("asr");
+        DefaultAsrBackendFactory factory(std::filesystem::u8path(folder.toStdString()));
+        for (bool directory : {false, true}) {
+            if (directory) QVERIFY(QDir().mkdir(folder));
+            SubtitleService service;
+            service.setBackendFactory(&factory);
+            for (int attempt = 0; attempt < 2; ++attempt) {
+                if (attempt) service.reloadSettings();
+                QVERIFY(!service.available());
+                QCOMPARE(service.state(), "unavailable");
+                QVERIFY(!service.beginRecording(layout.filePath("missing.mp4").toStdString()));
+                QVERIFY(service.currentJobVideoPath().isEmpty());
+            }
+        }
+        QVERIFY(QDir(layout.path()).entryList({"*.subtitle.wav"}).isEmpty());
+        QCOMPARE(spy.starts.load(), 0);
+#ifdef Q_OS_WIN
+        QFile engine(folder + "/subrec_asr_engine.dll");
+#elif defined(Q_OS_MACOS)
+        QFile engine(folder + "/libsubrec_asr_engine.dylib");
+#else
+        QFile engine(folder + "/libsubrec_asr_engine.so");
+#endif
+        QVERIFY(engine.open(QIODevice::WriteOnly));
+        engine.close();
+        SubtitleService service;
+        service.setBackendFactory(&factory);
+        QVERIFY(service.available());
+        QCOMPARE(service.state(), "idle");
+        QVERIFY(engine.remove());
+        service.reloadSettings();
+        QVERIFY(!service.available());
+        QCOMPARE(service.state(), "unavailable");
+    }
+
+    void service_pipeline_compatibility_defaults()
+    {
+        HostLaunchSpy spy;
+        {
+            SubtitleService service;
+            QVERIFY(!service.available());
+            QCOMPARE(service.state(), "unavailable");
+            QVERIFY(!service.beginRecording(dir.filePath("no-factory.mp4").toStdString()));
+        }
+        QCOMPARE(spy.starts.load(), 0);
+        qputenv("SUBREC_TEST_ASR_EXE", ASR_EXE);
+        qputenv("SUBREC_TEST_ASR_FAKE", "rtf=0.01");
+        settings.setValue("asr/engineId", "fake");
+        settings.sync();
+        SubtitleService service;
+        QVERIFY(service.available());
+        auto tap = service.beginRecording(dir.filePath("compat.mp4").toStdString());
+        QVERIFY(tap);
+        feed(*tap, 0);
+        QTRY_VERIFY(QFileInfo::exists(dir.filePath("compat.subtitle.wav")));
+        service.endRecording(true);
+        QTRY_COMPARE(service.state(), "done");
+        QVERIFY(spy.starts > 0);
+        settings.setValue("asr/pipeline", "obs");
+        settings.sync();
+        service.reloadSettings();
+        QVERIFY(!service.available());
+        QCOMPARE(service.state(), "unavailable");
+        QVERIFY(!service.beginRecording(dir.filePath("no-fallback.mp4").toStdString()));
+    }
+
+    void service_shutdown_while_finishing() { checkRecovery(Exit::Timeout); }
+    void service_backend_failure_preserves_part() { checkRecovery(Exit::Failure); }
+    void service_cancel_preserves_part() { checkRecovery(Exit::Cancel); }
+
+    void service_shutdown_drains_recording()
+    {
+        Factory factory;
+        SubtitleService service;
+        service.setBackendFactory(&factory);
+        auto tap = service.beginRecording(dir.filePath("active.mp4").toStdString());
+        QVERIFY(tap);
+        feed(*tap, 0);
+        tap->markSplice();
+        feed(*tap, 500);
+        service.shutdown(1500);
+        QTRY_COMPARE(service.lastError(), QStringLiteral("字幕未完成，已保存恢复数据"));
+        QCOMPARE(service.state(), "failed");
+        QCOMPARE(tap->backlogSamples(), 0);
+        QCOMPARE(serviceDiagnostics(&service).fed16k, 16000);
+        const auto saved = cues(dir.filePath("active.srt.part"));
+        QCOMPARE(saved.size(), size_t(2));
+        QCOMPARE(saved.back().endMs, 1000);
+        QVERIFY(!QFileInfo::exists(dir.filePath("active.srt")));
+    }
+
     void session_dropped_ranges_logged()
     {
-        settings.setValue("asr/maxLagMs", 100);
-        settings.setValue("asr/keepMs", 50);
+        settings.setValue("asr/maxLagMs", 0);
+        settings.setValue("asr/keepMs", -10);
         settings.sync();
         Factory factory;
         auto *backend = factory.next.get();
         backend->hold = true;
+        QTest::ignoreMessage(QtWarningMsg, "[SubDiag:obs] clamped maxLagMs= 1000 keepMs= 200");
         SubtitleService service;
         service.setBackendFactory(&factory);
         auto tap = service.beginRecording(dir.filePath("lag.mp4").toStdString());
         QVERIFY(tap);
-        QTest::ignoreMessage(QtInfoMsg, "[SubDiag:obs] job=1 dropped begin16k=0 end16k=14400 archived=1");
-        feed(*tap, 1000);
+        QTest::ignoreMessage(QtInfoMsg, "[SubDiag:obs] job=1 dropped begin16k=0 end16k=20790 archived=1 archive=0");
+        feed(*tap, 0, 1500);
         QTRY_COMPARE(service.state(), "lagging");
         QCOMPARE(service.degradeLevel(), 0);
         QCOMPARE(service.degradeReason(), QStringLiteral("识别跟不上，已跳过部分音频"));
         service.restoreLive();
-        QTRY_VERIFY(serviceDiagnostics(&service).lagDropEvents >= 2);
+        QCOMPARE(serviceDiagnostics(&service).lagDropEvents, uint64_t(1));
+        QCOMPARE(serviceDiagnostics(&service).lagDroppedSamples16k, uint64_t(20790));
         QCOMPARE(service.state(), "lagging");
         backend->hold = false;
+        QCOMPARE(service.state(), "lagging");
         QTRY_COMPARE(service.state(), "live");
         QVERIFY(service.degradeReason().isEmpty());
         QVERIFY(service.refineState().isEmpty());
@@ -268,6 +460,102 @@ private slots:
         QCOMPARE(snapshot.splices, uint64_t(0));
         QCOMPARE(snapshot.tapEmergencyDrops, uint64_t(0));
         QCOMPARE(service.degradeLevel(), 0);
+    }
+
+    void session_pts_gap_is_not_lag()
+    {
+        settings.setValue("asr/maxLagMs", 10000);
+        settings.setValue("asr/keepMs", 9999);
+        settings.sync();
+        Factory factory;
+        SubtitleService service;
+        service.setBackendFactory(&factory);
+        QStringList states;
+        connect(&service, &SubtitleService::changed, this, [&] { states << service.state(); });
+        auto tap = service.beginRecording(dir.filePath("gap.mp4").toStdString());
+        QVERIFY(tap);
+        feed(*tap, 12000, 1);
+        QTRY_VERIFY(serviceDiagnostics(&service).fed16k >= 159000);
+        QVERIFY(service.degradeReason().isEmpty());
+        service.endRecording(true);
+        QTRY_COMPARE(service.state(), "done");
+        QVERIFY(!states.contains("lagging"));
+        const auto snapshot = serviceDiagnostics(&service);
+        QVERIFY(snapshot.received16k >= 191000);
+        QCOMPARE(snapshot.lagDropEvents, uint64_t(0));
+        QCOMPARE(snapshot.lagDroppedSamples16k, uint64_t(0));
+        QCOMPARE(snapshot.splices, uint64_t(0));
+    }
+
+    void session_drop_boundary_and_finalize_context()
+    {
+        Fixture fixture;
+        SubtitleSessionDeps deps;
+        deps.lag.maxLagMs = 1000;
+        deps.lag.keepMs = 900;
+        auto finalizer = std::make_unique<Finalizer>();
+        auto observed = finalizer->observed.get_future();
+        deps.finalizer = std::move(finalizer);
+        fixture.start(std::move(deps));
+        feed(*fixture.tap, 0);
+        QTRY_COMPARE(fixture.fed.load(), 7990);
+        feed(*fixture.tap, 500, 1100);
+        QTRY_COMPARE(fixture.fed.load(), 22390);
+        QVERIFY(fixture.states.contains("lagging"));
+        fixture.clock.now = 2999;
+        fixture.tap->markSplice();
+        QTRY_COMPARE(fixture.splices.load(), uint64_t(1));
+        QCOMPARE(fixture.states.last(), "lagging");
+        fixture.clock.now = 3000;
+        QTRY_COMPARE(fixture.states.last(), "live");
+        feed(*fixture.tap, 1600);
+        fixture.end();
+        QTRY_COMPARE(fixture.finished, fixture.srt);
+        QVERIFY(observed.wait_for(std::chrono::seconds(0)) == std::future_status::ready);
+        const auto context = observed.get();
+        QVERIFY(context.mp4Finalized);
+        QCOMPARE(context.total16k, 33600);
+        QCOMPARE(context.boundaries16k, std::vector<int64_t>{25600});
+        QCOMPARE(context.dropped.size(), size_t(1));
+        const auto &drop = context.dropped.front();
+        QVERIFY(drop.archived);
+        QCOMPARE(drop.begin16k, 7990);
+        QCOMPARE(drop.end16k, 11190);
+        const auto result = cues(fixture.srt);
+        QCOMPARE(result.size(), size_t(3));
+        QCOMPARE(result[0].endMs, asrSamplesToMs(drop.begin16k));
+        QCOMPARE(result[1].beginMs, asrSamplesToMs(drop.end16k));
+        QCOMPARE(result[1].endMs, 1600);
+        QCOMPARE(result[2].beginMs, 1600);
+    }
+
+    void session_auxiliary_write_failures()
+    {
+        Fixture fixture;
+        QVERIFY(QDir().mkdir(fixture.dir.filePath("record.subrec.json.tmp")));
+        SubtitleSessionDeps deps;
+        deps.archive = std::make_unique<FailedArchive>();
+        QTest::ignoreMessage(QtWarningMsg, "[SubDiag:obs] job= 1 archive begin failed code= 220");
+        QTest::ignoreMessage(QtWarningMsg, "[SubDiag:obs] job= 1 sidecar write failed code= 502");
+        fixture.start(std::move(deps));
+        feed(*fixture.tap, 0);
+        fixture.end();
+        QTRY_COMPARE(fixture.finished, fixture.srt);
+        QCOMPARE(fixture.failure, 0);
+        QCOMPARE(cues(fixture.srt).size(), size_t(1));
+        QVERIFY(!QFileInfo::exists(fixture.part));
+    }
+
+    void session_progress_throttled()
+    {
+        Fixture fixture;
+        fixture.start();
+        QTRY_VERIFY(!fixture.states.empty());
+        fixture.states.clear();
+        QTest::qWait(1100);
+        QVERIFY(fixture.states.size() >= 2 && fixture.states.size() <= 5);
+        fixture.end();
+        QTRY_COMPARE(fixture.finished, fixture.srt);
     }
 
     void service_pipeline_switch_obs_legacy()

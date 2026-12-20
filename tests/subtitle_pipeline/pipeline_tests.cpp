@@ -203,7 +203,7 @@ struct LivePipeline {
     }
 };
 
-struct SpeechOnsetBackend final : IAsrBackend {
+struct SpeechOnsetBackend : IAsrBackend {
     FakeAsrBackend fake;
     Status open(const EngineRequest &request, AsrBackendInfo *info) override { return fake.open(request, info); }
     Status accept(const float *pcm, size_t count, int64_t first) override { return fake.accept(pcm, count, first); }
@@ -223,6 +223,32 @@ struct SpeechOnsetBackend final : IAsrBackend {
             if (result.begin16k < result.end16k) out.push_back(std::move(result));
         }
         return status;
+    }
+};
+
+struct ThroughputBackend final : SpeechOnsetBackend {
+    explicit ThroughputBackend(bool slow) : slow(slow) {}
+    const bool slow;
+    std::atomic<uint64_t> passes{0};
+    std::atomic<double> energy{0};
+
+    Status accept(const float *pcm, size_t count, int64_t first) override
+    {
+        if (slow) {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(60 * count);
+            double filtered = 0, power = 0;
+            uint64_t iterations = 0;
+            do {
+                for (size_t sample = 0; sample < count; ++sample) {
+                    filtered += 0.25 * (pcm[sample] - filtered);
+                    power += filtered * filtered;
+                }
+                ++iterations;
+            } while (!fake.cancelled && std::chrono::steady_clock::now() < deadline);
+            energy = power;
+            passes += iterations;
+        }
+        return fake.accept(pcm, count, first);
     }
 };
 
@@ -403,32 +429,53 @@ private slots:
     }
     void obs_encoder_throughput_unaffected_by_slow_backend()
     {
-        constexpr int blocks = 60000;
+        constexpr int blocks = 120, burst = 3;
         std::vector<double> baseline, delayed;
         for (bool slow : {false, true, true, false, false, true}) {
-            auto backend = std::make_unique<FakeAsrBackend>();
+            auto backend = std::make_unique<ThroughputBackend>(slow);
             auto *probe = backend.get();
-            if (slow) backend->delay = 500ms;
             ObsPipeline pipeline(std::move(backend));
             auto &audio = *pipeline.audio;
-            audio.feed(256, false);
-            QVERIFY(until([&] { return audio.tap->stats().pushed == 256 && probe->accepts > 0; }, 3000));
+            audio.feed(6, true);
+            QVERIFY(until([&] { return audio.tap->stats().pushed == 6 && probe->fake.accepts > 0; }, 3000));
             const auto before = audio.tap->stats();
+            const int initialAccepts = probe->fake.accepts;
+            const auto initialPasses = probe->passes.load();
             QElapsedTimer elapsed;
             elapsed.start();
-            audio.feedAsync(blocks);
+            audio.feeder = std::thread([&audio] {
+                const auto start = std::chrono::steady_clock::now();
+                for (int offset = 0; offset < blocks; offset += burst) {
+                    std::this_thread::sleep_until(start + (offset / burst) * 50ms);
+                    audio.feed(burst, true);
+                }
+                audio.frames.sendFinish();
+                audio.feedDone = true;
+            });
             QVERIFY(until([&] { return audio.feedDone && audio.worker.waitFor(0ms); }, 24000));
             const double seconds = elapsed.nsecsElapsed() / 1e9;
             audio.feeder.join();
             const auto stats = audio.tap->stats();
-            QCOMPARE(stats.pushed - before.pushed + stats.droppedBlocks - before.droppedBlocks, uint64_t(blocks));
+            QCOMPARE(stats.pushed - before.pushed, uint64_t(blocks));
+            QCOMPARE(stats.droppedBlocks, uint64_t(0));
+            QCOMPARE(stats.dropOldestEvents, uint64_t(0));
             QCOMPARE(stats.formatRejects, uint64_t(0));
             QVERIFY(!audio.badPacket);
             QVERIFY(audio.muxer.writtenPackets() >= uint64_t(blocks));
             QVERIFY(pipeline.service->lastError().isEmpty());
+            const auto snapshot = serviceDiagnostics(pipeline.service.get());
+            const int accepts = probe->fake.accepts - initialAccepts;
+            QVERIFY(accepts >= 8);
+            QVERIFY(snapshot.fed16k >= 16000);
+            QCOMPARE(snapshot.lagDropEvents, uint64_t(0));
+            if (slow) {
+                QVERIFY(probe->passes.load() - initialPasses > uint64_t(accepts));
+                QVERIFY(probe->energy > 0);
+                QVERIFY(snapshot.rtfEwma >= 0.8);
+            }
             (slow ? delayed : baseline).push_back(blocks / seconds);
             qInfo() << "[SubtitlePipeline:obs] slow=" << slow << "blocks/s=" << blocks / seconds
-                    << "accepts=" << probe->accepts.load() << "tapDrops=" << stats.droppedBlocks;
+                    << "accepts=" << accepts << "rtf=" << snapshot.rtfEwma << "tapDrops=" << stats.droppedBlocks;
             pipeline.service->cancelCurrent();
         }
         std::sort(baseline.begin(), baseline.end());

@@ -96,7 +96,7 @@ O15 §6.5 第 2 步建议的「提供方 / 使用方逐项签字」未见记录�
 | A10 | `subtitle/tap/audio_tap.h` | `backlogSamples()`、`dropOldest()`、`Stats` 两字段（§14） | 只追加消费者 API | 计数 0 | `AudioTap` → `LiveAsrWorker` | P1 |
 | A11 | `subtitle/runtime/asr_backend.h`、`asr_engine_library.h` | `IAsrBackend`、结果、工厂、加载器与四个扩展点对照（§15） | 执行与隔离由工厂选择 | `InProcessDllBackend` | runtime → worker / session | P1–P3 |
 | A12 | `tools/asr_host/capi/subrec_asr_capi.h` | C ABI、结构布局、状态码与导出符号（§16） | 谁分配谁释放，异常不出 DLL | ABI 版本 `1u` | DLL → `InProcessDllBackend` | P2、P4 |
-| A13 | `subtitle/runtime/`、`subtitle/service/subtitle_session.h` | `LiveAsrWorker`、落盘、终稿、时间轴、`SubtitleSession`（§17） | 先归档再丢旧，硬边界不跨句 | 不落盘、不补跑、启用暂停映射 | worker → session → service | P1、P3 |
+| A13 | `subtitle/runtime/`、`subtitle/service/subtitle_session.h` | `LiveAsrWorker`、落盘、终稿、时间轴、`SubtitleSession`（含 `diagnostics()`、`isStopped()`、`shutdown(bool timedOut)`，§17） | 先归档再丢旧，硬边界不跨句 | 不落盘、不补跑、启用暂停映射 | worker → session → service | P1、P3 |
 
 ## 2. 兼容性约定与验证
 
@@ -903,6 +903,9 @@ class SubtitleSession : public QObject {
 public:
     SubtitleSession(subtitle::JobId id, SubtitleSessionDeps deps, QObject *parent = nullptr);
     ~SubtitleSession() override;
+    subtitle::ServiceDiagnostics diagnostics() const;
+    bool isStopped() const;
+    void shutdown(bool timedOut);
 
 public slots:
     void start(QString mp4, std::shared_ptr<subtitle::AudioTap> tap, subtitle::EngineRequest request,
@@ -927,21 +930,37 @@ signals:
 
 ### 17.5 P3 接入与兼容（2026-12-19）
 
-- `SubtitleService::setBackendFactory(subtitle::AsrBackendFactory *factory)` 借用工厂，不接管所有权。工厂须活到服务析构完成；
-  `create` 在 `"subtitle"` 线程执行，`open` 在 worker 线程执行。主程序注入指向 `{app}/asr` 的 `DefaultAsrBackendFactory`。
-  没有工厂的 OBS 服务不可用；加载 DLL / 模型失败为 `unavailable`、`available=false`、级别 4，不自动回退旧宿主。
+- `SubtitleService::setBackendFactory(subtitle::AsrBackendFactory *factory)` 借用工厂，不接管所有权。工厂须活到服务析构完成。
+  主程序仅在 `{app}/asr` 中存在平台引擎文件（`subrec_asr_engine.dll`、`libsubrec_asr_engine.so` 或 `libsubrec_asr_engine.dylib`）时注入默认工厂。
+  OBS `reloadSettings()` 对默认工厂按其实际目录重新预检；默认工厂 `create(InProcess)` 成功的 `Status::message` 提供 UTF-8 库路径，
+  预检只构造轻量对象并检查普通文件，不调用 `open`，不加载或缓存 DLL。自定义工厂不参与预检。录制用的 `create` 在 `"subtitle"` 线程执行，`open` 在 worker 线程执行。
+  未注入工厂或缺文件时 `available=false`、服务状态为 `unavailable`，`beginRecording()` 返回空，不创建 WAV、不启动旧宿主。关闭字幕时 UI 仍优先显示 `off`。
+  录制时 DLL / 模型加载失败为 `unavailable`、`available=false`、级别 4，不自动回退旧宿主。
 - `asr/mode=off` 不创建任务。显式 `asr/pipeline=legacy` 走 `IngestWorker` + `SubtitleJobRunner`，`obs` 走 `SubtitleSession`，默认 `obs`。
   唯一兼容例外：未写 `asr/pipeline`、没有注入后端工厂且通过既有测试门控指定了 `SUBREC_TEST_ASR_EXE` 或 `SUBREC_TEST_ASR_FAKE`，
   视为仅注入旧宿主，走 legacy。每次 `beginRecording` 固定本次路由，重载设置不切换在途任务的 tap 消费者。
 - OBS 的 `asr/executor=inproc|child` 默认 `inproc`（`child` 仍为预留）。`asr/maxLagMs`、`asr/keepMs` 覆盖 `LagPolicy` 初值，
-  保证 `0 <= keepMs <= maxLagMs`。仅 `live` 中文录制按 `asr/streamModelId` 请求草稿；`after` 不显示实时行、不启用草稿，
-  OBS 仍由 worker 消费音频，收尾时定稿。流式结果仅进 `onStream`，`subtitle::AsrResult` 追加注册为 Qt 元类型。
-- 第一个 final 立即写 `.srt.part`，后续变更按 `LiveConfig::partFlushIntervalMs` 合并重写。正常 EOF 与 MP4 成功收尾缺一不可；
-  成功写出 `.srt` 和带 `incomplete=false` 的 `.subrec.json` 后清除 `.part`。录制失败只保留 `.part`，主动取消停止识别。
-- `SubtitleSession::diagnostics()` 与 `isStopped()` 只在会话线程读取。GUI 经 `serviceDiagnostics()` 获取按任务隔离的值快照，
+  服务保证 `maxLagMs >= 1000` 且 `feedChunkMs <= keepMs < maxLagMs`，连续读到非法设置只告警一次。OBS 固定使用 `CueConfig{}`，不可配置。
+  仅 `live` 中文录制按 `asr/streamModelId` 请求草稿；`after` 不显示实时行、不启用草稿，OBS 仍由 worker 消费音频，收尾时定稿。
+  流式结果仅进 `onStream`，`subtitle::AsrResult` 追加注册为 Qt 元类型。
+- 第一个 final 立即写 `.srt.part`，后续变更按 `LiveConfig::partFlushIntervalMs` 合并重写。正常定稿需要 EOF 与 MP4 成功收尾：
+  原子写 `.srt`，尝试写 `incomplete=false` 的 `.subrec.json`，然后删除 `.part`。`.srt` 是主产物，sidecar 失败只记日志，不把成功定稿改成失败。
+  `archive->begin()` 失败也只记日志，识别继续。
+- 录制失败 `endRecording(false)`、主动 `cancel()` 和识别失败都在报告终态前无节流地重写 `.srt.part`，保存已接收的 final，不生成 `.srt`。
+  恢复写失败只记日志，不覆盖原错误；主动取消仍报 `JobCancelled(600)`。已写出实时稿后取消离线补跑不破坏该稿。
+- `SubtitleSession::shutdown(bool timedOut)` 仅供会话线程内部协作。`shutdown(false)` 先对在录会话 `tap->finish()` 排空，
+  未正常收尾的 MP4 只强制写 `.part`；已停录的会话在预算内仍可正常定稿。到期后 `shutdown(true)` 停止未完成的识别，
+  已 `ended && mp4Finalized` 的会话用当前文档直接 `finalize(.srt)`，尝试写 `incomplete=true` 的 sidecar 并清除 `.part`，不启动补跑；
+  未收尾或定稿失败则强制写 `.part`。关停导致的不完整输出报 `ShutdownIncomplete(602)`，提示「字幕未完成，已保存恢复数据」，不静默回到 `idle`。
+  `timeoutMs` 是排空和正常定稿的等待预算，不保证进程在该时限内退出。析构等待 worker 归还借用的依赖；3 秒 join 超时记日志，仍须等待后端当前调用返回。
+- `SubtitleSession::diagnostics()` 与 `isStopped()` 只在会话线程读取。显示与 `.part` 检查保持 100 ms 节拍，常规进度每约 300 ms 推送，状态切换立即推送。
+  GUI 经 `serviceDiagnostics()` 获取按任务隔离的值快照，
   OBS 字段为 `received16k`、`fed16k`、`backlogSamples48k`、`splices`、`lagSec`、`rtfEwma`、`lagDropEvents`、
-  `lagDroppedSamples16k`、`tapEmergencyDrops`。每次丢旧另以 `[SubDiag:obs]` 记录 `job`、`begin16k`、`end16k`、`archived`；
-  全部区间交给 `FinalizeContext::dropped`，不计入真实暂停次数。
+  `lagDroppedSamples16k`、`tapEmergencyDrops`。`[SubDiag:obs]` 的 `dropped` / `gap` 行含 `job`、`begin16k`、`end16k`、`archived`（丢弃位置在归档之后）
+  和 `archive`（实际启用归档）。所有跳过区间都进 `FinalizeContext::dropped`，硬边界不跨 cue；`boundaries16k` 与 `splices` 只记真实暂停 / 恢复。
+- §17.1 的 worker 原始计数包含超长 PTS 空洞。会话按回调顺序区分：队列丢旧在发布统计前立即封口，空洞边界延迟到送样位置，
+  可能先收到下一段丢旧。跳过空洞和裁掉其补零尾部不计入服务的积压事件与样本数，不触发 `lagging`。真实队列丢旧或 tap 应急丢旧时，
+  录制状态立即提示 `lagging`；距最后一次丢旧至少 3 秒且 `lagSec < keepMs / 1000` 后恢复 `live`。停录、失败和完成优先于该提示。
 
 ---
 

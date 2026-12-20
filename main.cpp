@@ -75,6 +75,9 @@ Q_IMPORT_QML_PLUGIN(SubRec_UiPlugin)
 #include "subtitle/models/model_manager.h"
 #include "capture/autotest_subtitle.h"
 #include <QSettings>
+namespace subtitle::detail {
+bool defaultAsrEnginePresent(DefaultAsrBackendFactory &factory);
+}
 static QPointer<SubtitleService> g_subtitleService;
 #endif
 
@@ -1138,7 +1141,8 @@ int main(int argc, char *argv[])
   subtitle::DefaultAsrBackendFactory subtitleBackends(
       std::filesystem::u8path(QCoreApplication::applicationDirPath().toStdString()) / "asr");
   SubtitleService subtitleService;
-  subtitleService.setBackendFactory(&subtitleBackends);
+  if (subtitle::detail::defaultAsrEnginePresent(subtitleBackends))
+    subtitleService.setBackendFactory(&subtitleBackends);
   ModelManager subtitleModels;
   subtitleService.setEngineRequestProvider([&subtitleModels](const QString &id) {
     return subtitleModels.engineRequestFor(id);

@@ -19,11 +19,21 @@ std::unique_ptr<IAsrBackend> DefaultAsrBackendFactory::create(AsrExecutor execut
         const auto dll = m_engineDir / "libsubrec_asr_engine.so";
 #endif
         auto backend = std::make_unique<InProcessDllBackend>(dll);
-        if (err) *err = Status::success();
+        if (err) *err = {ErrorCode::Ok, dll.u8string()};
         return backend;
     }
     if (err) *err = Status::error(ErrorCode::NotSupported);
     return nullptr;
+}
+
+namespace detail {
+bool defaultAsrEnginePresent(DefaultAsrBackendFactory &factory)
+{
+    Status resolved;
+    if (!factory.create(AsrExecutor::InProcess, &resolved) || !resolved.ok()) return false;
+    std::error_code error;
+    return std::filesystem::is_regular_file(std::filesystem::u8path(resolved.message), error);
+}
 }
 
 } // namespace subtitle
