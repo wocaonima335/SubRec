@@ -1241,13 +1241,7 @@ def _estimate_reference_offset(
     """Estimate the reference-to-output clock offset from ordered text matches."""
 
     prefix = [cue for cue in output_cues if cue["begin_ms"] < first_pause_ms]
-    all_output = list(output_cues)
-    candidate_outputs: list[list[Mapping[str, Any]]] = []
-    if prefix:
-        candidate_outputs.append(prefix)
-    if all_output and all_output != prefix:
-        candidate_outputs.append(all_output)
-    if not candidate_outputs:
+    if not output_cues:
         if details is not None:
             details["offsetSamples"] = 0
         return None
@@ -1282,40 +1276,95 @@ def _estimate_reference_offset(
                 )
         return offsets
 
-    exact_candidates = [exact_offsets(candidate) for candidate in candidate_outputs]
-    offsets = max(exact_candidates, key=len, default=[])
-    if len(offsets) < 3:
-        fuzzy_candidates: list[list[float]] = []
-        for candidate in candidate_outputs:
-            matches, _, _ = _align_cues(reference_cues, candidate)
-            fuzzy_offsets: list[float] = []
-            for match in matches:
-                reference_index = int(match["referenceIndex"])
-                reference_count = int(match["referenceCount"])
-                output_index = int(match["outputIndex"])
-                output_count = int(match["outputCount"])
-                if not any(
-                    _normalise_text(str(reference_cues[index].get("text", "")))
-                    for index in range(reference_index, reference_index + reference_count)
-                ) or not any(
-                    _normalise_text(str(candidate[index].get("text", "")))
-                    for index in range(output_index, output_index + output_count)
-                ):
-                    continue
-                fuzzy_offsets.append(
-                    float(match["referenceStartMs"])
-                    - _continuous_output_ms(float(match["outputStartMs"]), pause_intervals)
+    def fuzzy_offsets(candidate: Sequence[Mapping[str, Any]]) -> list[float]:
+        matches, _, _ = _align_cues(reference_cues, candidate)
+        offsets: list[float] = []
+        for match in matches:
+            reference_index = int(match["referenceIndex"])
+            reference_count = int(match["referenceCount"])
+            output_index = int(match["outputIndex"])
+            output_count = int(match["outputCount"])
+            if not any(
+                _normalise_text(str(reference_cues[index].get("text", "")))
+                for index in range(reference_index, reference_index + reference_count)
+            ) or not any(
+                _normalise_text(str(candidate[index].get("text", "")))
+                for index in range(output_index, output_index + output_count)
+            ):
+                continue
+            offsets.append(
+                float(match["referenceStartMs"])
+                - _continuous_output_ms(float(match["outputStartMs"]), pause_intervals)
+            )
+        return offsets
+
+    def candidate_offsets(candidate: Sequence[Mapping[str, Any]]) -> list[float]:
+        offsets = exact_offsets(candidate)
+        if len(offsets) < 3:
+            fuzzy = fuzzy_offsets(candidate)
+            if len(fuzzy) > len(offsets):
+                offsets = fuzzy
+        return offsets
+
+    best_offsets: list[float] = []
+    best_source: str | None = None
+
+    def try_candidate(candidate: Sequence[Mapping[str, Any]], source: str) -> float | None:
+        nonlocal best_offsets, best_source
+        offsets = candidate_offsets(candidate)
+        if len(offsets) > len(best_offsets):
+            best_offsets = offsets
+            best_source = source
+        if len(offsets) < 3:
+            return None
+        if details is not None:
+            details["offsetSamples"] = len(offsets)
+            details["offsetSource"] = source
+        if source.startswith("segment-"):
+            segment_index = source.removeprefix("segment-")
+            if details is not None:
+                details["offsetSourceNote"] = (
+                    f"offset may include pause-related errors from the first {segment_index} pauses"
                 )
-            fuzzy_candidates.append(fuzzy_offsets)
-        fuzzy_offsets = max(fuzzy_candidates, key=len, default=[])
-        if len(fuzzy_offsets) > len(offsets):
-            offsets = fuzzy_offsets
+        return _percentile(offsets, 50)
+
+    estimated = try_candidate(prefix, "prefix")
+    if estimated is not None:
+        return estimated
+
+    accumulated_pause_duration = 0.0
+    pause_media_starts: list[float] = []
+    for continuous_start, pause_duration in pause_intervals:
+        pause_media_starts.append(continuous_start - accumulated_pause_duration)
+        accumulated_pause_duration += pause_duration
+    for index, segment_start in enumerate(pause_media_starts):
+        segment_end = pause_media_starts[index + 1] if index + 1 < len(pause_media_starts) else math.inf
+        segment = [
+            cue
+            for cue in output_cues
+            if segment_start <= cue["begin_ms"] < segment_end
+        ]
+        estimated = try_candidate(segment, f"segment-{index + 1}")
+        if estimated is not None:
+            return estimated
+
+    if prefix and pause_media_starts:
+        first_segment = [
+            cue
+            for cue in output_cues
+            if pause_media_starts[0] <= cue["begin_ms"] < (
+                pause_media_starts[1] if len(pause_media_starts) > 1 else math.inf
+            )
+        ]
+        estimated = try_candidate(prefix + first_segment, "segment-1")
+        if estimated is not None:
+            return estimated
 
     if details is not None:
-        details["offsetSamples"] = len(offsets)
-    if len(offsets) < 3:
-        return None
-    return _percentile(offsets, 50)
+        details["offsetSamples"] = len(best_offsets)
+        if best_source is not None and len(best_offsets) >= 3:
+            details["offsetSource"] = best_source
+    return None
 
 
 def _reference_cues_for_run(
@@ -1917,16 +1966,13 @@ def _evaluate_m9(runs: Sequence[RunSpec]) -> dict[str, Any]:
         )
         crossing_status = "insufficient_data" if crossing_count is None else ("pass" if crossing_count == 0 else "fail")
         latency_status = "insufficient_data" if not latency else ("pass" if max(latency) <= 1000 else "fail")
-        if mapping_reason:
-            run_status = "insufficient_data"
-        else:
-            run_status = (
-                "fail"
-                if "fail" in {timing_status, crossing_status, latency_status}
-                else "insufficient_data"
-                if "insufficient_data" in {timing_status, crossing_status, latency_status}
-                else "pass"
-            )
+        run_status = (
+            "fail"
+            if "fail" in {timing_status, crossing_status, latency_status}
+            else "insufficient_data"
+            if "insufficient_data" in {timing_status, crossing_status, latency_status}
+            else "pass"
+        )
         value = {
             "maxCueStartErrorMs": max(errors) if errors else None,
             "cueCrossings": crossing_count,
@@ -2173,20 +2219,8 @@ def _evaluate_activation(runs: Sequence[RunSpec], metrics: Mapping[str, Mapping[
         refine_evidence.append("depends on WavArchiveSink")
     refine_status = "yes" if refine_evidence else ("insufficient_data" if refine_insufficient else "no")
 
-    mapping_incomplete = any(
-        case.get("reason") in {"cannot estimate reference offset", "pause mapping evidence incomplete"}
-        or (
-            isinstance(case.get("value"), Mapping)
-            and isinstance(case["value"].get("referenceMapping"), Mapping)
-            and case["value"]["referenceMapping"].get("reason")
-            in {"cannot estimate reference offset", "pause mapping evidence incomplete"}
-        )
-        for case in m9.get("details", {}).get("cases", [])
-    )
     timeline_status = (
-        "insufficient_data"
-        if mapping_incomplete
-        else "yes"
+        "yes"
         if _bool_trigger(m9)
         else "insufficient_data"
         if m9.get("status") == "insufficient_data"

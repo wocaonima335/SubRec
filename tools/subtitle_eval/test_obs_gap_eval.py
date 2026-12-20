@@ -832,6 +832,164 @@ class ObsGapEvalTests(unittest.TestCase):
                 self.assertGreaterEqual(mapping["offsetSamples"], 3)
                 self.assertNotEqual(result["activation"]["ITimelineMapper extension"]["status"], "yes")
 
+    def test_t7_pause_residuals_are_not_absorbed_into_reference_offset(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            pauses = []
+            reference_cues: list[tuple[int, int, str]] = []
+            output_cues: list[tuple[int, int, str]] = []
+            accumulated_wall = 0
+            for index in range(10):
+                pause_start = 5_000 + index * 7_000
+                wall_duration = 500
+                pauses.append(
+                    {
+                        "startMs": pause_start,
+                        "endMs": pause_start,
+                        "startWallMs": 10_000 + accumulated_wall,
+                        "endWallMs": 10_000 + accumulated_wall + wall_duration,
+                        "wallDurationMs": wall_duration,
+                    }
+                )
+                if index == 0:
+                    for prefix_index, prefix_begin in enumerate((500, 1_500, 2_500)):
+                        text = f"prefix {prefix_index}"
+                        reference_cues.append((prefix_begin, prefix_begin + 300, text))
+                        output_cues.append((prefix_begin, prefix_begin + 300, text))
+
+                before_media = pause_start - 1_000
+                before_residual = index * 5
+                before_reference = before_media + accumulated_wall
+                text = f"before {index}"
+                reference_cues.append((before_reference, before_reference + 300, text))
+                output_cues.append((before_media + before_residual, before_media + before_residual + 300, text))
+
+                after_media = pause_start + 2_000
+                after_reference = after_media + accumulated_wall + wall_duration
+                text = f"after {index}"
+                reference_cues.append((after_reference, after_reference + 300, text))
+                output_residual = (index + 1) * 5
+                output_cues.append((after_media + output_residual, after_media + output_residual + 300, text))
+                accumulated_wall += wall_duration
+
+            _write_run(
+                root,
+                "T7",
+                "G1",
+                log=_normal_log(),
+                srt=_srt_cues(output_cues),
+                reference=_srt_cues(reference_cues),
+                durationSec=1200,
+                pauseIntervalsMs=pauses,
+                plannedPauseMsList=[500] * 10,
+                cueCrossesPause=0,
+                pauseFinalLatenciesMs=[100],
+                driftMs=[0],
+            )
+            result = evaluate_matrix(load_run_specs(_args(root)))
+            case = result["metrics"]["M9"]["details"]["cases"][0]
+            mapping = case["value"]["referenceMapping"]
+            self.assertEqual(mapping["offsetSource"], "prefix")
+            self.assertAlmostEqual(mapping["estimatedOffsetMs"], 0.0, delta=1)
+            self.assertGreaterEqual(mapping["offsetSamples"], 3)
+            self.assertEqual(case["value"]["cueTiming"]["status"], "fail")
+            self.assertAlmostEqual(case["value"]["maxCueStartErrorMs"], 50.0, delta=1)
+            self.assertEqual(result["metrics"]["M9"]["status"], "fail")
+            self.assertEqual(result["activation"]["ITimelineMapper extension"]["status"], "yes")
+
+    def test_m9_mapping_incomplete_does_not_mask_pause_crossing_fail(self) -> None:
+        pauses = [
+            {
+                "startMs": 5_000,
+                "endMs": 6_000,
+                "startWallMs": 10_000,
+                "endWallMs": 11_000,
+                "wallDurationMs": 1_000,
+            },
+            {
+                "startMs": 10_000,
+                "endMs": 11_000,
+                "startWallMs": 11_000,
+                "endWallMs": 12_000,
+                "wallDurationMs": 1_000,
+            },
+            {
+                "startMs": 15_000,
+                "endMs": 16_000,
+                "startWallMs": 12_000,
+                "endWallMs": 13_000,
+                "wallDurationMs": 1_000,
+            },
+        ]
+        crossing_srt = _srt_cues(
+            [
+                (4_500, 5_500, "cross 1"),
+                (9_500, 10_500, "cross 2"),
+                (14_500, 15_500, "cross 3"),
+            ]
+        )
+        one_cue = "1\n00:00:00,000 --> 00:00:01,000\nonly cue\n"
+
+        with self.subTest("cross-round"), tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            _write_run(
+                root,
+                "T7",
+                "G1",
+                run_number=1,
+                log=_normal_log(),
+                srt=crossing_srt,
+                durationSec=1200,
+                pauseIntervalsMs=pauses,
+                plannedPauseMsList=[1_000] * 3,
+                pauseFinalLatenciesMs=[100],
+            )
+            _write_run(
+                root,
+                "T7",
+                "G1",
+                run_number=2,
+                log=_normal_log(),
+                srt=one_cue,
+                reference=one_cue,
+                durationSec=1200,
+                cueCrossesPause=0,
+                pauseFinalLatenciesMs=[100],
+            )
+            result = evaluate_matrix(load_run_specs(_args(root)))
+            cases = result["metrics"]["M9"]["details"]["cases"]
+            crossing_case = next(case for case in cases if case.get("details", {}).get("run", "").endswith("run01"))
+            incomplete_case = next(case for case in cases if case.get("details", {}).get("run", "").endswith("run02"))
+            self.assertEqual(crossing_case["status"], "fail")
+            self.assertEqual(crossing_case["value"]["pauseCrossing"]["status"], "fail")
+            self.assertEqual(incomplete_case["status"], "insufficient_data")
+            self.assertEqual(incomplete_case["reason"], "cannot estimate reference offset")
+            self.assertEqual(result["metrics"]["M9"]["status"], "fail")
+            self.assertEqual(result["activation"]["ITimelineMapper extension"]["status"], "yes")
+
+        with self.subTest("same-round"), tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            _write_run(
+                root,
+                "T7",
+                "G1",
+                log=_normal_log(),
+                srt=crossing_srt,
+                reference=one_cue,
+                durationSec=1200,
+                pauseIntervalsMs=pauses,
+                plannedPauseMsList=[1_000] * 3,
+                pauseFinalLatenciesMs=[100],
+            )
+            result = evaluate_matrix(load_run_specs(_args(root)))
+            case = result["metrics"]["M9"]["details"]["cases"][0]
+            self.assertEqual(case["status"], "fail")
+            self.assertEqual(case["reason"], "cannot estimate reference offset")
+            self.assertEqual(case["value"]["cueTiming"]["status"], "insufficient_data")
+            self.assertEqual(case["value"]["pauseCrossing"]["status"], "fail")
+            self.assertEqual(result["metrics"]["M9"]["status"], "fail")
+            self.assertEqual(result["activation"]["ITimelineMapper extension"]["status"], "yes")
+
     def test_t7_pause_mapping_with_missing_wall_clock_is_insufficient(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
