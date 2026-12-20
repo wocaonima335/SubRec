@@ -33,8 +33,11 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+$RegistryTreeRoot = "HKCU:\Software\SubRec"
 $RegistryRoot = "HKCU:\Software\SubRec\SubRec"
+$RegistryExportRoot = "HKCU\Software\SubRec"
 $RegistrySnapshot = @()
+$RegistryHadTree = $false
 $IniHadFile = $false
 $IniBackupBytes = $null
 $TaskNames = @()
@@ -218,13 +221,50 @@ function Set-IniOverrides {
     Set-Content -LiteralPath $Path -Value $lines -Encoding UTF8
 }
 
+function Test-RegistryKeyExists {
+    param([string]$Path)
+    return [bool](Test-Path -LiteralPath $Path -PathType Container)
+}
+
+function New-RegistryKey {
+    param([string]$Path)
+    New-Item -ItemType Directory -Path $Path | Out-Null
+}
+
+function Ensure-RegistryKey {
+    param([string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path) -or (Test-RegistryKeyExists -Path $Path)) { return }
+    $parent = Split-Path -Parent $Path
+    if ($parent -and $parent -ne $Path -and -not (Test-RegistryKeyExists -Path $parent)) {
+        Ensure-RegistryKey -Path $parent
+    }
+    if (-not (Test-RegistryKeyExists -Path $Path)) {
+        New-RegistryKey -Path $Path
+    }
+}
+
+function Set-RegistryValue {
+    param(
+        [string]$Path,
+        [string]$Name,
+        [object]$Value,
+        [string]$PropertyType
+    )
+    New-ItemProperty -LiteralPath $Path -Name $Name -Value $Value -PropertyType $PropertyType -Force | Out-Null
+}
+
+function Join-RegistryProviderPath {
+    param([string]$Root, [string]$Child)
+    return (Join-Path $Root $Child)
+}
+
 function Get-RegistryValueSnapshot {
     param([string[]]$Overrides)
     $snapshots = @()
     $seen = @{}
     foreach ($override in @($Overrides)) {
         $setting = Split-Setting -Override $override
-        $registryPath = Join-Path $RegistryRoot ($setting.Section -replace "/", "\")
+        $registryPath = Join-RegistryProviderPath -Root $RegistryRoot -Child ($setting.Section -replace "/", "\")
         $identity = ($registryPath + "|" + $setting.Name).ToLowerInvariant()
         if ($seen.ContainsKey($identity)) { continue }
         $seen[$identity] = $true
@@ -286,11 +326,14 @@ function Test-RegistryKeyEmpty {
 
 function Set-RegistrySnapshotValue {
     param([object]$Snapshot)
+    if ($Snapshot.KeyExists) {
+        Ensure-RegistryKey -Path $Snapshot.Path
+    }
     if ($Snapshot.ValueExists) {
-        New-Item -ItemType Directory -Path $Snapshot.Path -Force | Out-Null
+        Ensure-RegistryKey -Path $Snapshot.Path
         $kind = Convert-ToRegistryPropertyType -ValueKind ([string]$Snapshot.ValueKind)
         $value = Convert-ToRegistryValue -Value $Snapshot.Value -ValueKind ([string]$Snapshot.ValueKind)
-        New-ItemProperty -LiteralPath $Snapshot.Path -Name $Snapshot.Name -Value $value -PropertyType $kind -Force | Out-Null
+        Set-RegistryValue -Path $Snapshot.Path -Name $Snapshot.Name -Value $value -PropertyType $kind
     } elseif (Test-Path -LiteralPath $Snapshot.Path) {
         Remove-ItemProperty -LiteralPath $Snapshot.Path -Name $Snapshot.Name -ErrorAction SilentlyContinue
     }
@@ -303,9 +346,9 @@ function Set-RegistryOverrides {
     param([string[]]$Overrides)
     foreach ($override in @($Overrides)) {
         $setting = Split-Setting -Override $override
-        $registryPath = Join-Path $RegistryRoot ($setting.Section -replace "/", "\")
-        New-Item -ItemType Directory -Path $registryPath -Force | Out-Null
-        New-ItemProperty -LiteralPath $registryPath -Name $setting.Name -Value $setting.Value -PropertyType String -Force | Out-Null
+        $registryPath = Join-RegistryProviderPath -Root $RegistryRoot -Child ($setting.Section -replace "/", "\")
+        Ensure-RegistryKey -Path $registryPath
+        Set-RegistryValue -Path $registryPath -Name $setting.Name -Value $setting.Value -PropertyType String
     }
 }
 
@@ -316,13 +359,197 @@ function Restore-RegistryOverrides {
     }
 }
 
+function Test-RegistryTreeExists {
+    return [bool](Test-Path -LiteralPath $RegistryTreeRoot -PathType Container)
+}
+
+function Export-RegistryTree {
+    param([string]$Destination)
+    if (-not (Test-RegistryTreeExists)) { return $false }
+    & reg.exe export $RegistryExportRoot $Destination /y | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "reg.exe export failed with exit code $LASTEXITCODE" }
+    return $true
+}
+
+function Remove-RegistryTree {
+    if (Test-RegistryTreeExists) {
+        Remove-Item -LiteralPath $RegistryTreeRoot -Recurse -Force -ErrorAction Stop
+    }
+}
+
+function Import-RegistryTree {
+    param([string]$Source)
+    & reg.exe import $Source | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "reg.exe import failed with exit code $LASTEXITCODE" }
+}
+
+function Read-TextFileWithBomDetection {
+    param([string]$Path)
+    $reader = New-Object -TypeName System.IO.StreamReader -ArgumentList @($Path, [System.Text.Encoding]::UTF8, $true)
+    try {
+        return $reader.ReadToEnd()
+    } finally {
+        $reader.Dispose()
+    }
+}
+
+function Convert-RegistryRegQuotedString {
+    param([string]$Text)
+    $value = [string]$Text
+    if ($value.Length -ge 2 -and $value.StartsWith('"') -and $value.EndsWith('"')) {
+        $value = $value.Substring(1, $value.Length - 2)
+    }
+    $builder = New-Object System.Text.StringBuilder
+    for ($index = 0; $index -lt $value.Length; ++$index) {
+        $character = $value[$index]
+        if ($character -eq [char]92 -and $index + 1 -lt $value.Length) {
+            $next = $value[$index + 1]
+            if ($next -eq [char]92 -or $next -eq [char]34) {
+                [void]$builder.Append($next)
+                $index++
+                continue
+            }
+        }
+        [void]$builder.Append($character)
+    }
+    return $builder.ToString()
+}
+
+function Convert-RegistryRegHexData {
+    param([string]$Text)
+    $bytes = @()
+    foreach ($part in ([string]$Text -split ",")) {
+        $clean = $part.Trim()
+        if ([string]::IsNullOrWhiteSpace($clean)) { continue }
+        $bytes += [Convert]::ToByte($clean, 16)
+    }
+    return (($bytes | ForEach-Object { ([byte]$_).ToString("X2") }) -join "")
+}
+
+function Convert-RegistryRegFileToState {
+    param([string]$Path)
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        throw "Registry backup file is missing: $Path"
+    }
+    $text = Read-TextFileWithBomDetection -Path $Path
+    $logicalLines = @()
+    $pending = ""
+    foreach ($rawLine in ($text -split "`r?`n")) {
+        $line = [string]$rawLine
+        if ($pending) {
+            $line = $pending + $line.Trim()
+            $pending = ""
+        }
+        $trimmed = $line.TrimEnd()
+        if ($trimmed.EndsWith([string][char]92)) {
+            $pending = $trimmed.Substring(0, $trimmed.Length - 1)
+            continue
+        }
+        $logicalLines += $line
+    }
+    if ($pending) { $logicalLines += $pending }
+
+    $records = @()
+    $currentKey = $null
+    foreach ($rawLine in $logicalLines) {
+        $line = ([string]$rawLine).Trim()
+        if ([string]::IsNullOrWhiteSpace($line) -or $line.StartsWith(";") -or $line.StartsWith("#")) { continue }
+        if ($line -match '^\[([^\]]+)\]$') {
+            $currentKey = $matches[1].ToLowerInvariant()
+            $records += "K|$currentKey"
+            continue
+        }
+        if ($null -eq $currentKey) { continue }
+
+        $valueName = $null
+        $rightHandSide = $null
+        if ($line -match '^@\s*=\s*(.*)$') {
+            $valueName = ""
+            $rightHandSide = $matches[1].Trim()
+        } elseif ($line -match '^\s*"((?:\\.|[^"])*)"\s*=\s*(.*)$') {
+            $valueName = Convert-RegistryRegQuotedString -Text ('"' + $matches[1] + '"')
+            $rightHandSide = $matches[2].Trim()
+        } else {
+            throw "Unrecognized registry value line in ${Path}: $line"
+        }
+
+        $valueKind = $null
+        $valueData = $null
+        if ($rightHandSide -match '^"((?:\\.|[^"])*)"\s*$') {
+            $valueKind = "String"
+            $valueData = Convert-RegistryRegQuotedString -Text ('"' + $matches[1] + '"')
+        } elseif ($rightHandSide -match '^dword:([0-9a-fA-F]+)\s*$') {
+            $valueKind = "DWord"
+            $valueData = ([uint32]([Convert]::ToUInt32($matches[1], 16))).ToString("X8")
+        } elseif ($rightHandSide -match '^hex(?:\(([^\)]+)\))?:(.*)$') {
+            $tag = if ($matches[1]) { $matches[1].ToLowerInvariant() } else { "" }
+            switch ($tag) {
+                "1" { $valueKind = "String" }
+                "2" { $valueKind = "ExpandString" }
+                "3" { $valueKind = "Binary" }
+                "7" { $valueKind = "MultiString" }
+                "b" { $valueKind = "QWord" }
+                default { $valueKind = if ($tag) { "Hex($tag)" } else { "Binary" } }
+            }
+            $valueData = Convert-RegistryRegHexData -Text $matches[2]
+        } else {
+            throw "Unrecognized registry value data in ${Path}: $rightHandSide"
+        }
+        $record = [ordered]@{
+            key = $currentKey
+            name = $valueName.ToLowerInvariant()
+            kind = $valueKind
+            data = $valueData
+        }
+        $records += "V|$($record | ConvertTo-Json -Compress)"
+    }
+    return @($records | Sort-Object)
+}
+
+function Test-RegistryTreeStateEqual {
+    param([object[]]$Expected, [object[]]$Actual)
+    $expectedItems = @($Expected | ForEach-Object { [string]$_ } | Sort-Object)
+    $actualItems = @($Actual | ForEach-Object { [string]$_ } | Sort-Object)
+    if ($expectedItems.Count -ne $actualItems.Count) { return $false }
+    for ($index = 0; $index -lt $expectedItems.Count; ++$index) {
+        if ($expectedItems[$index] -cne $actualItems[$index]) { return $false }
+    }
+    return $true
+}
+
+function Test-RegistryTreeMatchesState {
+    param([object[]]$ExpectedState)
+    $temporaryPath = [System.IO.Path]::GetTempFileName()
+    try {
+        $currentExists = [bool](Export-RegistryTree -Destination $temporaryPath)
+        $actualState = @()
+        if ($currentExists) {
+            $actualState = @(Convert-RegistryRegFileToState -Path $temporaryPath)
+        }
+        if (-not (Test-RegistryTreeStateEqual -Expected $ExpectedState -Actual $actualState)) {
+            throw "Registry restore verification failed: current HKCU\Software\SubRec does not match its backup tree."
+        }
+    } finally {
+        if (Test-Path -LiteralPath $temporaryPath -PathType Leaf) {
+            Remove-Item -LiteralPath $temporaryPath -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+function Test-ObjectPropertyPresent {
+    param([object]$Object, [string]$Name)
+    return ($null -ne $Object -and $null -ne $Object.PSObject.Properties[$Name])
+}
+
 function Write-SettingsBackup {
     param([object[]]$Snapshots)
     $payload = [ordered]@{
         schema = "obs-p6-settings-backup/v1"
         createdUtc = [datetime]::UtcNow.ToString("o")
         registryRoot = $RegistryRoot
+        registryManaged = [bool]($SettingsBackend -in @("registry", "both"))
         registryBackupPath = $RegistryBackupPath
+        registryExists = if ($SettingsBackend -in @("registry", "both")) { [bool]$RegistryHadTree } else { $null }
         snapshots = @($Snapshots)
         ini = [ordered]@{
             path = $SettingsPath
@@ -344,11 +571,8 @@ function Create-SettingsBackups {
         throw "INI backup target already exists: $script:IniBackupPath"
     }
     if ($SettingsBackend -in @("registry", "both")) {
-        $registryParent = "HKCU\Software\SubRec"
-        if (Test-Path -LiteralPath "HKCU:\Software\SubRec") {
-            & reg.exe export $registryParent $RegistryBackupPath /y | Out-Null
-            if ($LASTEXITCODE -ne 0) { throw "reg.exe export failed with exit code $LASTEXITCODE" }
-        }
+        $script:RegistryHadTree = [bool](Test-RegistryTreeExists)
+        if ($script:RegistryHadTree) { Export-RegistryTree -Destination $RegistryBackupPath | Out-Null }
     }
     if ($SettingsBackend -in @("ini", "both") -and $SettingsPath -and $IniHadFile) {
         [System.IO.File]::Copy($SettingsPath, $IniBackupPath, $true)
@@ -364,6 +588,54 @@ function Read-SettingsBackup {
     $snapshots = @()
     if ($data.snapshots) { $snapshots = @($data.snapshots) }
     return [pscustomobject]@{ Data = $data; Snapshots = $snapshots }
+}
+
+function Restore-RegistryFromBackup {
+    param([object]$Backup)
+    $data = $Backup.Data
+    $registryBackupPath = if ($data.registryBackupPath) { [string]$data.registryBackupPath } else { $null }
+    $managed = $false
+    if (Test-ObjectPropertyPresent -Object $data -Name "registryManaged") {
+        $managed = [bool]$data.registryManaged
+    } elseif (($Backup.Snapshots.Count -gt 0) -or ($registryBackupPath -and (Test-Path -LiteralPath $registryBackupPath -PathType Leaf))) {
+        $managed = $true
+    }
+    if (-not $managed) { return }
+
+    $hasRegistryExists = Test-ObjectPropertyPresent -Object $data -Name "registryExists"
+    $registryExists = if ($hasRegistryExists) { [bool]$data.registryExists } else { $null }
+    if ($registryBackupPath -and (Test-Path -LiteralPath $registryBackupPath -PathType Leaf)) {
+        $expectedState = @(Convert-RegistryRegFileToState -Path $registryBackupPath)
+        Remove-RegistryTree
+        Import-RegistryTree -Source $registryBackupPath
+        Test-RegistryTreeMatchesState -ExpectedState $expectedState
+        return
+    }
+    if ($hasRegistryExists -and -not $registryExists) {
+        Remove-RegistryTree
+        Test-RegistryTreeMatchesState -ExpectedState @()
+        return
+    }
+    if ($hasRegistryExists -and $registryExists) {
+        throw "Registry backup file is missing: $registryBackupPath"
+    }
+    if ($Backup.Snapshots.Count -gt 0) {
+        Restore-RegistryOverrides -Snapshots $Backup.Snapshots
+    }
+}
+
+function Test-FileBytesEqual {
+    param([string]$FirstPath, [string]$SecondPath)
+    if (-not (Test-Path -LiteralPath $FirstPath -PathType Leaf) -or -not (Test-Path -LiteralPath $SecondPath -PathType Leaf)) {
+        return $false
+    }
+    $first = [System.IO.File]::ReadAllBytes($FirstPath)
+    $second = [System.IO.File]::ReadAllBytes($SecondPath)
+    if ($first.Length -ne $second.Length) { return $false }
+    for ($index = 0; $index -lt $first.Length; ++$index) {
+        if ($first[$index] -ne $second[$index]) { return $false }
+    }
+    return $true
 }
 
 function Restore-SettingsBackups {
@@ -383,17 +655,19 @@ function Restore-SettingsBackups {
                     [System.IO.File]::Delete($iniPath)
                 }
             }
+            if ([bool]$ini.exists) {
+                if (-not $iniBackup -or -not (Test-FileBytesEqual -FirstPath $iniPath -SecondPath $iniBackup)) {
+                    throw "INI restore verification failed: $iniPath does not match its backup."
+                }
+            } elseif (Test-Path -LiteralPath $iniPath -PathType Leaf) {
+                throw "INI restore verification failed: original INI file should be absent: $iniPath"
+            }
         }
     } catch {
         $errors += "INI restore: $($_.Exception.Message)"
     }
     try {
-        if ($Backup.Snapshots.Count -gt 0) {
-            Restore-RegistryOverrides -Snapshots $Backup.Snapshots
-        } elseif ($Backup.Data.registryBackupPath -and (Test-Path -LiteralPath ([string]$Backup.Data.registryBackupPath) -PathType Leaf)) {
-            & reg.exe import ([string]$Backup.Data.registryBackupPath) | Out-Null
-            if ($LASTEXITCODE -ne 0) { throw "reg.exe import failed with exit code $LASTEXITCODE" }
-        }
+        Restore-RegistryFromBackup -Backup $Backup
     } catch {
         $errors += "registry restore: $($_.Exception.Message)"
     }
@@ -402,16 +676,21 @@ function Restore-SettingsBackups {
 
 function Remove-SettingsBackups {
     param([object]$Backup = $null)
-    $paths = @($BackupMarkerPath)
+    $paths = @()
     if ($Backup -and $Backup.Data.registryBackupPath) {
         $paths += [string]$Backup.Data.registryBackupPath
     }
     if ($Backup -and $Backup.Data.ini -and [bool]$Backup.Data.ini.managed -and $Backup.Data.ini.backupPath) {
         $paths += [string]$Backup.Data.ini.backupPath
     }
+    $paths += $BackupMarkerPath
+    $seen = @{}
     foreach ($path in $paths) {
-        if ($path -and (Test-Path -LiteralPath $path -PathType Leaf)) {
-            Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+        if ($path -and -not $seen.ContainsKey([string]$path)) {
+            $seen[[string]$path] = $true
+            if (Test-Path -LiteralPath $path -PathType Leaf) {
+                Remove-Item -LiteralPath $path -Force -ErrorAction Stop
+            }
         }
     }
 }
@@ -586,6 +865,72 @@ function New-AutoTestWrapper {
     Set-Content -LiteralPath $WrapperPath -Value $lines -Encoding UTF8
 }
 
+function Get-CurrentWindowsIdentityName {
+    try {
+        $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+        if ($identity -and -not [string]::IsNullOrWhiteSpace($identity.Name)) {
+            return [string]$identity.Name
+        }
+    } catch {
+    }
+    return $null
+}
+
+function Resolve-InteractiveTaskUser {
+    $candidates = @()
+    $identityName = $null
+    try {
+        $identityName = Get-CurrentWindowsIdentityName
+    } catch {
+        $identityName = $null
+    }
+    if (-not [string]::IsNullOrWhiteSpace($identityName)) {
+        $candidates += [string]$identityName
+    }
+
+    $userName = [string]$env:USERNAME
+    if (-not [string]::IsNullOrWhiteSpace($userName)) {
+        $userDomain = [string]$env:USERDOMAIN
+        if ([string]::IsNullOrWhiteSpace($userDomain) -or $userDomain.Equals("WORKGROUP", [System.StringComparison]::OrdinalIgnoreCase)) {
+            $prefix = [string]$env:COMPUTERNAME
+        } else {
+            $prefix = $userDomain
+        }
+        if (-not [string]::IsNullOrWhiteSpace($prefix)) {
+            $candidates += "$prefix\$userName"
+        }
+        $candidates += $userName
+    }
+
+    $result = @()
+    $seen = @{}
+    foreach ($candidate in $candidates) {
+        if ([string]::IsNullOrWhiteSpace([string]$candidate)) { continue }
+        $key = ([string]$candidate).ToUpperInvariant()
+        if (-not $seen.ContainsKey($key)) {
+            $seen[$key] = $true
+            $result += [string]$candidate
+        }
+    }
+    return @($result)
+}
+
+function Test-AccountMappingFailure {
+    param([object]$ErrorRecord)
+    $exception = $null
+    if ($ErrorRecord -and $ErrorRecord.Exception) { $exception = $ErrorRecord.Exception }
+    if ($exception) {
+        try {
+            $hresult = [int64]$exception.HResult
+            if ($hresult -lt 0) { $hresult += 4294967296 }
+            if ($hresult -eq 2147943732) { return $true }
+        } catch {
+        }
+    }
+    $message = [string]$ErrorRecord
+    return ($message -match '(?i)No mapping between account names and security IDs|0x80070534|80070534')
+}
+
 function Invoke-InteractiveScheduledTask {
     param(
         [string]$TaskName,
@@ -595,9 +940,26 @@ function Invoke-InteractiveScheduledTask {
     $powershellPath = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
     $actionArgs = "-NoProfile -ExecutionPolicy Bypass -File " + (Quote-WindowsArgument -Value $WrapperPath)
     $action = New-ScheduledTaskAction -Execute $powershellPath -Argument $actionArgs -WorkingDirectory $WorkingDirectory
-    $principalName = "$env:USERDOMAIN\$env:USERNAME"
-    $principal = New-ScheduledTaskPrincipal -UserId $principalName -LogonType Interactive -RunLevel Limited
-    Register-ScheduledTask -TaskName $TaskName -Action $action -Principal $principal -Force | Out-Null
+    $candidates = @(Resolve-InteractiveTaskUser)
+    if ($candidates.Count -eq 0) {
+        throw "Unable to resolve an interactive scheduled-task account from the current Windows identity and environment."
+    }
+    $attempts = @()
+    $registered = $false
+    foreach ($principalName in $candidates) {
+        try {
+            $principal = New-ScheduledTaskPrincipal -UserId $principalName -LogonType Interactive -RunLevel Limited
+            Register-ScheduledTask -TaskName $TaskName -Action $action -Principal $principal -Force | Out-Null
+            $registered = $true
+            break
+        } catch {
+            if (-not (Test-AccountMappingFailure -ErrorRecord $_)) { throw }
+            $attempts += "{0}: {1}" -f $principalName, $_.Exception.Message
+        }
+    }
+    if (-not $registered) {
+        throw "Register-ScheduledTask failed for all candidate accounts ($($candidates -join ', ')): $($attempts -join '; ')"
+    }
     Start-ScheduledTask -TaskName $TaskName
 }
 
@@ -1036,6 +1398,12 @@ function Show-Plan {
     Write-Host "OBS P6 matrix plan (DryRun=$DryRun)" -ForegroundColor Cyan
     Write-Host "DryRun performs no registry/INI backup, setting change, task registration, process start, or artifact write."
     Write-Host ("Settings backend: {0}; Repeat=0 means the section 6.2 default counts; DurationSec=0 means per-scenario defaults." -f $SettingsBackend)
+    $taskUsers = @(Resolve-InteractiveTaskUser)
+    if ($taskUsers.Count -gt 0) {
+        Write-Host ("Interactive task account candidates: {0}" -f ($taskUsers -join ", "))
+    } else {
+        Write-Host "Interactive task account candidates: <none>"
+    }
     $Items | Format-Table Scenario, Group, Run, DurationSec, Note -AutoSize
 }
 
@@ -1096,9 +1464,15 @@ if ($RestoreOnly) {
     }
     $restoreErrors = @(Restore-SettingsBackups -Backup $backup)
     if ($restoreErrors.Count -eq 0) {
-        Remove-SettingsBackups -Backup $backup
-        Write-Host "Settings restored from $BackupMarkerPath" -ForegroundColor Green
-        exit 0
+        try {
+            Remove-SettingsBackups -Backup $backup
+        } catch {
+            $restoreErrors += "settings backup cleanup: $($_.Exception.Message)"
+        }
+        if ($restoreErrors.Count -eq 0) {
+            Write-Host "Settings restored from $BackupMarkerPath" -ForegroundColor Green
+            exit 0
+        }
     }
     foreach ($errorText in $restoreErrors) { Write-Host $errorText -ForegroundColor Red }
     throw "RestoreOnly failed; backup files were retained for another recovery attempt."
@@ -1226,12 +1600,19 @@ finally {
             }
             $RestoreErrors += @(Restore-SettingsBackups -Backup $activeBackup)
         }
-    } catch { $RestoreErrors += "INI restore: $($_.Exception.Message)" }
+    } catch { $RestoreErrors += "settings restore: $($_.Exception.Message)" }
     foreach ($taskName in $TaskNames) {
         try { Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue } catch { $RestoreErrors += "Unregister-ScheduledTask ${taskName}: $($_.Exception.Message)" }
     }
     if ($RestoreErrors.Count -eq 0) {
-        Remove-SettingsBackups -Backup $activeBackup
+        try {
+            Remove-SettingsBackups -Backup $activeBackup
+        } catch {
+            $RestoreErrors += "settings backup cleanup: $($_.Exception.Message)"
+        }
+        if ($RestoreErrors.Count -gt 0) {
+            foreach ($errorText in $RestoreErrors) { Write-Host $errorText -ForegroundColor Red }
+        }
     } else {
         foreach ($errorText in $RestoreErrors) { Write-Host $errorText -ForegroundColor Red }
     }
