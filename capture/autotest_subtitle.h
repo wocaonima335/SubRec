@@ -99,6 +99,7 @@ inline bool autoTestSubtitleOutputCheck(const SubtitleOutput &output, int expect
 #include <algorithm>
 #include <functional>
 #include <memory>
+#include <vector>
 
 inline constexpr int autoTestSubtitleFinishMs = 30000;
 
@@ -145,6 +146,7 @@ inline void runSubtitleAutoTest(QObject *owner, SubtitleService *service,
         QElapsedTimer elapsed;
         bool sawLine = false;
         int cycles = 0, pauseMs = 0, interval = 0, stopAfterMs = 0;
+        std::vector<int> pauseDurationsMs;
         QElapsedTimer streamElapsed;
         capture::test::StreamDisplayRecorder streamDisplay;
         capture::test::StreamDiagOptions streamOptions = capture::test::streamDiagOptions();
@@ -158,9 +160,17 @@ inline void runSubtitleAutoTest(QObject *owner, SubtitleService *service,
     state->cycles = std::max(0, qEnvironmentVariableIntValue("SUBREC_AUTOTEST_PAUSE_CYCLES"));
     const int pauseMs = qEnvironmentVariableIntValue("SUBREC_AUTOTEST_PAUSE_MS");
     state->pauseMs = pauseMs > 0 ? pauseMs : 10000;
+    const auto pauseList = qEnvironmentVariable("SUBREC_AUTOTEST_PAUSE_MS_LIST").split(',', Qt::SkipEmptyParts);
+    for (const auto &entry : pauseList) {
+        bool valid = false;
+        const int value = entry.trimmed().toInt(&valid);
+        if (valid && value > 0) state->pauseDurationsMs.push_back(value);
+    }
     state->interval = std::max(1, recordMs / (state->cycles + 1));
+    const int maxPauseMs = state->pauseDurationsMs.empty()
+        ? state->pauseMs : *std::max_element(state->pauseDurationsMs.begin(), state->pauseDurationsMs.end());
     state->stopAfterMs = state->cycles > 0
-        ? std::max(recordMs, state->interval * state->cycles + state->pauseMs + 100) : recordMs;
+        ? std::max(recordMs, state->interval * state->cycles + maxPauseMs + 100) : recordMs;
     const auto schedulePauses = [state, owner, pause, ready] {
         for (int cycle = 1; cycle <= state->cycles; ++cycle) {
             QTimer::singleShot(state->interval * cycle, Qt::PreciseTimer, owner, [state, owner, pause, ready, cycle] {
@@ -169,7 +179,9 @@ inline void runSubtitleAutoTest(QObject *owner, SubtitleService *service,
                 qInfo() << "[AutoTest] pause" << cycle << "at mediaUs/wall"
                         << recorder.mediaClock().nowMediaUs() << av_gettime_relative();
                 pause();
-                QTimer::singleShot(state->pauseMs, Qt::PreciseTimer, owner, [state, ready, cycle] {
+                const int pauseDurationMs = cycle <= int(state->pauseDurationsMs.size())
+                    ? state->pauseDurationsMs[size_t(cycle - 1)] : state->pauseMs;
+                QTimer::singleShot(pauseDurationMs, Qt::PreciseTimer, owner, [state, ready, cycle] {
                     auto &recorder = FFRecorder::getInstance();
                     if (state->phase != State::Recording || recorder.captureScheduler().state() != CaptureSchedulerState::Paused) return;
                     qInfo() << "[AutoTest] resume" << cycle << "at mediaUs/wall"

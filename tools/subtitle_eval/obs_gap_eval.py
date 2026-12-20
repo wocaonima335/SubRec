@@ -131,6 +131,8 @@ def parse_log_text(text: str) -> dict[str, Any]:
         "drops": [],
         "failures": [],
         "autotest": [],
+        "pause_events": [],
+        "final_events": [],
         "raw_lines": 0,
         "on_failed": False,
         "on_failed_seen": False,
@@ -176,6 +178,29 @@ def parse_log_text(text: str) -> dict[str, Any]:
                 failure = dict(fields)
                 failure["line"] = line
                 result["failures"].append(failure)
+
+        pause_match = re.search(
+            r"\[AutoTest\]\s+(pause|resume)\s+(\d+)\s+at\s+mediaUs/wall\s+(-?\d+)\s+(-?\d+)",
+            line,
+            re.IGNORECASE,
+        )
+        if pause_match:
+            result["pause_events"].append(
+                {
+                    "kind": pause_match.group(1).casefold(),
+                    "cycle": int(pause_match.group(2)),
+                    "mediaUs": int(pause_match.group(3)),
+                    "wallUs": int(pause_match.group(4)),
+                }
+            )
+
+        if "[SubDiag:obs]" in line and (
+            _has_word(line, "final") or fields.get("event", "").casefold() == "final"
+        ):
+            wall_ms = _as_number(fields.get("wallMs", fields.get("utcMs")))
+            wall_us = _as_number(fields.get("wallUs"))
+            if wall_ms is not None or wall_us is not None:
+                result["final_events"].append({"wallMs": wall_ms, "wallUs": wall_us, "fields": dict(fields)})
 
         lower = line.casefold()
         if "onfailed" in lower or "on_failed" in lower:
@@ -407,6 +432,12 @@ class VideoEventRatio:
     frames: int
     source: str
     exact: bool
+    slot_collisions: int | None = None
+    stale_stamp: int | None = None
+    early_slot: int | None = None
+    slot_events: int | None = None
+    lagged_events: int | None = None
+    lagged_ticks: int | None = None
 
 
 def _resolve_artifact(base: Path, value: Any) -> Path | None:
@@ -555,6 +586,21 @@ def _run_metadata(run: RunSpec, *keys: str) -> Any:
     return _manifest_value(run.manifest, *keys)
 
 
+def _invalid_reason(run: RunSpec) -> str | None:
+    for key, reason in (
+        ("launchFailed", "launchFailed"),
+        ("timedOut", "timedOut"),
+        ("killed", "killed"),
+    ):
+        if _as_bool(_run_metadata(run, key)) is True:
+            return reason
+    return None
+
+
+def _is_valid_run(run: RunSpec) -> bool:
+    return _invalid_reason(run) is None
+
+
 def _load_memory_csv(path: Path | None) -> list[dict[str, float]]:
     if path is None or not path.is_file():
         return []
@@ -647,11 +693,44 @@ def _run_duration_seconds(run: RunSpec) -> float | None:
         return None
 
 
+def _recorded_duration_ms(run: RunSpec) -> float | None:
+    recorded = _as_number(_run_metadata(run, "recordedMs", "recorded_ms"))
+    if recorded is not None and recorded >= 0:
+        return recorded
+    duration = _as_number(_run_metadata(run, "durationSec", "duration"))
+    if duration is not None and duration >= 0:
+        return duration * 1000.0
+    return None
+
+
 def _final_tick(log: Mapping[str, Any]) -> Mapping[str, str] | None:
     ticks = log.get("ticks") or []
     if not ticks:
         return None
     return max(ticks, key=lambda tick: _as_int(tick.get("utcMs")) or 0)
+
+
+def _job_final_ticks(run: RunSpec) -> tuple[list[tuple[str, Mapping[str, str]]], list[str]]:
+    ticks = list(run._parsed_log.get("ticks") or [])
+    if not ticks:
+        return [], []
+    grouped: dict[str, list[Mapping[str, str]]] = {}
+    for tick in ticks:
+        job = str(tick.get("job", "")).strip() or "<missing>"
+        grouped.setdefault(job, []).append(tick)
+    finals: list[tuple[str, Mapping[str, str]]] = []
+    missing: list[str] = []
+    for job, job_ticks in grouped.items():
+        terminal = [
+            tick
+            for tick in job_ticks
+            if str(tick.get("state", "")).strip().casefold() in {"done", "failed"}
+        ]
+        if not terminal:
+            missing.append(job)
+            continue
+        finals.append((job, max(terminal, key=lambda tick: _as_int(tick.get("utcMs")) or 0)))
+    return finals, missing
 
 
 def _tick_values(runs: Sequence[RunSpec], field: str) -> list[float]:
@@ -683,9 +762,54 @@ def _event_ratio(run: RunSpec) -> VideoEventRatio | None:
     summaries = run._parsed_log.get("video_summaries", [])
     for summary in reversed(summaries):
         frames = _as_int(summary.get("frames"))
+        slot_collisions = _as_int(summary.get("slotCollisions"))
+        lagged_ticks = _as_int(summary.get("laggedTicks"))
+        if (
+            frames is not None
+            and frames > 0
+            and slot_collisions is not None
+            and slot_collisions >= 0
+            and lagged_ticks is not None
+            and lagged_ticks >= 0
+        ):
+            stale_stamp = _as_int(summary.get("staleStamp"))
+            early_slot = _as_int(summary.get("earlySlot"))
+            slot_events = _as_int(summary.get("slotEvents"))
+            lagged_events = None
+            if slot_events is not None and slot_events >= slot_collisions:
+                lagged_events = slot_events - slot_collisions
+            return VideoEventRatio(
+                slot_collisions + lagged_ticks,
+                frames,
+                "summary.slotCollisions+laggedTicks",
+                True,
+                slot_collisions=slot_collisions,
+                stale_stamp=stale_stamp,
+                early_slot=early_slot,
+                slot_events=slot_events,
+                lagged_events=lagged_events,
+                lagged_ticks=lagged_ticks,
+            )
         slot_events = _as_int(summary.get("slotEvents"))
         if frames is not None and frames > 0 and slot_events is not None and slot_events >= 0:
-            return VideoEventRatio(slot_events, frames, "summary.slotEvents", True)
+            slot_collisions = _as_int(summary.get("slotCollisions"))
+            stale_stamp = _as_int(summary.get("staleStamp"))
+            early_slot = _as_int(summary.get("earlySlot"))
+            lagged_events = None
+            if slot_collisions is not None and slot_events >= slot_collisions:
+                lagged_events = slot_events - slot_collisions
+            return VideoEventRatio(
+                slot_events,
+                frames,
+                "summary.slotEvents (missing slotCollisions/laggedTicks)",
+                False,
+                slot_collisions=slot_collisions,
+                stale_stamp=stale_stamp,
+                early_slot=early_slot,
+                slot_events=slot_events,
+                lagged_events=lagged_events,
+                lagged_ticks=None,
+            )
 
     frames = _video_frames(run)
     indexes = [
@@ -737,11 +861,40 @@ def _evaluate_m1(runs: Sequence[RunSpec]) -> dict[str, Any]:
             "g0Sources": sorted({pair.source for pair in g0_pairs}),
             "g1Sources": sorted({pair.source for pair in g1_pairs}),
             "eventCounting": (
-                "summary.slotEvents exact count of lagged/slot-collision events "
-                "(including early_slot/stale_stamp); laggedTicks is skippedTicks sum "
-                "and is not added"
+                "primary=(slotCollisions+laggedTicks)/frames; slotCollisions includes "
+                "stale_stamp and early_slot"
             ),
         }
+        for label, pairs in (("g0", g0_pairs), ("g1", g1_pairs)):
+            details[f"{label}SlotCollisions"] = sum(pair.slot_collisions or 0 for pair in pairs)
+            details[f"{label}StaleStamp"] = sum(pair.stale_stamp or 0 for pair in pairs)
+            details[f"{label}EarlySlot"] = sum(pair.early_slot or 0 for pair in pairs)
+            details[f"{label}SlotEvents"] = sum(pair.slot_events or 0 for pair in pairs)
+            details[f"{label}LaggedEvents"] = sum(pair.lagged_events or 0 for pair in pairs)
+            details[f"{label}LaggedTicks"] = sum(pair.lagged_ticks or 0 for pair in pairs)
+            details[f"{label}LaggedPlusEarly"] = (
+                details[f"{label}SlotEvents"] - details[f"{label}StaleStamp"]
+            )
+            details[f"{label}Breakdown"] = [
+                {
+                    "slotCollisions": pair.slot_collisions,
+                    "staleStamp": pair.stale_stamp,
+                    "earlySlot": pair.early_slot,
+                    "slotEvents": pair.slot_events,
+                    "laggedEvents": pair.lagged_events,
+                    "laggedTicks": pair.lagged_ticks,
+                    "laggedPlusEarly": (
+                        pair.slot_events - pair.stale_stamp
+                        if pair.slot_events is not None and pair.stale_stamp is not None
+                        else None
+                    ),
+                    "count": pair.count,
+                    "frames": pair.frames,
+                    "source": pair.source,
+                    "exact": pair.exact,
+                }
+                for pair in pairs
+            ]
         if g2:
             g2_pairs = [pair for run in g2 if (pair := _event_ratio(run)) is not None]
             if g2_pairs:
@@ -750,6 +903,26 @@ def _evaluate_m1(runs: Sequence[RunSpec]) -> dict[str, Any]:
                 details["g2Count"] = g2_count
                 details["g2Frames"] = g2_frames
                 details["g2Sources"] = sorted({pair.source for pair in g2_pairs})
+                details["g2Breakdown"] = [
+                    {
+                        "slotCollisions": pair.slot_collisions,
+                        "staleStamp": pair.stale_stamp,
+                        "earlySlot": pair.early_slot,
+                        "slotEvents": pair.slot_events,
+                        "laggedEvents": pair.lagged_events,
+                        "laggedTicks": pair.lagged_ticks,
+                        "laggedPlusEarly": (
+                            pair.slot_events - pair.stale_stamp
+                            if pair.slot_events is not None and pair.stale_stamp is not None
+                            else None
+                        ),
+                        "count": pair.count,
+                        "frames": pair.frames,
+                        "source": pair.source,
+                        "exact": pair.exact,
+                    }
+                    for pair in g2_pairs
+                ]
         exact = all(pair.exact for pair in (*g0_pairs, *g1_pairs))
         if not exact:
             cases.append(
@@ -765,7 +938,7 @@ def _evaluate_m1(runs: Sequence[RunSpec]) -> dict[str, Any]:
             cases.append(_metric("pass" if delta <= 0.002 else "fail", delta, 0.002, **details))
     return _combine(
         cases,
-        "G1 minus G0 lagged+early event ratio; prefer exact VideoClock summary.slotEvents",
+        "G1 minus G0 (slotCollisions+laggedTicks)/frames; exact VideoClock summary required",
     )
 
 
@@ -827,22 +1000,59 @@ def _evaluate_m3(runs: Sequence[RunSpec]) -> dict[str, Any]:
 
 
 def _run_drop_ratio(run: RunSpec) -> tuple[float, int, int, str] | None:
-    tick = _final_tick(run._parsed_log)
-    received = _as_number(tick.get("received16k")) if tick else None
-    dropped = _as_number(tick.get("lagDroppedSamples16k")) if tick else None
-    source = "tick"
-    if dropped is None:
-        archived_ranges = [
-            (_as_number(item.get("begin16k")), _as_number(item.get("end16k")))
-            for item in run._parsed_log.get("drops", [])
-            if item.get("kind") == "dropped" and str(item.get("archived", "1")).strip().casefold() in {"1", "true", "yes"}
-        ]
-        if archived_ranges and all(begin is not None and end is not None for begin, end in archived_ranges):
-            dropped = sum(max(0.0, end - begin) for begin, end in archived_ranges)
-            source = "dropped_ranges_fallback"
-    if received is None or received <= 0 or dropped is None:
+    item, _, missing = _run_drop_evidence(run)
+    if missing or item is None:
         return None
-    return dropped / received, int(dropped), int(received), source
+    return item
+
+
+def _run_drop_evidence(
+    run: RunSpec,
+) -> tuple[tuple[float, int, int, str] | None, dict[str, Any], bool]:
+    finals, missing_jobs = _job_final_ticks(run)
+    details: dict[str, Any] = {"jobs": len(finals) + len(missing_jobs), "jobDetails": []}
+    if missing_jobs:
+        details["missingTerminalJobs"] = missing_jobs
+        return None, details, True
+    if not finals:
+        return None, details, True
+    dropped_total = 0
+    received_total = 0
+    sources: set[str] = set()
+    for job, tick in finals:
+        received = _as_number(tick.get("received16k"))
+        dropped = _as_number(tick.get("lagDroppedSamples16k"))
+        source = "tick"
+        if dropped is None:
+            archived_ranges = [
+                (_as_number(item.get("begin16k")), _as_number(item.get("end16k")))
+                for item in run._parsed_log.get("drops", [])
+                if item.get("kind") == "dropped"
+                and str(item.get("archived", "1")).strip().casefold() in {"1", "true", "yes"}
+            ]
+            if archived_ranges and all(begin is not None and end is not None for begin, end in archived_ranges):
+                dropped = sum(max(0.0, end - begin) for begin, end in archived_ranges)
+                source = "dropped_ranges_fallback"
+        if received is None or received <= 0 or dropped is None:
+            details["missingFieldsJob"] = job
+            return None, details, True
+        dropped_int = int(dropped)
+        received_int = int(received)
+        dropped_total += dropped_int
+        received_total += received_int
+        sources.add(source)
+        details["jobDetails"].append(
+            {
+                "job": job,
+                "received16k": received_int,
+                "lagDroppedSamples16k": dropped_int,
+                "source": source,
+            }
+        )
+    if received_total <= 0:
+        return None, details, True
+    details["sources"] = sorted(sources)
+    return (dropped_total / received_total, dropped_total, received_total, ",".join(sorted(sources))), details, False
 
 
 def _evaluate_m4(runs: Sequence[RunSpec]) -> dict[str, Any]:
@@ -851,22 +1061,25 @@ def _evaluate_m4(runs: Sequence[RunSpec]) -> dict[str, Any]:
         selected = [run for run in runs if run.scenario == scenario]
         if not selected:
             continue
-        ratios: list[float] = []
         dropped = received = 0
-        sources: set[str] = set()
         missing = False
+        run_details: list[dict[str, Any]] = []
         for run in selected:
-            item = _run_drop_ratio(run)
+            item, detail, run_missing = _run_drop_evidence(run)
+            detail["run"] = run.key
+            run_details.append(detail)
+            if run_missing:
+                missing = True
+                continue
             if item is None:
                 missing = True
                 continue
             ratio, run_dropped, run_received, source = item
-            ratios.append(ratio)
             dropped += run_dropped
             received += run_received
-            sources.add(source)
-        if missing or not ratios or received <= 0:
+        if missing or received <= 0:
             cases.append(_metric("insufficient_data", reason=f"{scenario}: missing received16k/lagDroppedSamples16k"))
+            cases[-1]["details"] = {"scenario": scenario, "runs": run_details}
             continue
         ratio = dropped / received
         limit = 0.0 if scenario == "T1" else 0.01
@@ -876,10 +1089,50 @@ def _evaluate_m4(runs: Sequence[RunSpec]) -> dict[str, Any]:
                 {"ratio": ratio, "droppedSamples16k": dropped, "received16k": received},
                 limit,
                 scenario=scenario,
-                source=sorted(sources),
+                jobs=sum(int(item.get("jobs", 0)) for item in run_details),
+                runs=run_details,
             )
         )
     return _combine(cases, "lagDroppedSamples16k / received16k")
+
+
+def _reference_cues_for_run(run: RunSpec) -> list[dict[str, Any]]:
+    if run.reference_path is None:
+        return []
+    reference_cues = parse_srt(run.reference_path)
+    if not reference_cues:
+        return []
+    duration_ms = _recorded_duration_ms(run)
+    if duration_ms is not None:
+        reference_cues = [
+            dict(cue)
+            for cue in reference_cues
+            if int(cue["begin_ms"]) < duration_ms
+            and int(cue["end_ms"]) > 0
+        ]
+        for cue in reference_cues:
+            cue["begin_ms"] = max(0, min(int(cue["begin_ms"]), int(duration_ms)))
+            cue["end_ms"] = max(0, min(int(cue["end_ms"]), int(duration_ms)))
+    intervals = _pause_intervals(run) if run.scenario == "T7" else []
+    if intervals:
+        filtered: list[dict[str, Any]] = []
+        for cue in reference_cues:
+            if any(cue["begin_ms"] < end and cue["end_ms"] > start for start, end in intervals):
+                continue
+            shift = sum(max(0.0, end - start) for start, end in intervals if cue["begin_ms"] >= end)
+            adjusted = dict(cue)
+            adjusted["begin_ms"] = max(0, int(round(adjusted["begin_ms"] - shift)))
+            adjusted["end_ms"] = max(0, int(round(adjusted["end_ms"] - shift)))
+            filtered.append(adjusted)
+        reference_cues = filtered
+    return reference_cues
+
+
+def _reference_texts_for_run(run: RunSpec) -> list[str]:
+    timestamped = _reference_cues_for_run(run)
+    if timestamped:
+        return [str(cue["text"]) for cue in timestamped if str(cue["text"]).strip()]
+    return _reference_items(run.reference_path, run.reference_inline)
 
 
 def _subtitle_match_rate(reference: Sequence[str], cues: Sequence[Mapping[str, Any]], threshold: float) -> tuple[float, int, int]:
@@ -910,15 +1163,17 @@ def _evaluate_m5(runs: Sequence[RunSpec], match_threshold: float) -> dict[str, A
         selected = [run for run in runs if run.scenario == scenario]
         if not selected:
             continue
-        missing = False
         missing_sentences = total_sentences = 0
         final_cers: list[float] = []
         offline_cers: list[float] = []
+        omission_missing = False
+        cer_missing = False
         for run in selected:
-            reference = _reference_items(run.reference_path, run.reference_inline)
+            reference = _reference_texts_for_run(run)
             cues = parse_srt(run.srt_path)
             if not reference or not cues:
-                missing = True
+                omission_missing = True
+                cer_missing = True
                 continue
             rate, missing_count, total = _subtitle_match_rate(reference, cues, match_threshold)
             missing_sentences += missing_count
@@ -930,33 +1185,68 @@ def _evaluate_m5(runs: Sequence[RunSpec], match_threshold: float) -> dict[str, A
             offline_cer = _cer(reference, offline_cues) if offline_cues else None
             if offline_cer is not None:
                 offline_cers.append(offline_cer)
-        if missing or total_sentences == 0:
-            cases.append(_metric("insufficient_data", reason=f"{scenario}: missing reference text or final SRT"))
-            continue
-        missing_rate = missing_sentences / total_sentences
+            else:
+                cer_missing = True
+        omission_status = "insufficient_data"
+        omission_reason = f"{scenario}: missing reference text or final SRT"
+        missing_rate = None
+        if not omission_missing and total_sentences > 0:
+            missing_rate = missing_sentences / total_sentences
+            omission_status = "pass" if missing_rate <= (0.01 if scenario == "T1" else 0.02) else "fail"
+            omission_reason = ""
+        cer_status = "insufficient_data"
+        cer_reason = f"{scenario}: missing offline full-recognition SRT for CER comparison"
+        cer_delta = None
+        if not cer_missing and final_cers and offline_cers:
+            final_cer_value = sum(final_cers) / len(final_cers)
+            offline_cer_value = sum(offline_cers) / len(offline_cers)
+            cer_delta = abs(final_cer_value - offline_cer_value) * 100.0
+            cer_status = "pass" if cer_delta <= 3.0 else "fail"
+            cer_reason = ""
+        elif final_cers and not offline_cers:
+            cer_status = "insufficient_data"
+        case_status = (
+            "fail"
+            if "fail" in {omission_status, cer_status}
+            else "insufficient_data"
+            if "insufficient_data" in {omission_status, cer_status}
+            else "pass"
+        )
+        limit = 0.01 if scenario == "T1" else 0.02
         limit = 0.01 if scenario == "T1" else 0.02
         details: dict[str, Any] = {
             "scenario": scenario,
             "missingSentences": missing_sentences,
             "totalSentences": total_sentences,
+            "missingRate": missing_rate,
             "finalCer": (sum(final_cers) / len(final_cers)) if final_cers else None,
             "offlineCer": (sum(offline_cers) / len(offline_cers)) if offline_cers else None,
+            "cerDeltaPercentagePoints": cer_delta,
             "matchThreshold": match_threshold,
+            "omission": {
+                "status": omission_status,
+                "value": missing_rate,
+                "threshold": limit,
+                "reason": omission_reason,
+            },
+            "cerDelta": {
+                "status": cer_status,
+                "value": cer_delta,
+                "threshold": 3.0,
+                "reason": cer_reason,
+            },
         }
-        if final_cers and offline_cers:
-            details["cerDeltaPercentagePoints"] = abs(details["finalCer"] - details["offlineCer"]) * 100.0
-            cer_ok = details["cerDeltaPercentagePoints"] <= 3.0
-        else:
-            details["cerDeltaPercentagePoints"] = None
-            cer_ok = False
-        if not final_cers or not offline_cers:
-            status = "insufficient_data"
-            reason = f"{scenario}: missing offline full-recognition SRT for CER comparison"
-        else:
-            status = "pass" if missing_rate <= limit and cer_ok else "fail"
-            reason = ""
-        cases.append(_metric(status, {"missingRate": missing_rate, **details}, {"missingRate": limit, "cerDeltaPercentagePoints": 3.0}, reason, **details))
-    return _combine(cases, "reference sentence omission and CER delta")
+        reason = "; ".join(item for item in (omission_reason, cer_reason) if item)
+        cases.append(
+            _metric(
+                case_status,
+                details,
+                {"missingRate": limit, "cerDeltaPercentagePoints": 3.0},
+                reason,
+                **details,
+            )
+        )
+    return _combine(cases, "reference sentence omission and CER delta (separate evidence states)")
 
 
 def _evaluate_m6(runs: Sequence[RunSpec]) -> dict[str, Any]:
@@ -1009,21 +1299,24 @@ def _evaluate_m7(runs: Sequence[RunSpec]) -> dict[str, Any]:
 
 
 def _fault_kind(run: RunSpec) -> str:
-    value = _run_metadata(run, "faultKind", "fault", "failureKind")
-    if value:
-        return str(value).casefold()
-    text = _read_text(run.log_path).casefold()
-    if "bad_alloc" in text or "bad alloc" in text:
-        return "bad_alloc"
-    if "std::exception" in text or "c++ exception" in text:
-        return "cpp_exception"
-    if "access violation" in text or "seh" in text:
-        return "access_violation"
-    if "abort" in text:
-        return "abort"
-    if "hang" in text or "timeout" in text:
-        return "hang"
-    return ""
+    value = _run_metadata(run, "faultKind")
+    return str(value).casefold().strip() if value else ""
+
+
+def _exit_code_value(run: RunSpec) -> int | None:
+    value = _run_metadata(run, "exitCode", "exit_code")
+    if value is None:
+        return None
+    if isinstance(value, str):
+        text = value.strip().casefold()
+        try:
+            return int(text, 0)
+        except ValueError:
+            try:
+                return int(text)
+            except ValueError:
+                return None
+    return _as_int(value)
 
 
 def _evaluate_m8(runs: Sequence[RunSpec]) -> dict[str, Any]:
@@ -1033,7 +1326,8 @@ def _evaluate_m8(runs: Sequence[RunSpec]) -> dict[str, Any]:
         process_terminated = _as_bool(_run_metadata(run, "processTerminated", "terminated", "processCrashed"))
         mp4_finalized = _as_bool(_run_metadata(run, "mp4Finalized", "recordingFinalized", "mp4Closed"))
         if process_terminated is None:
-            process_terminated = bool(run._parsed_log.get("terminated"))
+            exit_code = _exit_code_value(run)
+            process_terminated = exit_code is not None and exit_code != 0
         if run.scenario == "T4":
             kind = _fault_kind(run)
             on_failed = _as_bool(_run_metadata(run, "onFailed", "failureIntercepted"))
@@ -1043,12 +1337,34 @@ def _evaluate_m8(runs: Sequence[RunSpec]) -> dict[str, Any]:
             continued = _as_bool(_run_metadata(run, "recordingContinued", "recordingUnaffected"))
             if continued is None:
                 continued = mp4_finalized is True and process_terminated is False
-            if not kind or on_failed is None or continued is None:
-                cases.append(_metric("insufficient_data", reason=f"{run.key}: fault kind/onFailed/continuation missing"))
-            elif kind in {"cpp_exception", "c++_exception", "exception", "bad_alloc", "std::bad_alloc"}:
-                cases.append(_metric("pass" if on_failed and continued else "fail", {"faultKind": kind, "onFailed": on_failed, "recordingContinued": continued}, run=run.key))
+            recoverable_kinds = {"cpp_exception", "c++_exception", "exception", "bad_alloc", "std::bad_alloc"}
+            nonrecoverable_kinds = {"access_violation", "access-violation", "seh", "abort", "hang"}
+            if not kind:
+                cases.append(_metric("insufficient_data", reason=f"{run.key}: manifest faultKind missing"))
+            elif kind in recoverable_kinds:
+                if on_failed is None or continued is None:
+                    cases.append(_metric("insufficient_data", reason=f"{run.key}: onFailed/continuation missing"))
+                else:
+                    cases.append(_metric("pass" if on_failed and continued else "fail", {"faultKind": kind, "onFailed": on_failed, "recordingContinued": continued}, run=run.key))
+            elif kind in nonrecoverable_kinds and (mp4_finalized is not None or process_terminated is True):
+                cases.append(
+                    _metric(
+                        "observed",
+                        {
+                            "faultKind": kind,
+                            "onFailed": on_failed,
+                            "recordingContinued": continued,
+                            "mp4Finalized": mp4_finalized,
+                            "mp4Unfinalized": mp4_finalized is False or (mp4_finalized is None and process_terminated is True),
+                        },
+                        run=run.key,
+                        needsUserDecision=True,
+                    )
+                )
+            elif kind in nonrecoverable_kinds:
+                cases.append(_metric("insufficient_data", reason=f"{run.key}: mp4Finalized missing for nonrecoverable fault"))
             else:
-                cases.append(_metric("fail" if process_terminated or mp4_finalized is False else "pass", {"faultKind": kind, "onFailed": on_failed, "recordingContinued": continued}, run=run.key))
+                cases.append(_metric("insufficient_data", reason=f"{run.key}: unsupported manifest faultKind={kind}"))
         else:
             if mp4_finalized is None and process_terminated is False:
                 cases.append(_metric("insufficient_data", reason=f"{run.key}: mp4Finalized is missing"))
@@ -1085,19 +1401,146 @@ def _list_numbers(value: Any) -> list[float]:
     return [] if number is None else [number]
 
 
+def _align_cues(
+    reference_cues: Sequence[Mapping[str, Any]],
+    output_cues: Sequence[Mapping[str, Any]],
+    threshold: float = 0.2,
+) -> tuple[list[dict[str, Any]], int, int]:
+    reference = [_normalise_text(str(cue.get("text", ""))) for cue in reference_cues]
+    output = [_normalise_text(str(cue.get("text", ""))) for cue in output_cues]
+    reference = [value for value in reference]
+    output = [value for value in output]
+    rows = len(reference)
+    columns = len(output)
+    costs = [[float("inf")] * (columns + 1) for _ in range(rows + 1)]
+    choices: list[list[tuple[str, int, int] | None]] = [[None] * (columns + 1) for _ in range(rows + 1)]
+    costs[0][0] = 0.0
+    for row in range(rows + 1):
+        for column in range(columns + 1):
+            current = costs[row][column]
+            if not math.isfinite(current):
+                continue
+            if row < rows:
+                candidate = current + 0.9
+                if candidate < costs[row + 1][column]:
+                    costs[row + 1][column] = candidate
+                    choices[row + 1][column] = ("skip_reference", 1, 0)
+            if column < columns:
+                candidate = current + 0.9
+                if candidate < costs[row][column + 1]:
+                    costs[row][column + 1] = candidate
+                    choices[row][column + 1] = ("skip_output", 0, 1)
+            for reference_count, output_count in ((1, 1), (1, 2), (1, 3), (2, 1), (3, 1)):
+                if row + reference_count > rows or column + output_count > columns:
+                    continue
+                reference_text = "".join(reference[row : row + reference_count])
+                output_text = "".join(output[column : column + output_count])
+                ratio = _distance_ratio(reference_text, output_text)
+                candidate = current + ratio + 0.02 * (reference_count + output_count - 2)
+                if candidate < costs[row + reference_count][column + output_count]:
+                    costs[row + reference_count][column + output_count] = candidate
+                    choices[row + reference_count][column + output_count] = (
+                        "match",
+                        reference_count,
+                        output_count,
+                    )
+
+    matches: list[dict[str, Any]] = []
+    row, column = rows, columns
+    unmatched_reference = 0
+    unmatched_output = 0
+    while row > 0 or column > 0:
+        choice = choices[row][column]
+        if choice is None:
+            if row:
+                row -= 1
+                unmatched_reference += 1
+            elif column:
+                column -= 1
+                unmatched_output += 1
+            continue
+        kind, reference_count, output_count = choice
+        if kind == "match":
+            reference_start = row - reference_count
+            output_start = column - output_count
+            ratio = _distance_ratio(
+                "".join(reference[reference_start:row]),
+                "".join(output[output_start:column]),
+            )
+            if ratio <= threshold:
+                matches.append(
+                    {
+                        "referenceIndex": reference_start,
+                        "referenceCount": reference_count,
+                        "outputIndex": output_start,
+                        "outputCount": output_count,
+                        "distanceRatio": ratio,
+                        "referenceStartMs": reference_cues[reference_start]["begin_ms"],
+                        "outputStartMs": min(
+                            output_cues[index]["begin_ms"]
+                            for index in range(output_start, column)
+                        ),
+                    }
+                )
+            else:
+                unmatched_reference += reference_count
+                unmatched_output += output_count
+            row -= reference_count
+            column -= output_count
+        elif kind == "skip_reference":
+            row -= 1
+            unmatched_reference += 1
+        else:
+            column -= 1
+            unmatched_output += 1
+    matches.reverse()
+    return matches, unmatched_reference, unmatched_output
+
+
+def _pause_final_latencies(run: RunSpec) -> list[float]:
+    explicit = _list_numbers(_run_metadata(run, "pauseFinalLatenciesMs"))
+    if explicit:
+        return explicit
+    pause_events = run._parsed_log.get("pause_events", [])
+    final_events = run._parsed_log.get("final_events", [])
+    if not pause_events or not final_events:
+        return []
+    latencies: list[float] = []
+    for event in pause_events:
+        if event.get("kind") != "resume":
+            continue
+        resume_us = float(event["wallUs"])
+        common_us = [item for item in final_events if item.get("wallUs") is not None]
+        if common_us:
+            following = [
+                float(item["wallUs"]) - resume_us
+                for item in common_us
+                if float(item["wallUs"]) >= resume_us
+            ]
+            if following:
+                latencies.append(min(following) / 1000.0)
+            continue
+    return latencies
+
+
 def _evaluate_m9(runs: Sequence[RunSpec]) -> dict[str, Any]:
     selected = [run for run in runs if run.scenario == "T7"]
     cases: list[dict[str, Any]] = []
-    max_errors: list[float] = []
-    crossings = 0
-    final_latencies: list[float] = []
     for run in selected:
         errors = _list_numbers(_run_metadata(run, "cueStartErrorsMs", "cue_start_errors_ms"))
+        matched_count = 0
+        unmatched_reference = 0
+        unmatched_output = 0
         if not errors:
             output_cues = parse_srt(run.srt_path)
             reference_cues = parse_srt(run.reference_path) if run.reference_path else []
             if output_cues and reference_cues:
-                errors = [abs(float(output["begin_ms"]) - float(reference["begin_ms"])) for output, reference in zip(output_cues, reference_cues)]
+                matches, unmatched_reference, unmatched_output = _align_cues(reference_cues, output_cues)
+                matched_count = len(matches)
+                errors = [
+                    abs(float(match["outputStartMs"]) - float(match["referenceStartMs"]))
+                    for match in matches
+                ]
         intervals = _pause_intervals(run)
         explicit_crossings = _run_metadata(run, "cueCrossesPause", "cue_crosses_pause", "pauseCrossings")
         crossing_count: int | None = None
@@ -1114,48 +1557,67 @@ def _evaluate_m9(runs: Sequence[RunSpec]) -> dict[str, Any]:
                 for start, end in intervals
                 if cue["begin_ms"] < end and cue["end_ms"] > start
             )
-        latency = _list_numbers(_run_metadata(run, "finalAfterPauseMs", "final_after_pause_ms"))
-        if not latency and intervals and run.srt_path:
-            cues = parse_srt(run.srt_path)
-            latency = [
-                min((max(0, cue["begin_ms"] - end) for cue in cues if cue["end_ms"] >= end), default=-1)
-                for _, end in intervals
-            ]
-            latency = [value for value in latency if value >= 0]
-        if errors:
-            max_errors.extend(errors)
-        if crossing_count is not None:
-            crossings += crossing_count
-        if latency:
-            final_latencies.extend(latency)
-        if not errors or crossing_count is None or not latency:
-            cases.append(_metric("insufficient_data", reason=f"{run.key}: cue timing/pause evidence incomplete"))
-        else:
+        latency = _pause_final_latencies(run)
+        timing_status = "insufficient_data" if not errors else ("pass" if max(errors) <= 30 else "fail")
+        crossing_status = "insufficient_data" if crossing_count is None else ("pass" if crossing_count == 0 else "fail")
+        latency_status = "insufficient_data" if not latency else ("pass" if max(latency) <= 1000 else "fail")
+        run_status = (
+            "fail"
+            if "fail" in {timing_status, crossing_status, latency_status}
+            else "insufficient_data"
+            if "insufficient_data" in {timing_status, crossing_status, latency_status}
+            else "pass"
+        )
+        value = {
+            "maxCueStartErrorMs": max(errors) if errors else None,
+            "cueCrossings": crossing_count,
+            "maxFinalAfterPauseMs": max(latency) if latency else None,
+            "matchedCues": matched_count,
+            "unmatchedReferenceCues": unmatched_reference,
+            "unmatchedOutputCues": unmatched_output,
+            "cueTiming": {"status": timing_status, "threshold": 30},
+            "pauseCrossing": {"status": crossing_status, "threshold": 0},
+            "pauseFinalLatency": {"status": latency_status, "threshold": 1000},
+        }
+        cases.append(
+            _metric(
+                run_status,
+                value,
+                {"cueStartErrorMs": 30, "cueCrossings": 0, "finalAfterPauseMs": 1000},
+                f"{run.key}: cue timing/pause evidence incomplete" if run_status == "insufficient_data" else "",
+                run=run.key,
+            )
+        )
+
+    long_runs = [run for run in selected if (_recorded_duration_ms(run) or 0) >= 3_600_000]
+    if not long_runs:
+        cases.append(_metric("insufficient_data", reason="no 60-minute run for drift check"))
+    for run in long_runs:
+        drift_values = _list_numbers(_run_metadata(run, "driftMs", "timelineDriftMs", "drift"))
+        matched_drift: list[float] = []
+        if not drift_values and run.srt_path and run.reference_path:
+            output = parse_srt(run.srt_path)
+            reference = parse_srt(run.reference_path) if run.reference_path else []
+            if output and reference:
+                matches, _, _ = _align_cues(reference, output)
+                for match in matches:
+                    reference_start = float(match["referenceStartMs"])
+                    if abs(reference_start - 3_600_000.0) <= 120_000.0:
+                        matched_drift.append(abs(float(match["outputStartMs"]) - reference_start))
+        values = drift_values or matched_drift
+        if values:
+            median = _percentile(values, 50)
             cases.append(
                 _metric(
-                    "pass" if max(errors) <= 30 and crossing_count == 0 and max(latency) <= 1000 else "fail",
-                    {"maxCueStartErrorMs": max(errors), "cueCrossings": crossing_count, "maxFinalAfterPauseMs": max(latency)},
-                    {"cueStartErrorMs": 30, "cueCrossings": 0, "finalAfterPauseMs": 1000},
+                    "pass" if median is not None and median <= 50 else "fail",
+                    {"medianDriftMs": median, "samples": len(values), "run": run.key},
+                    50,
                     run=run.key,
                 )
             )
-
-    long_runs = [run for run in runs if (_as_number(_run_metadata(run, "durationSec", "duration")) or 0) >= 3600]
-    drift_values: list[float] = []
-    for run in long_runs:
-        drift_values.extend(_list_numbers(_run_metadata(run, "driftMs", "timelineDriftMs", "drift")))
-        if not drift_values and run.srt_path and run.reference_path:
-            output = parse_srt(run.srt_path)
-            reference = parse_srt(run.reference_path)
-            if output and reference:
-                drift_values.append(abs(float(output[-1]["begin_ms"]) - float(reference[-1]["begin_ms"])))
-    if long_runs and drift_values:
-        cases.append(_metric("pass" if max(drift_values) <= 50 else "fail", {"maxDriftMs": max(drift_values)}, 50))
-    elif long_runs:
-        cases.append(_metric("insufficient_data", reason="60-minute run has no drift evidence"))
-    else:
-        cases.append(_metric("insufficient_data", reason="no 60-minute run for drift check"))
-    return _combine(cases, "cue start error, pause boundaries, final latency and 60-minute drift")
+        else:
+            cases.append(_metric("insufficient_data", reason=f"{run.key}: 60-minute run has no aligned drift evidence"))
+    return _combine(cases, "aligned cue start error, pause boundaries, final latency and 60-minute drift")
 
 
 def _evaluate_m10(runs: Sequence[RunSpec]) -> dict[str, Any]:
@@ -1197,6 +1659,7 @@ def _evaluate_m10(runs: Sequence[RunSpec]) -> dict[str, Any]:
 
 
 def _evaluate_metrics(runs: Sequence[RunSpec], match_threshold: float) -> dict[str, dict[str, Any]]:
+    runs = [run for run in runs if _is_valid_run(run)]
     primary = [run for run in runs if run.group == PRIMARY_GROUP]
     return {
         "M1": _evaluate_m1(runs),
@@ -1227,26 +1690,58 @@ def _evaluate_activation(runs: Sequence[RunSpec], metrics: Mapping[str, Mapping[
     m10 = metrics["M10"]
 
     child_evidence: list[str] = []
-    if _bool_trigger(m8):
-        child_evidence.append("M8 natural/T4 safety threshold failed")
+    decision_evidence: list[str] = []
+    for case in m8.get("details", {}).get("cases", []):
+        value = case.get("value")
+        if case.get("status") == "observed" and isinstance(value, Mapping):
+            decision_evidence.append(
+                f"{case.get('details', {}).get('run', 'T4')}: faultKind={value.get('faultKind')} "
+                f"mp4Unfinalized={value.get('mp4Unfinalized')}"
+            )
+        elif case.get("status") == "fail":
+            child_evidence.append("M8 natural/C++ exception safety threshold failed")
     if _bool_trigger(m7):
         child_evidence.append("M7 memory threshold failed")
     if _bool_trigger(m10):
         child_evidence.append("M10 loading failure was not isolated")
-    if _bool_trigger(m1):
-        for scenario in sorted({run.scenario for run in runs}):
-            g1 = [run for run in runs if run.scenario == scenario and run.group == "G1"]
-            g2 = [run for run in runs if run.scenario == scenario and run.group == "G2"]
-            g1_pairs = [pair for run in g1 if (pair := _event_ratio(run)) is not None]
-            g2_pairs = [pair for run in g2 if (pair := _event_ratio(run)) is not None]
-            if g1_pairs and g2_pairs:
-                g1_count, g1_frames = _ratio_totals(g1_pairs)
-                g2_count, g2_frames = _ratio_totals(g2_pairs)
-                g1_ratio = g1_count / g1_frames
-                g2_ratio = g2_count / g2_frames
-                if g2_ratio < g1_ratio:
-                    child_evidence.append(f"{scenario}: G2 video-drop ratio is lower than G1")
-    child_status = "yes" if child_evidence else ("insufficient_data" if any(metrics[name].get("status") == "insufficient_data" for name in ("M1", "M7", "M8", "M10")) else "no")
+
+    failed_m1_scenarios = {
+        str(case.get("details", {}).get("scenario"))
+        for case in m1.get("details", {}).get("cases", [])
+        if case.get("status") == "fail" and case.get("details", {}).get("scenario")
+    }
+    for scenario in sorted(failed_m1_scenarios):
+        g0 = [run for run in runs if run.scenario == scenario and run.group == "G0"]
+        g1 = [run for run in runs if run.scenario == scenario and run.group == "G1"]
+        g2 = [run for run in runs if run.scenario == scenario and run.group == "G2"]
+        g0_pairs = [pair for run in g0 if (pair := _event_ratio(run)) is not None]
+        g1_pairs = [pair for run in g1 if (pair := _event_ratio(run)) is not None]
+        g2_pairs = [pair for run in g2 if (pair := _event_ratio(run)) is not None]
+        if not g0_pairs or not g1_pairs or not g2_pairs:
+            continue
+        if not all(pair.exact for pair in (*g0_pairs, *g1_pairs, *g2_pairs)):
+            continue
+        g0_count, g0_frames = _ratio_totals(g0_pairs)
+        g1_count, g1_frames = _ratio_totals(g1_pairs)
+        g2_count, g2_frames = _ratio_totals(g2_pairs)
+        g0_ratio = g0_count / g0_frames
+        g1_ratio = g1_count / g1_frames
+        g2_ratio = g2_count / g2_frames
+        required = max(0.001, 0.5 * (g1_ratio - g0_ratio))
+        if g1_ratio - g2_ratio >= required:
+            child_evidence.append(
+                f"{scenario}: exact G2 ratio is sufficiently lower than G1 "
+                f"({g1_ratio - g2_ratio:.6f} >= {required:.6f})"
+            )
+    child_status = (
+        "needs_user_decision"
+        if decision_evidence
+        else "yes"
+        if child_evidence
+        else "insufficient_data"
+        if any(metrics[name].get("status") == "insufficient_data" for name in ("M1", "M7", "M8", "M10"))
+        else "no"
+    )
 
     def ratio_trigger(metric: Mapping[str, Any], threshold: float) -> list[str]:
         evidence: list[str] = []
@@ -1258,25 +1753,47 @@ def _evaluate_activation(runs: Sequence[RunSpec], metrics: Mapping[str, Mapping[
 
     drop_archive_evidence = ratio_trigger(m4, 0.01)
     archive_evidence = list(drop_archive_evidence)
-    if m5.get("status") == "fail":
-        for case in m5.get("details", {}).get("cases", []):
-            if case.get("status") != "fail":
-                continue
-            value = case.get("value")
-            if isinstance(value, Mapping) and _as_number(value.get("missingRate")) is not None:
-                scenario = case.get("details", {}).get("scenario", "")
-                if scenario in {"T2", "T3"} and float(value["missingRate"]) > 0.02:
-                    archive_evidence.append(f"{scenario}: M5 omission rate > 2%")
-    archive_status = "yes" if archive_evidence else ("insufficient_data" if m4.get("status") == "insufficient_data" and m5.get("status") == "insufficient_data" else "no")
+    omission_states: list[str] = []
+    for case in m5.get("details", {}).get("cases", []):
+        scenario = case.get("details", {}).get("scenario", "")
+        if scenario not in {"T2", "T3"}:
+            continue
+        value = case.get("value")
+        omission = value.get("omission") if isinstance(value, Mapping) else None
+        omission_status = str(omission.get("status", "insufficient_data")) if isinstance(omission, Mapping) else "insufficient_data"
+        omission_states.append(omission_status)
+        if omission_status == "fail":
+            archive_evidence.append(f"{scenario}: M5 omission rate > 2%")
+    if not omission_states and any(run.scenario in {"T2", "T3"} for run in runs):
+        omission_states.append("insufficient_data")
+    if archive_evidence:
+        archive_status = "yes"
+    elif m4.get("status") == "insufficient_data" or "insufficient_data" in omission_states:
+        archive_status = "insufficient_data"
+    else:
+        archive_status = "no"
 
     refine_evidence: list[str] = []
+    refine_insufficient = False
     for case in m5.get("details", {}).get("cases", []):
         value = case.get("value")
-        if isinstance(value, Mapping) and _as_number(value.get("cerDeltaPercentagePoints")) is not None and float(value["cerDeltaPercentagePoints"]) > 3.0:
-            refine_evidence.append("M5 CER delta > 3 percentage points")
+        cer_delta = value.get("cerDelta") if isinstance(value, Mapping) else None
+        if isinstance(cer_delta, Mapping):
+            if cer_delta.get("status") == "fail":
+                refine_evidence.append("M5 CER delta > 3 percentage points")
+            elif cer_delta.get("status") == "insufficient_data":
+                refine_insufficient = True
+        elif isinstance(value, Mapping) and _as_number(value.get("cerDeltaPercentagePoints")) is not None:
+            if float(value["cerDeltaPercentagePoints"]) > 3.0:
+                refine_evidence.append("M5 CER delta > 3 percentage points")
     if any(_as_bool(_run_metadata(run, "requireComplete", "userRequiresComplete")) for run in runs):
-        refine_evidence.extend(drop_archive_evidence)
-    refine_status = "yes" if refine_evidence else ("insufficient_data" if m5.get("status") == "insufficient_data" else "no")
+        if archive_status == "yes":
+            refine_evidence.extend(drop_archive_evidence)
+        elif archive_status == "insufficient_data":
+            refine_insufficient = True
+    if refine_evidence:
+        refine_evidence.append("depends on WavArchiveSink")
+    refine_status = "yes" if refine_evidence else ("insufficient_data" if refine_insufficient else "no")
 
     timeline_status = "yes" if _bool_trigger(m9) else ("insufficient_data" if m9.get("status") == "insufficient_data" else "no")
     timeline_evidence = ["M9 timeline threshold failed"] if timeline_status == "yes" else []
@@ -1286,13 +1803,17 @@ def _evaluate_activation(runs: Sequence[RunSpec], metrics: Mapping[str, Mapping[
         value = case.get("value")
         if case.get("status") == "fail" and isinstance(value, Mapping) and _as_number(value.get("p95Sec")) is not None and float(value["p95Sec"]) > 6:
             calibration_evidence.append("M3 p95 > 6 seconds")
-    if m4.get("status") == "pass" and m5.get("status") == "pass":
-        calibration_status = "yes" if calibration_evidence else ("insufficient_data" if metrics["M3"].get("status") == "insufficient_data" else "no")
+    m5_omission_insufficient = "insufficient_data" in omission_states
+    m5_omission_fail = "fail" in omission_states
+    if m3.get("status") == "fail" and m4.get("status") == "pass" and not m5_omission_fail and not m5_omission_insufficient:
+        calibration_status = "yes" if calibration_evidence else "no"
+    elif m3.get("status") == "insufficient_data" or m4.get("status") == "insufficient_data" or m5_omission_insufficient:
+        calibration_status = "insufficient_data"
     else:
-        calibration_status = "insufficient_data" if m4.get("status") == "insufficient_data" or m5.get("status") == "insufficient_data" else "no"
+        calibration_status = "no"
 
     return {
-        "ChildProcessBackend": {"status": child_status, "evidence": child_evidence, "interface": "IAsrBackend"},
+        "ChildProcessBackend": {"status": child_status, "evidence": child_evidence + decision_evidence, "interface": "IAsrBackend"},
         "WavArchiveSink": {"status": archive_status, "evidence": archive_evidence, "interface": "IAudioArchiveSink"},
         "ArchiveRefineFinalizer": {"status": refine_status, "evidence": refine_evidence, "interface": "IOfflineSubtitleFinalizer"},
         "ITimelineMapper extension": {"status": timeline_status, "evidence": timeline_evidence, "interface": "ITimelineMapper"},
@@ -1311,7 +1832,8 @@ def evaluate_matrix(specs: Sequence[RunSpec], match_threshold: float = 0.2) -> d
 
     runs = _prepare_runs(specs)
     metrics = _evaluate_metrics(runs, match_threshold)
-    activation = _evaluate_activation(runs, metrics)
+    valid_runs = [run for run in runs if _is_valid_run(run)]
+    activation = _evaluate_activation(valid_runs, metrics)
     statuses = [metric.get("status") for metric in metrics.values()]
     if "fail" in statuses:
         overall = "fail"
@@ -1325,6 +1847,8 @@ def evaluate_matrix(specs: Sequence[RunSpec], match_threshold: float = 0.2) -> d
         "summary": {
             "status": overall,
             "runCount": len(runs),
+            "validRunCount": len(valid_runs),
+            "invalidRunCount": len(runs) - len(valid_runs),
             "scenarios": sorted({run.scenario for run in runs}),
             "groups": sorted({run.group for run in runs}),
             "metricsFail": sum(status == "fail" for status in statuses),
@@ -1340,6 +1864,8 @@ def evaluate_matrix(specs: Sequence[RunSpec], match_threshold: float = 0.2) -> d
                 "manifest": str(run.manifest_path) if run.manifest_path else None,
                 "log": str(run.log_path) if run.log_path else None,
                 "srt": str(run.srt_path) if run.srt_path else None,
+                "valid": _is_valid_run(run),
+                "invalidReason": _invalid_reason(run),
             }
             for run in runs
         ],

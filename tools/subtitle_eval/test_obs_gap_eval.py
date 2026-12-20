@@ -29,10 +29,10 @@ After pause
 """
 
 
-def _tick(utc: int, lag: float = 0.2, rtf: float = 0.3, received: int = 48000, dropped: int = 0) -> str:
+def _tick(utc: int, lag: float = 0.2, rtf: float = 0.3, received: int = 48000, dropped: int = 0, state: str = "live", job: int = 1) -> str:
     return (
         "[SubDiag:obs] tick utcMs= "
-        f"{utc} job= 1 state= live lagSec= {lag} rtfEwma= {rtf} "
+        f"{utc} job= {job} state= {state} lagSec= {lag} rtfEwma= {rtf} "
         f"received16k= {received} fed16k= {received - dropped} backlogSamples48k= 0 "
         f"splices= 0 lagDropEvents= {1 if dropped else 0} "
         f"lagDroppedSamples16k= {dropped} tapEmergencyDrops= 0 tapMaxPushNs= 10000 "
@@ -51,7 +51,7 @@ def _normal_log(slot_events: int = 0, lag: float = 0.2, rtf: float = 0.3, droppe
         lines.append(
             f"[VideoClock] slot_event index= {index + 1} kind= {kind} us= 1 lastCaptureUs= 1 tick= 1 last= 1 skipped= 1"
         )
-    lines.extend([_tick(1000, lag, rtf, dropped=dropped), _tick(2000, lag, rtf, dropped=dropped)])
+    lines.extend([_tick(1000, lag, rtf, dropped=dropped), _tick(2000, lag, rtf, dropped=dropped, state="done")])
     lines.append("[SubtitleTap] dropped= 0 maxPushNs= 10000 splices= 0")
     return "\n".join(lines) + "\n"
 
@@ -159,6 +159,10 @@ def _build_passing_matrix(root: Path) -> None:
         srt=SRT_PAUSE,
         reference=SRT_PAUSE,
         pauseBoundariesMs=[{"startMs": 5000, "endMs": 6000}],
+        cueStartErrorsMs=[0, 0],
+        pauseFinalLatenciesMs=[500],
+        durationSec=3600,
+        driftMs=[0],
     )
     _write_run(
         root,
@@ -211,8 +215,8 @@ class ObsGapEvalTests(unittest.TestCase):
             metric = result["metrics"]["M1"]
             self.assertEqual(metric["status"], "fail")
             case = metric["details"]["cases"][0]
-            self.assertEqual(case["details"]["g1Count"], 300)
-            self.assertIn("summary.slotEvents", case["details"]["g1Sources"])
+            self.assertEqual(case["details"]["g1Count"], 1200)
+            self.assertIn("summary.slotCollisions+laggedTicks", case["details"]["g1Sources"])
 
     def test_m1_does_not_promote_rate_limited_index_to_precise_pass(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -237,7 +241,7 @@ class ObsGapEvalTests(unittest.TestCase):
     def test_m4_gap_line_is_not_a_lag_drop_fallback(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            log = _tick(1000, received=48000, dropped=0)
+            log = _tick(1000, received=48000, dropped=0) + "\n" + _tick(2000, received=48000, dropped=0, state="done")
             log += "\n[SubDiag:obs] job= 1 gap begin16k= 0 end16k= 4800 archived= 1 archive= 0\n"
             _write_run(root, "T1", "G1", log=log)
             result = evaluate_matrix(load_run_specs(_args(root)))
@@ -265,9 +269,9 @@ class ObsGapEvalTests(unittest.TestCase):
     def test_child_process_activation_from_video_delta(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            _write_run(root, "T1", "G0", log="[VideoClock] summary frames= 1000 slotEvents= 0\n")
-            _write_run(root, "T1", "G1", log=_normal_log(slot_events=300))
-            _write_run(root, "T1", "G2", log="[VideoClock] summary frames= 1000 slotEvents= 0\n")
+            _write_run(root, "T1", "G0", log="[VideoClock] summary frames= 1000 slotCollisions= 0 staleStamp= 0 earlySlot= 0 slotEvents= 0 laggedTicks= 0\n")
+            _write_run(root, "T1", "G1", log="[VideoClock] summary frames= 1000 slotCollisions= 3 staleStamp= 0 earlySlot= 3 slotEvents= 3 laggedTicks= 3\n")
+            _write_run(root, "T1", "G2", log="[VideoClock] summary frames= 1000 slotCollisions= 0 staleStamp= 0 earlySlot= 0 slotEvents= 0 laggedTicks= 0\n")
             result = evaluate_matrix(load_run_specs(_args(root)))
             self.assertEqual(result["activation"]["ChildProcessBackend"]["status"], "yes")
 
@@ -436,6 +440,199 @@ class ObsGapEvalTests(unittest.TestCase):
             result = evaluate_matrix(load_run_specs(_args(root)))
             self.assertEqual(result["overall"], "insufficient_data")
             self.assertNotEqual(result["metrics"]["M3"]["status"], "pass")
+
+    def test_m1_uses_slot_collisions_plus_lagged_ticks_and_reports_breakdown(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            summary = "frames= 1000 slotCollisions= 2 staleStamp= 1 earlySlot= 1 slotEvents= 3 laggedTicks= 4"
+            _write_run(root, "T1", "G0", log=f"[VideoClock] summary {summary.replace('slotCollisions= 2', 'slotCollisions= 0').replace('staleStamp= 1', 'staleStamp= 0').replace('earlySlot= 1', 'earlySlot= 0').replace('slotEvents= 3', 'slotEvents= 0').replace('laggedTicks= 4', 'laggedTicks= 0')}\n")
+            _write_run(root, "T1", "G1", log=f"[VideoClock] summary {summary}\n")
+            result = evaluate_matrix(load_run_specs(_args(root)))
+            case = result["metrics"]["M1"]["details"]["cases"][0]
+            self.assertAlmostEqual(case["details"]["g1Ratio"], 0.006)
+            breakdown = case["details"]["g1Breakdown"][0]
+            self.assertEqual(breakdown["slotCollisions"], 2)
+            self.assertEqual(breakdown["staleStamp"], 1)
+            self.assertEqual(breakdown["earlySlot"], 1)
+            self.assertEqual(breakdown["laggedEvents"], 1)
+            self.assertEqual(breakdown["laggedTicks"], 4)
+            self.assertEqual(breakdown["laggedPlusEarly"], 2)
+
+    def test_m1_child_backend_requires_same_scenario_and_obvious_exact_delta(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            def write_summary(group: str, collisions: int, lagged: int) -> None:
+                _write_run(
+                    root,
+                    "T1",
+                    group,
+                    log=f"[VideoClock] summary frames= 1000 slotCollisions= {collisions} staleStamp= 0 earlySlot= {collisions} slotEvents= {collisions} laggedTicks= {lagged}\n",
+                )
+            write_summary("G0", 0, 0)
+            write_summary("G1", 0, 3)
+            write_summary("G2", 0, 2)
+            _write_run(root, "T2", "G1", log="[VideoClock] summary frames= 1000 slotCollisions= 0 staleStamp= 0 earlySlot= 0 slotEvents= 0 laggedTicks= 0\n")
+            _write_run(root, "T2", "G2", log="[VideoClock] summary frames= 1000 slotCollisions= 0 staleStamp= 0 earlySlot= 0 slotEvents= 0 laggedTicks= 0\n")
+            result = evaluate_matrix(load_run_specs(_args(root)))
+            self.assertEqual(result["activation"]["ChildProcessBackend"]["status"], "insufficient_data")
+            self.assertNotIn("T2", " ".join(result["activation"]["ChildProcessBackend"]["evidence"]))
+
+    def test_t4_seh_is_observed_and_requires_user_decision(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            _write_run(
+                root,
+                "T4",
+                "G1",
+                log="requestAbort stateChanged closeHandle\n",
+                faultKind="seh",
+                processTerminated=True,
+                mp4Finalized=False,
+            )
+            result = evaluate_matrix(load_run_specs(_args(root)))
+            self.assertEqual(result["metrics"]["M8"]["details"]["cases"][0]["status"], "observed")
+            self.assertEqual(result["activation"]["ChildProcessBackend"]["status"], "needs_user_decision")
+
+    def test_t4_log_substrings_do_not_guess_fault_kind(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            _write_run(
+                root,
+                "T4",
+                "G1",
+                log="requestAbort stateChanged closeHandle abort hang seh\n",
+                processTerminated=True,
+                mp4Finalized=False,
+            )
+            result = evaluate_matrix(load_run_specs(_args(root)))
+            self.assertEqual(result["metrics"]["M8"]["status"], "insufficient_data")
+            self.assertNotEqual(result["activation"]["ChildProcessBackend"]["status"], "needs_user_decision")
+
+    def test_m5_omission_can_fail_without_offline_srt_and_archive_is_yes(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            tokens = ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india", "juliet"]
+            reference = "\n\n".join(
+                f"{index}\n00:00:{index - 1:02d},000 --> 00:00:{index:02d},000\n{token}"
+                for index, token in enumerate(tokens, 1)
+            ) + "\n"
+            final = "1\n00:00:00,000 --> 00:00:01,000\nalpha\n"
+            _write_run(
+                root,
+                "T2",
+                "G1",
+                log=_normal_log(),
+                srt=final,
+                reference=reference,
+                durationSec=10,
+            )
+            result = evaluate_matrix(load_run_specs(_args(root)))
+            case = result["metrics"]["M5"]["details"]["cases"][0]
+            self.assertEqual(case["details"]["omission"]["status"], "fail")
+            self.assertEqual(case["details"]["cerDelta"]["status"], "insufficient_data")
+            self.assertEqual(result["activation"]["WavArchiveSink"]["status"], "yes")
+
+    def test_m5_missing_omission_evidence_keeps_archive_insufficient(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            _write_run(root, "T2", "G1", log=_normal_log())
+            result = evaluate_matrix(load_run_specs(_args(root)))
+            self.assertEqual(result["activation"]["WavArchiveSink"]["status"], "insufficient_data")
+
+    def test_m5_timestamped_reference_is_cut_to_recorded_duration(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            reference = (
+                "1\n00:00:00,000 --> 00:00:01,000\nfirst\n\n"
+                "2\n00:00:02,000 --> 00:00:03,000\nsecond\n"
+            )
+            final = "1\n00:00:00,000 --> 00:00:01,000\nfirst\n"
+            _write_run(root, "T2", "G1", log=_normal_log(), srt=final, reference=reference, durationSec=1)
+            result = evaluate_matrix(load_run_specs(_args(root)))
+            case = result["metrics"]["M5"]["details"]["cases"][0]
+            self.assertEqual(case["details"]["omission"]["status"], "pass")
+
+    def test_m9_text_alignment_ignores_extra_cue_split(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            reference = "1\n00:00:00,000 --> 00:00:06,000\nhello world\n"
+            output = (
+                "1\n00:00:00,000 --> 00:00:01,000\nhello\n\n"
+                "2\n00:00:05,000 --> 00:00:06,000\nworld\n"
+            )
+            _write_run(
+                root,
+                "T7",
+                "G1",
+                log=_normal_log(),
+                srt=output,
+                reference=reference,
+                durationSec=3600,
+                driftMs=[0],
+                cueCrossesPause=0,
+                pauseFinalLatenciesMs=[500],
+            )
+            result = evaluate_matrix(load_run_specs(_args(root)))
+            self.assertEqual(result["metrics"]["M9"]["status"], "pass")
+            self.assertEqual(result["activation"]["ITimelineMapper extension"]["status"], "no")
+
+    def test_m9_without_wall_clock_final_latency_is_insufficient(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            _write_run(
+                root,
+                "T7",
+                "G1",
+                log=_normal_log(),
+                cueStartErrorsMs=[0],
+                cueCrossesPause=0,
+                pauseIntervalsMs=[{"startMs": 5000, "endMs": 6000}],
+            )
+            result = evaluate_matrix(load_run_specs(_args(root)))
+            case = result["metrics"]["M9"]["details"]["cases"][0]
+            self.assertEqual(case["value"]["pauseFinalLatency"]["status"], "insufficient_data")
+            self.assertEqual(result["metrics"]["M9"]["status"], "insufficient_data")
+
+    def test_m4_sums_terminal_ticks_for_multiple_jobs(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            log = "\n".join(
+                [
+                    _tick(1000, received=1000, dropped=100, job=1),
+                    _tick(2000, received=1000, dropped=100, state="done", job=1),
+                    _tick(3000, received=1000, dropped=0, state="done", job=2),
+                ]
+            )
+            _write_run(root, "T2", "G1", log=log)
+            result = evaluate_matrix(load_run_specs(_args(root)))
+            case = result["metrics"]["M4"]["details"]["cases"][0]
+            self.assertAlmostEqual(case["value"]["ratio"], 0.05)
+            self.assertEqual(case["details"]["jobs"], 2)
+            self.assertEqual(case["value"]["received16k"], 2000)
+
+    def test_m4_truncated_job_is_insufficient(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            log = "\n".join([
+                _tick(1000, received=1000, dropped=100, state="done", job=1),
+                _tick(2000, received=1000, dropped=100, job=2),
+            ])
+            _write_run(root, "T2", "G1", log=log)
+            result = evaluate_matrix(load_run_specs(_args(root)))
+            self.assertEqual(result["metrics"]["M4"]["status"], "insufficient_data")
+            detail = result["metrics"]["M4"]["details"]["cases"][0]["details"]
+            self.assertIn("2", detail["runs"][0]["missingTerminalJobs"])
+
+    def test_invalid_rounds_are_excluded_from_metrics(self) -> None:
+        for flag in ("timedOut", "killed", "launchFailed"):
+            with self.subTest(flag=flag), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                _write_run(root, "T1", "G1", log=_normal_log(), **{flag: True})
+                result = evaluate_matrix(load_run_specs(_args(root)))
+                self.assertEqual(result["summary"]["validRunCount"], 0)
+                self.assertFalse(result["runs"][0]["valid"])
+                self.assertEqual(result["runs"][0]["invalidReason"], flag)
+
 
 
 def _args(root: Path):
