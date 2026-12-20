@@ -1155,6 +1155,68 @@ def _pause_mapping_intervals(run: RunSpec) -> list[tuple[float, float]]:
     return intervals
 
 
+def _pause_evidence_count(run: RunSpec) -> int:
+    counts: list[int] = []
+
+    planned = _run_metadata(run, "plannedPauseMsList")
+    if isinstance(planned, (list, tuple)):
+        counts.append(len(planned))
+    else:
+        planned_count = _as_number(planned)
+        if planned_count is not None and planned_count > 0:
+            counts.append(int(planned_count))
+
+    boundary_events = _run_metadata(run, "pauseBoundaryEvents")
+    if isinstance(boundary_events, list) and boundary_events:
+        pause_events = [
+            item
+            for item in boundary_events
+            if isinstance(item, Mapping)
+            and "pause" in str(item.get("kind", "")).casefold()
+            and "resume" not in str(item.get("kind", "")).casefold()
+        ]
+        counts.append(len(pause_events) if pause_events else (len(boundary_events) + 1) // 2)
+
+    raw_intervals = _run_metadata(run, "pauseIntervalsMs", "pauseIntervals")
+    if isinstance(raw_intervals, list):
+        counts.append(len(raw_intervals))
+    elif isinstance(raw_intervals, Mapping):
+        counts.append(1)
+
+    raw_boundaries = _run_metadata(run, "pauseBoundariesMs", "pauseBoundaries")
+    if isinstance(raw_boundaries, list) and raw_boundaries:
+        if all(isinstance(item, Mapping) for item in raw_boundaries):
+            counts.append(len(raw_boundaries))
+        else:
+            counts.append((len(raw_boundaries) + 1) // 2)
+
+    metadata_count = _as_number(
+        _run_metadata(
+            run,
+            "pauseCount",
+            "pause_count",
+            "pauseCountObserved",
+            "pauseCountExpected",
+            "pauseCountTotal",
+            "actualPauseCount",
+        )
+    )
+    if metadata_count is not None and metadata_count > 0:
+        counts.append(int(metadata_count))
+
+    return max(counts, default=0)
+
+
+def _continuous_output_ms(output_ms: float, pause_intervals: Sequence[tuple[float, float]]) -> float:
+    accumulated_wall_duration = 0.0
+    for continuous_start, wall_duration in sorted(pause_intervals, key=lambda item: item[0]):
+        media_start = continuous_start - accumulated_wall_duration
+        if output_ms < media_start:
+            break
+        accumulated_wall_duration += wall_duration
+    return output_ms + accumulated_wall_duration
+
+
 def ref_to_media(
     reference_ms: float,
     offset_ms: float,
@@ -1173,24 +1235,86 @@ def _estimate_reference_offset(
     reference_cues: Sequence[Mapping[str, Any]],
     output_cues: Sequence[Mapping[str, Any]],
     first_pause_ms: float,
+    pause_intervals: Sequence[tuple[float, float]] = (),
+    details: dict[str, Any] | None = None,
 ) -> float | None:
-    """Match the unpaused output prefix before any missing pause text can bias the offset."""
+    """Estimate the reference-to-output clock offset from ordered text matches."""
 
     prefix = [cue for cue in output_cues if cue["begin_ms"] < first_pause_ms]
-    if not prefix:
+    all_output = list(output_cues)
+    candidate_outputs: list[list[Mapping[str, Any]]] = []
+    if prefix:
+        candidate_outputs.append(prefix)
+    if all_output and all_output != prefix:
+        candidate_outputs.append(all_output)
+    if not candidate_outputs:
+        if details is not None:
+            details["offsetSamples"] = 0
         return None
-    reference_cues = [cue for cue in reference_cues if cue["begin_ms"] < first_pause_ms]
-    reference = [_normalise_text(cue["text"]) for cue in reference_cues]
-    output = [_normalise_text(cue["text"]) for cue in prefix]
-    anchors = difflib.SequenceMatcher(None, reference, output, autojunk=False)
-    offsets = [
-        reference_cues[ref_index + index]["begin_ms"] - prefix[out_index + index]["begin_ms"]
-        for ref_index, out_index, size in anchors.get_matching_blocks()
-        for index in range(size) if reference[ref_index + index]
-    ]
-    if not offsets:
-        matches, _, _ = _align_cues(reference_cues, prefix)
-        offsets = [match["referenceStartMs"] - match["outputStartMs"] for match in matches]
+
+    def exact_offsets(candidate: Sequence[Mapping[str, Any]]) -> list[float]:
+        reference_entries = [
+            (index, _normalise_text(str(cue.get("text", ""))))
+            for index, cue in enumerate(reference_cues)
+        ]
+        reference_entries = [entry for entry in reference_entries if entry[1]]
+        output_entries = [
+            (index, _normalise_text(str(cue.get("text", ""))))
+            for index, cue in enumerate(candidate)
+        ]
+        output_entries = [entry for entry in output_entries if entry[1]]
+        if not reference_entries or not output_entries:
+            return []
+        anchors = difflib.SequenceMatcher(
+            None,
+            [entry[1] for entry in reference_entries],
+            [entry[1] for entry in output_entries],
+            autojunk=False,
+        )
+        offsets: list[float] = []
+        for reference_index, output_index, size in anchors.get_matching_blocks():
+            for index in range(size):
+                reference_cue = reference_cues[reference_entries[reference_index + index][0]]
+                output_cue = candidate[output_entries[output_index + index][0]]
+                offsets.append(
+                    float(reference_cue["begin_ms"])
+                    - _continuous_output_ms(float(output_cue["begin_ms"]), pause_intervals)
+                )
+        return offsets
+
+    exact_candidates = [exact_offsets(candidate) for candidate in candidate_outputs]
+    offsets = max(exact_candidates, key=len, default=[])
+    if len(offsets) < 3:
+        fuzzy_candidates: list[list[float]] = []
+        for candidate in candidate_outputs:
+            matches, _, _ = _align_cues(reference_cues, candidate)
+            fuzzy_offsets: list[float] = []
+            for match in matches:
+                reference_index = int(match["referenceIndex"])
+                reference_count = int(match["referenceCount"])
+                output_index = int(match["outputIndex"])
+                output_count = int(match["outputCount"])
+                if not any(
+                    _normalise_text(str(reference_cues[index].get("text", "")))
+                    for index in range(reference_index, reference_index + reference_count)
+                ) or not any(
+                    _normalise_text(str(candidate[index].get("text", "")))
+                    for index in range(output_index, output_index + output_count)
+                ):
+                    continue
+                fuzzy_offsets.append(
+                    float(match["referenceStartMs"])
+                    - _continuous_output_ms(float(match["outputStartMs"]), pause_intervals)
+                )
+            fuzzy_candidates.append(fuzzy_offsets)
+        fuzzy_offsets = max(fuzzy_candidates, key=len, default=[])
+        if len(fuzzy_offsets) > len(offsets):
+            offsets = fuzzy_offsets
+
+    if details is not None:
+        details["offsetSamples"] = len(offsets)
+    if len(offsets) < 3:
+        return None
     return _percentile(offsets, 50)
 
 
@@ -1206,16 +1330,30 @@ def _reference_cues_for_run(
     if not reference_cues:
         return []
     pause_intervals = _pause_mapping_intervals(run)
+    pause_evidence_count = _pause_evidence_count(run)
+    details["pauseIntervalsUsed"] = len(pause_intervals)
+    details["pauseEvidenceCount"] = pause_evidence_count
     offset_ms = _as_number(_run_metadata(run, "referenceOffsetMs", "reference_offset_ms"))
+    if pause_evidence_count > len(pause_intervals):
+        details["mappingStatus"] = "insufficient_data"
+        details["reason"] = "pause mapping evidence incomplete"
+        return []
     if offset_ms is None:
         if output_cues is None:
             output_cues = parse_srt(run.srt_path)
         first_pause_ms = pause_intervals[0][0] if pause_intervals else math.inf
-        offset_ms = _estimate_reference_offset(reference_cues, output_cues, first_pause_ms)
+        offset_ms = _estimate_reference_offset(
+            reference_cues,
+            output_cues,
+            first_pause_ms,
+            pause_intervals,
+            details,
+        )
         details["estimatedOffsetMs"] = offset_ms
         if offset_ms is None:
-            offset_ms = 0.0
-            details["estimatedOffsetMs"] = 0.0
+            details["mappingStatus"] = "insufficient_data"
+            details["reason"] = "cannot estimate reference offset"
+            return []
     else:
         details["referenceOffsetMs"] = offset_ms
 
@@ -1237,8 +1375,8 @@ def _reference_cues_for_run(
         if duration_ms is not None:
             end = min(end, duration_ms)
         mapped.append(dict(cue, begin_ms=max(0, round(begin)), end_ms=round(end)))
-    details["pauseIntervalsUsed"] = len(pause_intervals)
     details["droppedReferenceCuesDuringPause"] = dropped_during_pause
+    details["mappingStatus"] = "mapped"
     return mapped
 
 
@@ -1305,7 +1443,12 @@ def _evaluate_m5(runs: Sequence[RunSpec], match_threshold: float) -> dict[str, A
             cues = parse_srt(run.srt_path)
             timestamped_cues, reference_details = _reference_analysis_for_run(run, cues)
             reference_mappings.append({"run": run.key, **reference_details})
-            if timestamped_cues:
+            if reference_details.get("mappingStatus") == "insufficient_data":
+                reference = []
+                omission_missing = True
+                cer_missing = True
+                omission_reason = str(reference_details.get("reason") or "reference mapping is incomplete")
+            elif timestamped_cues:
                 reference = [str(cue["text"]) for cue in timestamped_cues if str(cue["text"]).strip()]
             elif reference_details.get("timestamped") is False and (
                 run.reference_path is not None or run.reference_inline is not None
@@ -1719,18 +1862,33 @@ def _evaluate_m9(runs: Sequence[RunSpec]) -> dict[str, Any]:
         unmatched_reference = 0
         unmatched_output = 0
         mapping_details: dict[str, Any] = {}
-        if not errors:
+        pause_intervals = _pause_mapping_intervals(run)
+        pause_evidence_count = _pause_evidence_count(run)
+        pause_mapping_reason = ""
+        if pause_evidence_count > len(pause_intervals):
+            pause_mapping_reason = "pause mapping evidence incomplete"
+            mapping_details = {
+                "mappingStatus": "insufficient_data",
+                "reason": pause_mapping_reason,
+                "pauseIntervalsUsed": len(pause_intervals),
+                "pauseEvidenceCount": pause_evidence_count,
+            }
+        if not pause_mapping_reason:
             output_cues = parse_srt(run.srt_path)
             reference_cues = parse_srt(run.reference_path) if run.reference_path else []
             if output_cues and reference_cues:
                 mapping_details = {}
                 mapped_reference_cues = _reference_cues_for_run(run, output_cues, mapping_details)
-                matches, unmatched_reference, unmatched_output = _align_cues(mapped_reference_cues, output_cues)
-                matched_count = len(matches)
-                errors = [
-                    abs(float(match["outputStartMs"]) - float(match["referenceStartMs"]))
-                    for match in matches
-                ]
+                if mapping_details.get("reason"):
+                    pause_mapping_reason = str(mapping_details["reason"])
+                elif not errors:
+                    matches, unmatched_reference, unmatched_output = _align_cues(mapped_reference_cues, output_cues)
+                    matched_count = len(matches)
+                    errors = [
+                        abs(float(match["outputStartMs"]) - float(match["referenceStartMs"]))
+                        for match in matches
+                    ]
+        mapping_reason = str(mapping_details.get("reason", ""))
         intervals = _pause_intervals(run)
         explicit_crossings = _run_metadata(run, "cueCrossesPause", "cue_crosses_pause", "pauseCrossings")
         crossing_count: int | None = None
@@ -1748,16 +1906,27 @@ def _evaluate_m9(runs: Sequence[RunSpec]) -> dict[str, Any]:
                 if cue["begin_ms"] < end and cue["end_ms"] > start
             )
         latency = _pause_final_latencies(run)
-        timing_status = "insufficient_data" if not errors else ("pass" if max(errors) <= 30 else "fail")
+        timing_status = (
+            "insufficient_data"
+            if mapping_reason
+            else "insufficient_data"
+            if not errors
+            else "pass"
+            if max(errors) <= 30
+            else "fail"
+        )
         crossing_status = "insufficient_data" if crossing_count is None else ("pass" if crossing_count == 0 else "fail")
         latency_status = "insufficient_data" if not latency else ("pass" if max(latency) <= 1000 else "fail")
-        run_status = (
-            "fail"
-            if "fail" in {timing_status, crossing_status, latency_status}
-            else "insufficient_data"
-            if "insufficient_data" in {timing_status, crossing_status, latency_status}
-            else "pass"
-        )
+        if mapping_reason:
+            run_status = "insufficient_data"
+        else:
+            run_status = (
+                "fail"
+                if "fail" in {timing_status, crossing_status, latency_status}
+                else "insufficient_data"
+                if "insufficient_data" in {timing_status, crossing_status, latency_status}
+                else "pass"
+            )
         value = {
             "maxCueStartErrorMs": max(errors) if errors else None,
             "cueCrossings": crossing_count,
@@ -1775,7 +1944,8 @@ def _evaluate_m9(runs: Sequence[RunSpec]) -> dict[str, Any]:
                 run_status,
                 value,
                 {"cueStartErrorMs": 30, "cueCrossings": 0, "finalAfterPauseMs": 1000},
-                f"{run.key}: cue timing/pause evidence incomplete" if run_status == "insufficient_data" else "",
+                mapping_reason
+                or (f"{run.key}: cue timing/pause evidence incomplete" if run_status == "insufficient_data" else ""),
                 run=run.key,
             )
         )
@@ -1784,19 +1954,34 @@ def _evaluate_m9(runs: Sequence[RunSpec]) -> dict[str, Any]:
     if not long_runs:
         cases.append(_metric("insufficient_data", reason="no 60-minute run for drift check"))
     for run in long_runs:
+        pause_intervals = _pause_mapping_intervals(run)
+        pause_evidence_count = _pause_evidence_count(run)
+        if pause_evidence_count > len(pause_intervals):
+            cases.append(_metric("insufficient_data", reason="pause mapping evidence incomplete", run=run.key))
+            continue
         drift_values = _list_numbers(_run_metadata(run, "driftMs", "timelineDriftMs", "drift"))
         matched_drift: list[float] = []
-        if not drift_values and run.srt_path and run.reference_path:
+        if run.srt_path and run.reference_path:
             output = parse_srt(run.srt_path)
             reference = parse_srt(run.reference_path) if run.reference_path else []
-            if output and reference:
-                mapping_details = {}
+            if reference:
+                mapping_details: dict[str, Any] = {}
                 mapped_reference = _reference_cues_for_run(run, output, mapping_details)
-                matches, _, _ = _align_cues(mapped_reference, output)
-                for match in matches:
-                    reference_start = float(match["referenceStartMs"])
-                    if abs(reference_start - 3_600_000.0) <= 120_000.0:
-                        matched_drift.append(abs(float(match["outputStartMs"]) - reference_start))
+                if mapping_details.get("reason"):
+                    cases.append(
+                        _metric(
+                            "insufficient_data",
+                            reason=str(mapping_details["reason"]),
+                            run=run.key,
+                        )
+                    )
+                    continue
+                if not drift_values and output and mapped_reference:
+                    matches, _, _ = _align_cues(mapped_reference, output)
+                    for match in matches:
+                        reference_start = float(match["referenceStartMs"])
+                        if abs(reference_start - 3_600_000.0) <= 120_000.0:
+                            matched_drift.append(abs(float(match["outputStartMs"]) - reference_start))
         values = drift_values or matched_drift
         if values:
             median = _percentile(values, 50)
@@ -1988,7 +2173,25 @@ def _evaluate_activation(runs: Sequence[RunSpec], metrics: Mapping[str, Mapping[
         refine_evidence.append("depends on WavArchiveSink")
     refine_status = "yes" if refine_evidence else ("insufficient_data" if refine_insufficient else "no")
 
-    timeline_status = "yes" if _bool_trigger(m9) else ("insufficient_data" if m9.get("status") == "insufficient_data" else "no")
+    mapping_incomplete = any(
+        case.get("reason") in {"cannot estimate reference offset", "pause mapping evidence incomplete"}
+        or (
+            isinstance(case.get("value"), Mapping)
+            and isinstance(case["value"].get("referenceMapping"), Mapping)
+            and case["value"]["referenceMapping"].get("reason")
+            in {"cannot estimate reference offset", "pause mapping evidence incomplete"}
+        )
+        for case in m9.get("details", {}).get("cases", [])
+    )
+    timeline_status = (
+        "insufficient_data"
+        if mapping_incomplete
+        else "yes"
+        if _bool_trigger(m9)
+        else "insufficient_data"
+        if m9.get("status") == "insufficient_data"
+        else "no"
+    )
     timeline_evidence = ["M9 timeline threshold failed"] if timeline_status == "yes" else []
 
     calibration_evidence: list[str] = []

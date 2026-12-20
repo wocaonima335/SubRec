@@ -12,7 +12,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from obs_gap_eval import evaluate_matrix, load_run_specs, parse_log_text, render_markdown
+from obs_gap_eval import evaluate_matrix, load_run_specs, parse_log_text, ref_to_media, render_markdown
 
 
 SRT_HELLO = """1
@@ -41,6 +41,34 @@ def _srt_cues(cues: list[tuple[int, int, str]]) -> str:
         f"{index}\n{_format_srt_time(begin)} --> {_format_srt_time(end)}\n{text}"
         for index, (begin, end, text) in enumerate(cues, 1)
     ) + "\n"
+
+
+def _offset_t7_cues(offset_ms: int, pauses: list[dict[str, int]]) -> tuple[str, str]:
+    pause_mapping: list[tuple[float, float]] = []
+    accumulated_wall = 0
+    for pause in pauses:
+        wall_duration = pause["wallDurationMs"]
+        pause_mapping.append((pause["startMs"] + accumulated_wall, wall_duration))
+        accumulated_wall += wall_duration
+
+    reference_cues: list[tuple[int, int, str]] = []
+    output_cues: list[tuple[int, int, str]] = []
+    for reference_begin in range(0, 1_200_000, 10_000):
+        reference_end = reference_begin + 500
+        continuous_begin = reference_begin - offset_ms
+        continuous_end = reference_end - offset_ms
+        if any(
+            continuous_begin < start + duration and continuous_end > start
+            for start, duration in pause_mapping
+        ):
+            continue
+        output_begin = round(ref_to_media(reference_begin, offset_ms, pause_mapping))
+        if output_begin < 0 or output_begin >= 1_200_000:
+            continue
+        text = f"cue {reference_begin}"
+        reference_cues.append((reference_begin, reference_end, text))
+        output_cues.append((output_begin, output_begin + 500, text))
+    return _srt_cues(output_cues), _srt_cues(reference_cues)
 
 
 def _remove_process_termination(manifest_path: Path, exit_code: int) -> None:
@@ -146,6 +174,7 @@ def _build_passing_matrix(root: Path) -> None:
             reference=SRT_HELLO,
             offline=SRT_HELLO,
             memory="timestamp,private_bytes,asr_increment_bytes\n0,100000000,100000000\n3600,150000000,120000000\n",
+            referenceOffsetMs=0,
             driftMs=[0],
         )
     for scenario in ("T2", "T3"):
@@ -157,6 +186,7 @@ def _build_passing_matrix(root: Path) -> None:
             srt=SRT_HELLO,
             reference=SRT_HELLO,
             offline=SRT_HELLO,
+            referenceOffsetMs=0,
         )
     _write_run(
         root,
@@ -181,7 +211,16 @@ def _build_passing_matrix(root: Path) -> None:
         log=_normal_log(),
         srt=SRT_PAUSE,
         reference=SRT_PAUSE,
-        pauseBoundariesMs=[{"startMs": 5000, "endMs": 6000}],
+        pauseIntervalsMs=[
+            {
+                "startMs": 5000,
+                "endMs": 5000,
+                "startWallMs": 10000,
+                "endWallMs": 10500,
+                "wallDurationMs": 500,
+            }
+        ],
+        referenceOffsetMs=0,
         cueStartErrorsMs=[0, 0],
         pauseFinalLatenciesMs=[500],
         durationSec=3600,
@@ -316,6 +355,7 @@ class ObsGapEvalTests(unittest.TestCase):
                 srt="1\n00:00:00,000 --> 00:00:01,000\nWrong\n",
                 reference="1\n00:00:00,000 --> 00:00:01,000\nA long reference sentence\n",
                 offline="1\n00:00:00,000 --> 00:00:01,000\nA long reference sentence\n",
+                referenceOffsetMs=0,
             )
             result = evaluate_matrix(load_run_specs(_args(root)))
             self.assertEqual(result["activation"]["ArchiveRefineFinalizer"]["status"], "yes")
@@ -346,6 +386,7 @@ class ObsGapEvalTests(unittest.TestCase):
                 srt=SRT_HELLO,
                 reference=SRT_HELLO,
                 offline=SRT_HELLO,
+                referenceOffsetMs=0,
             )
             result = evaluate_matrix(load_run_specs(_args(root)))
             self.assertEqual(result["activation"]["LagPolicy calibration only"]["status"], "yes")
@@ -552,6 +593,7 @@ class ObsGapEvalTests(unittest.TestCase):
                 srt=final,
                 reference=reference,
                 durationSec=10,
+                referenceOffsetMs=0,
             )
             result = evaluate_matrix(load_run_specs(_args(root)))
             case = result["metrics"]["M5"]["details"]["cases"][0]
@@ -574,7 +616,16 @@ class ObsGapEvalTests(unittest.TestCase):
                 "2\n00:00:02,000 --> 00:00:03,000\nsecond\n"
             )
             final = "1\n00:00:00,000 --> 00:00:01,000\nfirst\n"
-            _write_run(root, "T2", "G1", log=_normal_log(), srt=final, reference=reference, durationSec=1)
+            _write_run(
+                root,
+                "T2",
+                "G1",
+                log=_normal_log(),
+                srt=final,
+                reference=reference,
+                durationSec=1,
+                referenceOffsetMs=0,
+            )
             result = evaluate_matrix(load_run_specs(_args(root)))
             case = result["metrics"]["M5"]["details"]["cases"][0]
             self.assertEqual(case["details"]["omission"]["status"], "pass")
@@ -595,6 +646,7 @@ class ObsGapEvalTests(unittest.TestCase):
                 srt=output,
                 reference=reference,
                 durationSec=3600,
+                referenceOffsetMs=0,
                 driftMs=[0],
                 cueCrossesPause=0,
                 pauseFinalLatenciesMs=[500],
@@ -743,6 +795,87 @@ class ObsGapEvalTests(unittest.TestCase):
                 self.assertEqual(mapping["estimatedOffsetMs"], 300.0)
                 self.assertEqual(mapping["droppedReferenceCuesDuringPause"], pause_count)
                 self.assertEqual(result["activation"]["ITimelineMapper extension"]["status"], "no")
+
+    def test_t7_reference_offset_beyond_first_pause_is_estimated_in_both_directions(self) -> None:
+        pauses = [
+            {
+                "startMs": 109_000,
+                "endMs": 109_000,
+                "startWallMs": 10_000,
+                "endWallMs": 11_000,
+                "wallDurationMs": 1_000,
+            }
+        ]
+        for offset_ms in (120_000, -120_000):
+            with self.subTest(offset_ms=offset_ms), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                output, reference = _offset_t7_cues(offset_ms, pauses)
+                _write_run(
+                    root,
+                    "T7",
+                    "G1",
+                    log=_normal_log(),
+                    srt=output,
+                    reference=reference,
+                    durationSec=3600,
+                    pauseIntervalsMs=pauses,
+                    plannedPauseMsList=[1000],
+                    cueCrossesPause=0,
+                    pauseFinalLatenciesMs=[100],
+                    driftMs=[0],
+                )
+                result = evaluate_matrix(load_run_specs(_args(root)))
+                case = result["metrics"]["M9"]["details"]["cases"][0]
+                mapping = case["value"]["referenceMapping"]
+                self.assertEqual(case["value"]["cueTiming"]["status"], "pass")
+                self.assertAlmostEqual(mapping["estimatedOffsetMs"], offset_ms, delta=1)
+                self.assertGreaterEqual(mapping["offsetSamples"], 3)
+                self.assertNotEqual(result["activation"]["ITimelineMapper extension"]["status"], "yes")
+
+    def test_t7_pause_mapping_with_missing_wall_clock_is_insufficient(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            _write_run(
+                root,
+                "T7",
+                "G1",
+                log=_normal_log(),
+                cueStartErrorsMs=[0],
+                cueCrossesPause=0,
+                pauseFinalLatenciesMs=[100],
+                pauseIntervalsMs=[{"startMs": 109_000, "endMs": 109_000}],
+                plannedPauseMsList=[1000],
+            )
+            result = evaluate_matrix(load_run_specs(_args(root)))
+            case = result["metrics"]["M9"]["details"]["cases"][0]
+            self.assertEqual(result["metrics"]["M9"]["status"], "insufficient_data")
+            self.assertEqual(case["reason"], "pause mapping evidence incomplete")
+            self.assertNotEqual(result["activation"]["ITimelineMapper extension"]["status"], "yes")
+
+    def test_t7_reference_offset_with_too_few_samples_is_insufficient(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            one_cue = "1\n00:00:00,000 --> 00:00:01,000\nonly cue\n"
+            _write_run(
+                root,
+                "T7",
+                "G1",
+                log=_normal_log(),
+                srt=one_cue,
+                reference=one_cue,
+                durationSec=3600,
+                cueCrossesPause=0,
+                pauseFinalLatenciesMs=[100],
+                driftMs=[0],
+            )
+            result = evaluate_matrix(load_run_specs(_args(root)))
+            case = result["metrics"]["M9"]["details"]["cases"][0]
+            mapping = case["value"]["referenceMapping"]
+            self.assertEqual(result["metrics"]["M9"]["status"], "insufficient_data")
+            self.assertEqual(case["reason"], "cannot estimate reference offset")
+            self.assertNotEqual(mapping["estimatedOffsetMs"], 0.0)
+            self.assertLess(mapping["offsetSamples"], 3)
+            self.assertNotEqual(result["activation"]["ITimelineMapper extension"]["status"], "yes")
 
     def test_plain_text_reference_without_safe_duration_is_insufficient(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
