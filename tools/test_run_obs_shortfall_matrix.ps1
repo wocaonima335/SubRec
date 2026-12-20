@@ -57,7 +57,42 @@ function Assert-TestThrows {
     if (-not $thrown) { throw "ASSERT FAILED: $Message; no error was thrown" }
 }
 
+function Get-TestPowerShellExecutable {
+    foreach ($name in @("pwsh", "pwsh.exe", "powershell.exe", "powershell")) {
+        $candidate = Join-Path $PSHOME $name
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) { return $candidate }
+    }
+    $commandLine = [Environment]::GetCommandLineArgs()
+    if ($commandLine.Count -gt 0 -and [System.IO.Path]::GetExtension($commandLine[0]) -ne ".dll" -and (Test-Path -LiteralPath $commandLine[0] -PathType Leaf)) {
+        return $commandLine[0]
+    }
+    foreach ($name in @("pwsh", "powershell")) {
+        $command = Get-Command $name -ErrorAction SilentlyContinue
+        if ($command -and $command.Source) { return $command.Source }
+    }
+    throw "Unable to locate a PowerShell executable for offline script tests."
+}
+
+function Invoke-MatrixDryRun {
+    param([string]$UiModeValue = "", [string]$OutputPath)
+    $arguments = @(
+        "-NoProfile",
+        "-File", $scriptPath,
+        "-DryRun",
+        "-Scenario", "T6",
+        "-Group", "G0",
+        "-OutputRoot", $OutputPath
+    )
+    if ($UiModeValue) { $arguments += @("-UiMode", $UiModeValue) }
+    $output = @(& $script:PowerShellExecutable @arguments 2>&1)
+    return [pscustomobject]@{
+        ExitCode = $LASTEXITCODE
+        Text = (($output | ForEach-Object { [string]$_ }) -join "`n")
+    }
+}
+
 $scriptPath = Join-Path $PSScriptRoot "run_obs_shortfall_matrix.ps1"
+$script:PowerShellExecutable = Get-TestPowerShellExecutable
 $tokens = $null
 $parseErrors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($scriptPath, [ref]$tokens, [ref]$parseErrors)
@@ -95,6 +130,64 @@ foreach ($name in @("USERNAME", "USERDOMAIN", "COMPUTERNAME", "SystemRoot")) {
 }
 
 try {
+    $defaultDryRunRoot = Join-Path $script:TestRoot "dry-run-default"
+    $defaultDryRun = Invoke-MatrixDryRun -OutputPath $defaultDryRunRoot
+    Assert-TestEqual -Actual $defaultDryRun.ExitCode -Expected 0 -Message "default UiMode DryRun succeeds"
+    Assert-TestTrue -Condition ($defaultDryRun.Text -match '(?m)^UiMode:\s*new\s*$') -Message "default UiMode is new in DryRun output"
+    Assert-TestTrue -Condition (-not (Test-Path -LiteralPath $defaultDryRunRoot)) -Message "default DryRun does not create OutputRoot"
+
+    $oldDryRunRoot = Join-Path $script:TestRoot "dry-run-old"
+    $oldDryRun = Invoke-MatrixDryRun -UiModeValue "old" -OutputPath $oldDryRunRoot
+    Assert-TestEqual -Actual $oldDryRun.ExitCode -Expected 0 -Message "old UiMode DryRun succeeds"
+    Assert-TestTrue -Condition ($oldDryRun.Text -match '(?m)^UiMode:\s*old\s*$') -Message "explicit old UiMode is in DryRun output"
+    Assert-TestTrue -Condition (-not (Test-Path -LiteralPath $oldDryRunRoot)) -Message "old DryRun does not create OutputRoot"
+
+    $invalidDryRunRoot = Join-Path $script:TestRoot "dry-run-invalid"
+    $invalidDryRun = Invoke-MatrixDryRun -UiModeValue "bogus" -OutputPath $invalidDryRunRoot
+    Assert-TestTrue -Condition ($invalidDryRun.ExitCode -ne 0) -Message "invalid UiMode is rejected"
+    Assert-TestTrue -Condition ($invalidDryRun.Text -match '(?i)UiMode|ValidateSet|Cannot validate argument') -Message "invalid UiMode reports parameter validation"
+    Assert-TestTrue -Condition (-not (Test-Path -LiteralPath $invalidDryRunRoot)) -Message "invalid UiMode does not create OutputRoot"
+
+    $wrapperRoot = Join-Path $script:TestRoot "wrappers"
+    New-Item -ItemType Directory -Path $wrapperRoot -Force | Out-Null
+    $SubRecPath = Join-Path $wrapperRoot "appSubRec.exe"
+    $SubRecArguments = ""
+    $WaitTimeoutSec = 60
+    $PauseMs = 10000
+    $wrapperItem = [pscustomobject]@{ Scenario = "T1"; Group = "G1"; Run = 1; DurationSec = 1 }
+    foreach ($mode in @("new", "old")) {
+        $UiMode = $mode
+        $wrapperPath = Join-Path $wrapperRoot ("run-wrapper-{0}.ps1" -f $mode)
+        New-AutoTestWrapper -Item $wrapperItem -WrapperPath $wrapperPath -OutputFile (Join-Path $wrapperRoot "record.mp4") `
+            -LogPath (Join-Path $wrapperRoot "SubRec.log") -ExitCodePath (Join-Path $wrapperRoot "wrapper.exitcode") `
+            -PidPath (Join-Path $wrapperRoot "run.pid") -WorkingDirectory $wrapperRoot
+        $wrapperText = [System.IO.File]::ReadAllText($wrapperPath)
+        $expectedUiAssignment = [regex]::Escape('$env:SUBREC_AUTOTEST_UI = ' + (Quote-PowerShellLiteral -Value $mode))
+        Assert-TestTrue -Condition ($wrapperText -match ("(?m)^" + $expectedUiAssignment + "$")) -Message ("{0} wrapper sets SUBREC_AUTOTEST_UI" -f $mode)
+    }
+
+    $OutputRoot = Join-Path $script:TestRoot "manifest-output"
+    New-Item -ItemType Directory -Path $OutputRoot -Force | Out-Null
+    $UiMode = "new"
+    $manifestItem = [pscustomobject]@{ Scenario = "T1"; Group = "G1"; Run = 1; DurationSec = 1 }
+    $manifestRunDir = Join-Path $OutputRoot "T1\G1\run01"
+    $manifestPath = Collect-RunArtifacts -Item $manifestItem -StartedUtc ([datetime]::UtcNow.AddSeconds(-1)) -EndedUtc ([datetime]::UtcNow) `
+        -RunDir $manifestRunDir -LogPath (Join-Path $manifestRunDir "SubRec.log") -OutputFile (Join-Path $manifestRunDir "artifacts\record.mp4") `
+        -SourceRoot "" -ExitCode 0 -ExitCodeKnown $false -TaskResult $null -ExitCodeHex "" -TaskResultHex "" `
+        -TimedOut $false -Killed $false -PlannedPauseMs @() -ReferencePath "" -OfflinePath "" -MemoryPath "" `
+        -FaultKindValue "" -DllScenarioValue "" -PreparationNote ""
+    $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+    Assert-TestEqual -Actual $manifest.uiMode -Expected "new" -Message "run manifest records new uiMode"
+    Assert-TestEqual -Actual $manifest.metadata.uiMode -Expected "new" -Message "run manifest metadata records new uiMode"
+
+    $UiMode = "old"
+    $t6Item = [pscustomobject]@{ Scenario = "T6"; Group = "G0"; Run = 1; DurationSec = 0 }
+    $t6RunDir = Join-Path $OutputRoot "T6\G0\run01"
+    $t6ManifestPath = New-T6Manifest -Item $t6Item -RunDir $t6RunDir
+    $t6Manifest = Get-Content -LiteralPath $t6ManifestPath -Raw | ConvertFrom-Json
+    Assert-TestEqual -Actual $t6Manifest.uiMode -Expected "old" -Message "T6 manifest records old uiMode"
+    Assert-TestEqual -Actual $t6Manifest.metadata.uiMode -Expected "old" -Message "T6 manifest metadata records old uiMode"
+
     $env:USERNAME = "alice"
     $env:USERDOMAIN = "CORP"
     $env:COMPUTERNAME = "PC3"

@@ -10,6 +10,8 @@ param(
     [string]$OutputRoot = (Join-Path $PSScriptRoot "..\obs-p6-matrix"),
     [string]$SubRecPath = "",
     [string]$SubRecArguments = "",
+    [ValidateSet("new", "old")]
+    [string]$UiMode = "new",
     [string]$AppOutputRoot = "",
     [ValidateSet("registry", "ini", "both")]
     [string]$SettingsBackend = "registry",
@@ -33,6 +35,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+$UiMode = $UiMode.ToLowerInvariant()
 $RegistryTreeRoot = "HKCU:\Software\SubRec"
 $RegistryRoot = "HKCU:\Software\SubRec\SubRec"
 $RegistryExportRoot = "HKCU\Software\SubRec"
@@ -812,6 +815,7 @@ function New-AutoTestWrapper {
         ('$pidPath = ' + (Quote-PowerShellLiteral -Value $PidPath)),
         ('$waitTimeoutMs = ' + ([string]([int64]$WaitTimeoutSec * 1000))),
         ('$env:SUBREC_AUTOTEST_SCENARIO = ' + (Quote-PowerShellLiteral -Value $runtime.Scenario)),
+        ('$env:SUBREC_AUTOTEST_UI = ' + (Quote-PowerShellLiteral -Value $UiMode)),
         ('$env:SUBREC_AUTOTEST_OUTPUT = ' + (Quote-PowerShellLiteral -Value $OutputFile)),
         ('$env:SUBREC_LOG_FILE = ' + (Quote-PowerShellLiteral -Value $LogPath)),
         ('$env:SUBREC_AUTOTEST_QUIT_MS = ' + (Quote-PowerShellLiteral -Value ([string]$quitMs))),
@@ -1297,6 +1301,7 @@ function Collect-RunArtifacts {
     $pauseEvidence = if ($Item.Scenario -eq "T7") { Get-PauseEvidence -LogPath $LogPath -PlannedPauseMs $PlannedPauseMs } else { @{} }
     $launchFailed = (Test-Path -LiteralPath ($RunDir + "\wrapper.exitcode.error") -PathType Leaf) -or ($ExitCodeKnown -and $ExitCode -eq 125)
     $metadata = [ordered]@{
+        uiMode = $UiMode
         faultKind = $FaultKindValue
         dllScenario = $DllScenarioValue
         configuredDurationSec = $Item.DurationSec
@@ -1331,6 +1336,7 @@ function Collect-RunArtifacts {
         scenario = $Item.Scenario
         group = $Item.Group
         run = $Item.Run
+        uiMode = $UiMode
         startedUtc = $StartedUtc.ToString("o")
         endedUtc = $EndedUtc.ToString("o")
         durationSec = [math]::Round(($EndedUtc - $StartedUtc).TotalSeconds, 3)
@@ -1372,6 +1378,7 @@ function New-T6Manifest {
         }
     }
     $metadata = [ordered]@{
+        uiMode = $UiMode
         pendingManual = $true
         sourceRuns = $sourceRuns
         preparationNote = "Provide one offline full-recognition SRT for each source run; this manifest intentionally does not copy a global latest file."
@@ -1381,6 +1388,7 @@ function New-T6Manifest {
         scenario = "T6"
         group = $Item.Group
         run = $Item.Run
+        uiMode = $UiMode
         startedUtc = [datetime]::UtcNow.ToString("o")
         endedUtc = [datetime]::UtcNow.ToString("o")
         durationSec = 0
@@ -1398,6 +1406,7 @@ function Show-Plan {
     Write-Host "OBS P6 matrix plan (DryRun=$DryRun)" -ForegroundColor Cyan
     Write-Host "DryRun performs no registry/INI backup, setting change, task registration, process start, or artifact write."
     Write-Host ("Settings backend: {0}; Repeat=0 means the section 6.2 default counts; DurationSec=0 means per-scenario defaults." -f $SettingsBackend)
+    Write-Host ("UiMode: {0}" -f $UiMode)
     $taskUsers = @(Resolve-InteractiveTaskUser)
     if ($taskUsers.Count -gt 0) {
         Write-Host ("Interactive task account candidates: {0}" -f ($taskUsers -join ", "))
