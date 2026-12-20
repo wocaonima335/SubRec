@@ -46,6 +46,7 @@ if(SUBREC_TAP_HAS_FFMPEG)
             service_shutdown_while_finishing service_shutdown_drains_recording
             service_backend_failure_preserves_part service_cancel_preserves_part
             session_pts_gap_is_not_lag session_drop_boundary_and_finalize_context
+            session_pts_gap_followed_by_lag_drops_are_classified
             session_auxiliary_write_failures session_progress_throttled)
         add_test(NAME ${case} COMMAND subtitle_session_tests ${case})
         set_tests_properties(${case} PROPERTIES TIMEOUT 20 LABELS "subtitle;service;obs")

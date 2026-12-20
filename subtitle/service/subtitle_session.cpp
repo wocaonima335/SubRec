@@ -146,7 +146,7 @@ struct SubtitleSession::Impl final : IAsrResultSink {
     void onResults(std::vector<AsrResult> results) override
     {
         post([this, results = std::move(results)]() mutable {
-            if (state == State::Failed) return;
+            if (stopped || state == State::Failed || state == State::Done) return;
             for (auto &result : results) {
                 if (result.kind == AsrResultKind::Stream) {
                     if (!streaming || state != State::Live) continue;
@@ -173,10 +173,11 @@ struct SubtitleSession::Impl final : IAsrResultSink {
 
     void onBoundary(int64_t at16k) override
     {
-        if (!pendingWorkerDrops.empty() && pendingWorkerDrops.front().range.end16k == at16k) {
-            pendingWorkerDrops.front().boundarySeen = true;
-        }
         post([this, at16k] {
+            if (stopped || state == State::Failed || state == State::Done) return;
+            for (auto &pending : pendingWorkerDrops) {
+                if (!pending.boundarySeen && pending.range.end16k <= at16k) pending.boundarySeen = true;
+            }
             lastBoundary = at16k;
             merger->onSplice(at16k);
             display(true);
@@ -185,17 +186,24 @@ struct SubtitleSession::Impl final : IAsrResultSink {
 
     void onDropped(DroppedRange range) override
     {
-        pendingWorkerDrops.push_back({range, worker->stats().gapSamples, false});
+        const auto gapSamplesBefore = worker ? worker->stats().gapSamples : 0;
+        post([this, range, gapSamplesBefore] {
+            if (stopped || state == State::Failed || state == State::Done) return;
+            pendingWorkerDrops.push_back({range, gapSamplesBefore, false});
+        });
     }
 
-    void classifyDrops()
+    void classifyDrops(bool force = false)
     {
-        if (!worker) return;
-        const auto currentGapSamples = worker->stats().gapSamples;
-        while (!pendingWorkerDrops.empty() && pendingWorkerDrops.front().boundarySeen) {
+        if (stopped || state == State::Failed || state == State::Done) {
+            pendingWorkerDrops.clear();
+            return;
+        }
+        const auto currentGapSamples = worker ? worker->stats().gapSamples : classifiedGapSamples;
+        while (!pendingWorkerDrops.empty() && (force || pendingWorkerDrops.front().boundarySeen)) {
             const auto pending = pendingWorkerDrops.front();
             pendingWorkerDrops.pop_front();
-            const bool ptsGap = pending.range.archived && currentGapSamples > classifiedGapSamples &&
+            const bool ptsGap = !force && pending.range.archived && currentGapSamples > classifiedGapSamples &&
                 currentGapSamples > pending.gapSamplesBefore;
             if (ptsGap) classifiedGapSamples = currentGapSamples;
             postDrop(pending.range, ptsGap);
@@ -204,30 +212,29 @@ struct SubtitleSession::Impl final : IAsrResultSink {
 
     void postDrop(DroppedRange range, bool ptsGap)
     {
+        if (stopped || state == State::Failed || state == State::Done) return;
         const bool archive = archiveOpen && deps.archive->enabled();
-        post([this, range, ptsGap, archive] {
-            context.dropped.push_back(range);
-            const auto rangeSamples = range.end16k - range.begin16k;
-            const bool gapTail = range.archived && lastPtsGapEnd16k && range.begin16k == *lastPtsGapEnd16k &&
-                rangeSamples < int64_t(deps.lag.feedChunkMs) * kAsrSamplesPerMs;
-            const bool hole = ptsGap || gapTail;
-            int64_t lagSamples = hole ? 0 : rangeSamples;
-            if (hole) lastPtsGapEnd16k = range.end16k;
-            else lastPtsGapEnd16k.reset();
-            const bool silence = range.archived && hole;
-            const auto line = "[SubDiag:obs] job=" + std::to_string(id) + (silence ? " gap" : " dropped") + " begin16k=" +
-                std::to_string(range.begin16k) + " end16k=" + std::to_string(range.end16k) +
-                " archived=" + (range.archived ? "1" : "0") + " archive=" + (archive ? "1" : "0");
-            diagnostic::log(line.c_str());
-            if (silence) return;
-            if (range.archived) {
-                ++metrics.lagDropEvents;
-                metrics.lagDroppedSamples16k += uint64_t(lagSamples);
-            }
-            const bool alreadyLagging = lastLagDropMs.has_value();
-            lastLagDropMs = deps.clock->nowMs();
-            if (!alreadyLagging && state == State::Live) report();
-        });
+        context.dropped.push_back(range);
+        const auto rangeSamples = range.end16k - range.begin16k;
+        const bool gapTail = range.archived && lastPtsGapEnd16k && range.begin16k == *lastPtsGapEnd16k &&
+            rangeSamples < int64_t(deps.lag.feedChunkMs) * kAsrSamplesPerMs;
+        const bool hole = ptsGap || gapTail;
+        const int64_t lagSamples = hole ? 0 : rangeSamples;
+        if (hole) lastPtsGapEnd16k = range.end16k;
+        else lastPtsGapEnd16k.reset();
+        const bool silence = range.archived && hole;
+        const auto line = "[SubDiag:obs] job=" + std::to_string(id) + (silence ? " gap" : " dropped") + " begin16k=" +
+            std::to_string(range.begin16k) + " end16k=" + std::to_string(range.end16k) +
+            " archived=" + (range.archived ? "1" : "0") + " archive=" + (archive ? "1" : "0");
+        diagnostic::log(line.c_str());
+        if (silence) return;
+        if (range.archived) {
+            ++metrics.lagDropEvents;
+            metrics.lagDroppedSamples16k += uint64_t(lagSamples);
+        }
+        const bool alreadyLagging = lastLagDropMs.has_value();
+        lastLagDropMs = deps.clock->nowMs();
+        if (!alreadyLagging && state == State::Live) report();
     }
 
     void onFailed(Status status) override
@@ -238,9 +245,11 @@ struct SubtitleSession::Impl final : IAsrResultSink {
     void onFinished(int64_t total16k) override
     {
         post([this, total16k, boundaries = deps.timeline->boundaries16k()]() mutable {
+            if (stopped || state == State::Failed || state == State::Done) return;
             context.total16k = total16k;
             context.boundaries16k = std::move(boundaries);
             eof = true;
+            classifyDrops(true);
         });
     }
 
@@ -325,9 +334,10 @@ struct SubtitleSession::Impl final : IAsrResultSink {
     void tick()
     {
         if (!joined && worker->join(std::chrono::milliseconds(0))) {
-            classifyDrops();
             timer.stop();
             post([this] {
+                if (stopped) return;
+                classifyDrops(true);
                 joined = true;
                 if (!eof) {
                     ended = true;

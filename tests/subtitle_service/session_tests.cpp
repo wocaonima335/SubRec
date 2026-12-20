@@ -1,4 +1,5 @@
 #include "subtitle/core/subtitle_writers.h"
+#include "subtitle/core/diagnostic_log.h"
 #include "subtitle/live/subtitle_merger.h"
 #include "subtitle/service/subtitle_service.h"
 #include "subtitle/service/subtitle_session.h"
@@ -15,6 +16,7 @@
 #include <QThread>
 #include <QtTest>
 #include <future>
+#include <mutex>
 
 using namespace subtitle;
 
@@ -70,6 +72,45 @@ struct FailedArchive final : IAudioArchiveSink {
     Status lastError() const override { return Status::error(ErrorCode::SpoolOpenFailed); }
 };
 
+struct DiagnosticCapture final {
+    static inline std::mutex mutex;
+    static inline QStringList lines;
+    static inline diagnostic::Sink previous = nullptr;
+
+    static void capture(const char *line) noexcept
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        lines << QString::fromUtf8(line);
+    }
+
+    DiagnosticCapture()
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        lines.clear();
+        previous = diagnostic::sink.exchange(&capture, std::memory_order_acq_rel);
+    }
+
+    ~DiagnosticCapture() { diagnostic::sink.store(previous, std::memory_order_release); }
+
+    QStringList snapshot() const
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        return lines;
+    }
+};
+
+struct ContextFinalizer final : IOfflineSubtitleFinalizer {
+    mutable std::promise<FinalizeContext> observed;
+
+    bool accepts(const FinalizeContext &context) const override
+    {
+        observed.set_value(context);
+        return false;
+    }
+
+    Status run(const FinalizeContext &, SubtitleDocument &, const std::atomic<bool> &) override { return {}; }
+};
+
 struct Fixture : QObject {
     QTemporaryDir dir;
     QString video = dir.filePath("record.mp4"), srt = dir.filePath("record.srt"), part = srt + ".part";
@@ -81,12 +122,16 @@ struct Fixture : QObject {
     QStringList states, lines;
     std::atomic<uint64_t> splices{0};
     std::atomic<int64_t> fed{0};
+    std::atomic<uint64_t> lagDropEvents{0};
+    FakeAsrBackend *fake = nullptr;
     int failure = 0;
 
     void start(SubtitleSessionDeps deps = {}, EngineRequest request = {})
     {
         deps.clock = &clock;
-        deps.backend = std::make_unique<FakeAsrBackend>();
+        auto backend = std::make_unique<FakeAsrBackend>();
+        fake = backend.get();
+        deps.backend = std::move(backend);
         session = new SubtitleSession(1, std::move(deps));
         thread.setObjectName("subtitle");
         session->moveToThread(&thread);
@@ -98,6 +143,7 @@ struct Fixture : QObject {
             const auto snapshot = session->diagnostics();
             splices = snapshot.splices;
             fed = snapshot.fed16k;
+            lagDropEvents = snapshot.lagDropEvents;
         });
         connect(session, &SubtitleSession::currentSplitChanged, this, [this](JobId, QString solid, QString draft) {
             lines << solid + "|" + draft;
@@ -276,8 +322,8 @@ private slots:
             }
             QTRY_COMPARE(fixture.finished, fixture.srt);
             QCOMPARE(fixture.failure, 0);
-            QVERIFY(fixture.states.contains("finishing"));
-            QCOMPARE(fixture.states.last(), "done");
+            QTRY_VERIFY(fixture.states.contains("finishing"));
+            QTRY_COMPARE(fixture.states.last(), "done");
             const auto live = cues(fixture.dir.filePath("record.live.srt"));
             QCOMPARE(live.size(), size_t(1));
             QCOMPARE(live.front().text, std::string("final"));
@@ -479,6 +525,8 @@ private slots:
         QVERIFY(service.degradeReason().isEmpty());
         service.endRecording(true);
         QTRY_COMPARE(service.state(), "done");
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::MetaCall);
+        QTest::qWait(0);
         QVERIFY(!states.contains("lagging"));
         const auto snapshot = serviceDiagnostics(&service);
         QVERIFY(snapshot.received16k >= 191000);
@@ -501,11 +549,11 @@ private slots:
         QTRY_COMPARE(fixture.fed.load(), 7990);
         feed(*fixture.tap, 500, 1100);
         QTRY_COMPARE(fixture.fed.load(), 22390);
-        QVERIFY(fixture.states.contains("lagging"));
+        QTRY_VERIFY(fixture.states.contains("lagging"));
         fixture.clock.now = 2999;
         fixture.tap->markSplice();
         QTRY_COMPARE(fixture.splices.load(), uint64_t(1));
-        QCOMPARE(fixture.states.last(), "lagging");
+        QTRY_COMPARE(fixture.states.last(), "lagging");
         fixture.clock.now = 3000;
         QTRY_COMPARE(fixture.states.last(), "live");
         feed(*fixture.tap, 1600);
@@ -527,6 +575,43 @@ private slots:
         QCOMPARE(result[1].beginMs, asrSamplesToMs(drop.end16k));
         QCOMPARE(result[1].endMs, 1600);
         QCOMPARE(result[2].beginMs, 1600);
+    }
+
+    void session_pts_gap_followed_by_lag_drops_are_classified()
+    {
+        DiagnosticCapture diagnostics;
+        Fixture fixture;
+        SubtitleSessionDeps deps;
+        deps.lag.maxLagMs = 1000;
+        deps.lag.keepMs = 200;
+        auto finalizer = std::make_unique<ContextFinalizer>();
+        auto observed = finalizer->observed.get_future();
+        deps.finalizer = std::move(finalizer);
+        fixture.start(std::move(deps));
+
+        feed(*fixture.tap, 0, 300);
+        QTRY_VERIFY(fixture.fake && fixture.fake->accepts.load() > 0);
+        feed(*fixture.tap, 300, 200);
+        feed(*fixture.tap, 3000, 1500);
+        QTest::qWait(50);
+        fixture.fake->hold = false;
+
+        QTRY_VERIFY(fixture.lagDropEvents.load() == 2);
+        QTRY_VERIFY(fixture.states.contains("lagging"));
+        const auto countLines = [&diagnostics](const QString &needle) {
+            int count = 0;
+            for (const auto &line : diagnostics.snapshot()) count += line.contains(needle) ? 1 : 0;
+            return count;
+        };
+        QTRY_VERIFY(countLines(" gap ") == 1);
+        QTRY_VERIFY(countLines(" dropped ") == 2);
+
+        fixture.end();
+        QTRY_COMPARE(fixture.finished, fixture.srt);
+        QVERIFY(observed.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+        const auto context = observed.get();
+        QCOMPARE(context.dropped.size(), size_t(3));
+        for (const auto &drop : context.dropped) QVERIFY(drop.archived);
     }
 
     void session_auxiliary_write_failures()
