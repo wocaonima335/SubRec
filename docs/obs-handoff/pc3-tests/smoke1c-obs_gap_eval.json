@@ -1,0 +1,439 @@
+{
+  "activation": {
+    "ArchiveRefineFinalizer": {
+      "evidence": [],
+      "interface": "IOfflineSubtitleFinalizer",
+      "status": "insufficient_data"
+    },
+    "ChildProcessBackend": {
+      "evidence": [],
+      "interface": "IAsrBackend",
+      "status": "insufficient_data"
+    },
+    "ITimelineMapper extension": {
+      "evidence": [],
+      "interface": "ITimelineMapper",
+      "status": "insufficient_data"
+    },
+    "LagPolicy calibration only": {
+      "evidence": [],
+      "interface": "LagPolicy",
+      "status": "no"
+    },
+    "WavArchiveSink": {
+      "evidence": [],
+      "interface": "IAudioArchiveSink",
+      "status": "no"
+    }
+  },
+  "metrics": {
+    "M1": {
+      "details": {
+        "cases": [
+          {
+            "details": {
+              "delta": 0.0005540132025417979,
+              "eventCounting": "primary=(slotCollisions+laggedTicks)/frames; slotCollisions includes stale_stamp and early_slot",
+              "g0Breakdown": [
+                {
+                  "count": 4,
+                  "earlySlot": 0,
+                  "exact": true,
+                  "frames": 1800,
+                  "laggedEvents": 1,
+                  "laggedPlusEarly": 1,
+                  "laggedTicks": 2,
+                  "slotCollisions": 2,
+                  "slotEvents": 3,
+                  "source": "summary.slotCollisions+laggedTicks",
+                  "staleStamp": 2
+                }
+              ],
+              "g0Count": 4,
+              "g0EarlySlot": 0,
+              "g0Frames": 1800,
+              "g0LaggedEvents": 1,
+              "g0LaggedPlusEarly": 1,
+              "g0LaggedTicks": 2,
+              "g0Ratio": 0.0022222222222222222,
+              "g0SlotCollisions": 2,
+              "g0SlotEvents": 3,
+              "g0Sources": [
+                "summary.slotCollisions+laggedTicks"
+              ],
+              "g0StaleStamp": 2,
+              "g1Breakdown": [
+                {
+                  "count": 5,
+                  "earlySlot": 0,
+                  "exact": true,
+                  "frames": 1801,
+                  "laggedEvents": 1,
+                  "laggedPlusEarly": 1,
+                  "laggedTicks": 2,
+                  "slotCollisions": 3,
+                  "slotEvents": 4,
+                  "source": "summary.slotCollisions+laggedTicks",
+                  "staleStamp": 3
+                }
+              ],
+              "g1Count": 5,
+              "g1EarlySlot": 0,
+              "g1Frames": 1801,
+              "g1LaggedEvents": 1,
+              "g1LaggedPlusEarly": 1,
+              "g1LaggedTicks": 2,
+              "g1Ratio": 0.00277623542476402,
+              "g1SlotCollisions": 3,
+              "g1SlotEvents": 4,
+              "g1Sources": [
+                "summary.slotCollisions+laggedTicks"
+              ],
+              "g1StaleStamp": 3,
+              "g2Breakdown": [
+                {
+                  "count": 2,
+                  "earlySlot": 0,
+                  "exact": true,
+                  "frames": 1803,
+                  "laggedEvents": 1,
+                  "laggedPlusEarly": 1,
+                  "laggedTicks": 1,
+                  "slotCollisions": 1,
+                  "slotEvents": 2,
+                  "source": "summary.slotCollisions+laggedTicks",
+                  "staleStamp": 1
+                }
+              ],
+              "g2Count": 2,
+              "g2Frames": 1803,
+              "g2Ratio": 0.0011092623405435386,
+              "g2Sources": [
+                "summary.slotCollisions+laggedTicks"
+              ],
+              "scenario": "T1"
+            },
+            "status": "pass",
+            "threshold": 0.002,
+            "value": 0.0005540132025417979
+          }
+        ]
+      },
+      "reason": "G1 minus G0 (slotCollisions+laggedTicks)/frames; exact VideoClock summary required",
+      "status": "pass",
+      "threshold": 0.002,
+      "value": 0.0005540132025417979
+    },
+    "M10": {
+      "reason": "T8 must report unavailable/301/302 without affecting recording",
+      "status": "insufficient_data",
+      "threshold": null,
+      "value": null
+    },
+    "M2": {
+      "details": {
+        "conservativeUpperBound": true,
+        "samples": 1
+      },
+      "reason": "maxPushNs is a conservative upper bound when logs only contain cumulative maxima",
+      "status": "pass",
+      "threshold": {
+        "droppedBlocks": 0,
+        "maxPushNs": 50000
+      },
+      "value": {
+        "maxDroppedBlocks": 0.0,
+        "maxPushNsP99": 35900.0
+      }
+    },
+    "M3": {
+      "details": {
+        "cases": [
+          {
+            "details": {
+              "scenario": "T1"
+            },
+            "status": "pass",
+            "threshold": {
+              "maxLagSec": 8.0,
+              "p95Sec": 3.0
+            },
+            "value": {
+              "maxLagSec": 8.0,
+              "maxSec": 0.597313,
+              "p95Sec": 0.0213125
+            }
+          }
+        ]
+      },
+      "reason": "lagSec p95 and maxLagMs",
+      "status": "pass",
+      "threshold": {
+        "maxLagSec": 8.0,
+        "p95Sec": 3.0
+      },
+      "value": {
+        "maxLagSec": 8.0,
+        "maxSec": 0.597313,
+        "p95Sec": 0.0213125
+      }
+    },
+    "M4": {
+      "details": {
+        "cases": [
+          {
+            "details": {
+              "jobs": 1,
+              "runs": [
+                {
+                  "jobDetails": [
+                    {
+                      "job": "1",
+                      "lagDroppedSamples16k": 0,
+                      "received16k": 961536,
+                      "source": "tick"
+                    }
+                  ],
+                  "jobs": 1,
+                  "run": "T1/G1/run01",
+                  "sources": [
+                    "tick"
+                  ]
+                }
+              ],
+              "scenario": "T1"
+            },
+            "status": "pass",
+            "threshold": 0.0,
+            "value": {
+              "droppedSamples16k": 0,
+              "ratio": 0.0,
+              "received16k": 961536
+            }
+          }
+        ]
+      },
+      "reason": "lagDroppedSamples16k / received16k",
+      "status": "pass",
+      "threshold": 0.0,
+      "value": {
+        "droppedSamples16k": 0,
+        "ratio": 0.0,
+        "received16k": 961536
+      }
+    },
+    "M5": {
+      "details": {
+        "cases": [
+          {
+            "details": {
+              "cerDelta": {
+                "reason": "T1: missing offline full-recognition SRT for CER comparison",
+                "status": "insufficient_data",
+                "threshold": 3.0,
+                "value": null
+              },
+              "cerDeltaPercentagePoints": null,
+              "finalCer": null,
+              "matchThreshold": 0.2,
+              "missingRate": null,
+              "missingSentences": 0,
+              "offlineCer": null,
+              "omission": {
+                "reason": "T1: missing reference text or final SRT",
+                "status": "insufficient_data",
+                "threshold": 0.01,
+                "value": null
+              },
+              "referenceMapping": [
+                {
+                  "reason": "reference lacks timestamps",
+                  "referenceCueCountAfterDurationCut": 0,
+                  "referenceExists": false,
+                  "run": "T1/G1/run01",
+                  "timestamped": false
+                }
+              ],
+              "scenario": "T1",
+              "totalSentences": 0
+            },
+            "reason": "T1: missing reference text or final SRT; T1: missing offline full-recognition SRT for CER comparison",
+            "status": "insufficient_data",
+            "threshold": {
+              "cerDeltaPercentagePoints": 3.0,
+              "missingRate": 0.01
+            },
+            "value": {
+              "cerDelta": {
+                "reason": "T1: missing offline full-recognition SRT for CER comparison",
+                "status": "insufficient_data",
+                "threshold": 3.0,
+                "value": null
+              },
+              "cerDeltaPercentagePoints": null,
+              "finalCer": null,
+              "matchThreshold": 0.2,
+              "missingRate": null,
+              "missingSentences": 0,
+              "offlineCer": null,
+              "omission": {
+                "reason": "T1: missing reference text or final SRT",
+                "status": "insufficient_data",
+                "threshold": 0.01,
+                "value": null
+              },
+              "referenceMapping": [
+                {
+                  "reason": "reference lacks timestamps",
+                  "referenceCueCountAfterDurationCut": 0,
+                  "referenceExists": false,
+                  "run": "T1/G1/run01",
+                  "timestamped": false
+                }
+              ],
+              "scenario": "T1",
+              "totalSentences": 0
+            }
+          }
+        ]
+      },
+      "reason": "reference sentence omission and CER delta (separate evidence states)",
+      "status": "insufficient_data",
+      "threshold": {
+        "cerDeltaPercentagePoints": 3.0,
+        "missingRate": 0.01
+      },
+      "value": {
+        "cerDelta": {
+          "reason": "T1: missing offline full-recognition SRT for CER comparison",
+          "status": "insufficient_data",
+          "threshold": 3.0,
+          "value": null
+        },
+        "cerDeltaPercentagePoints": null,
+        "finalCer": null,
+        "matchThreshold": 0.2,
+        "missingRate": null,
+        "missingSentences": 0,
+        "offlineCer": null,
+        "omission": {
+          "reason": "T1: missing reference text or final SRT",
+          "status": "insufficient_data",
+          "threshold": 0.01,
+          "value": null
+        },
+        "referenceMapping": [
+          {
+            "reason": "reference lacks timestamps",
+            "referenceCueCountAfterDurationCut": 0,
+            "referenceExists": false,
+            "run": "T1/G1/run01",
+            "timestamped": false
+          }
+        ],
+        "scenario": "T1",
+        "totalSentences": 0
+      }
+    },
+    "M6": {
+      "status": "pass",
+      "threshold": 0.5,
+      "value": {
+        "max": 0.0270643,
+        "p95": 0.025092184999999996
+      }
+    },
+    "M7": {
+      "reason": "no T1/T5 run with at least 60 minutes of memory evidence",
+      "status": "insufficient_data",
+      "threshold": null,
+      "value": null
+    },
+    "M8": {
+      "details": {
+        "cases": [
+          {
+            "reason": "T1/G1/run01: mp4Finalized is missing",
+            "status": "insufficient_data",
+            "threshold": null,
+            "value": null
+          }
+        ]
+      },
+      "reason": "natural ASR safety and T4 failure interception",
+      "status": "insufficient_data",
+      "threshold": null,
+      "value": null
+    },
+    "M9": {
+      "details": {
+        "cases": [
+          {
+            "reason": "no 60-minute run for drift check",
+            "status": "insufficient_data",
+            "threshold": null,
+            "value": null
+          }
+        ]
+      },
+      "reason": "aligned cue start error, pause boundaries, final latency and 60-minute drift",
+      "status": "insufficient_data",
+      "threshold": null,
+      "value": null
+    }
+  },
+  "overall": "insufficient_data",
+  "runs": [
+    {
+      "group": "G0",
+      "invalidReason": null,
+      "key": "T1/G0/run01",
+      "log": "pc3/T1/G0/run01/SubRec.log",
+      "manifest": "pc3/T1/G0/run01/manifest.json",
+      "run": 1,
+      "scenario": "T1",
+      "srt": null,
+      "valid": true
+    },
+    {
+      "group": "G1",
+      "invalidReason": null,
+      "key": "T1/G1/run01",
+      "log": "pc3/T1/G1/run01/SubRec.log",
+      "manifest": "pc3/T1/G1/run01/manifest.json",
+      "run": 1,
+      "scenario": "T1",
+      "srt": "pc3/T1/G1/run01/artifacts\\record.srt",
+      "valid": true
+    },
+    {
+      "group": "G2",
+      "invalidReason": null,
+      "key": "T1/G2/run01",
+      "log": "pc3/T1/G2/run01/SubRec.log",
+      "manifest": "pc3/T1/G2/run01/manifest.json",
+      "run": 1,
+      "scenario": "T1",
+      "srt": "pc3/T1/G2/run01/artifacts\\record.srt",
+      "valid": true
+    }
+  ],
+  "schema": "obs-gap-eval/v1",
+  "summary": {
+    "groups": [
+      "G0",
+      "G1",
+      "G2"
+    ],
+    "invalidRunCount": 0,
+    "metricsFail": 0,
+    "metricsInsufficient": 5,
+    "metricsPass": 5,
+    "runCount": 3,
+    "scenarios": [
+      "T1"
+    ],
+    "status": "insufficient_data",
+    "validRunCount": 3
+  }
+}
