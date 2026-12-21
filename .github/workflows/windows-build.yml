@@ -333,6 +333,18 @@ jobs:
           cmake --build build/ci-subtitle-ui --target appSubRec --parallel
           if ($LASTEXITCODE -ne 0) { throw 'subtitle UI integration build failed' }
 
+      - name: Build and run taskbar overlay regression
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.fast == true) }}
+        shell: pwsh
+        env:
+          QT_QPA_PLATFORM: offscreen
+          QSG_RHI_BACKEND: software
+        run: |
+          cmake --build build/ci-subtitle-ui --target subrec_ui_test_build --parallel
+          if ($LASTEXITCODE -ne 0) { throw 'taskbar overlay test build failed' }
+          ctest --test-dir build/ci-subtitle-ui/ui-tests -R '^taskbar_overlay_tests$' `
+            --output-on-failure --no-tests=error
+
       # Shared portable/installer payload: new UI and subtitles, with test hooks stripped.
       # CMake links subtitle libraries into appSubRec.exe; it does not POST_BUILD-copy asr/.
       - name: Configure new UI integration

@@ -269,7 +269,7 @@ if(TARGET subrec_asr_engine)
 endif()
 foreach(case IN ITEMS capi_buffer_too_small_keeps_result_queued capi_exception_becomes_status
                       capi_bad_alloc_is_105 capi_cancel_from_other_thread capi_utf8_model_path
-                      capi_vad_max_segment_emits_before_frame_boundary)
+                      capi_vad_max_segment_rejects_small_value)
     add_test(NAME ${case} COMMAND asr_capi_tests ${case})
     set_tests_properties(${case} PROPERTIES TIMEOUT 15 LABELS "subtitle;asr_host" ENVIRONMENT "SUBREC_ASR_TEST_HOOKS=1")
 endforeach()

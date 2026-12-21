@@ -69,6 +69,7 @@ public:
     // Borrowed; hotkeys may be null (AutoTest, unsupported) -> statuses "unsupported",
     // texts still editable and persisted. window: main QQuickWindow for the key filter.
     void attach(shell::GlobalHotkeys *hotkeys, QQuickWindow *window);
+    void detach();
     // Display texts of actions whose registration failed at attach(); main.cpp turns a
     // non-empty list into N6 (window hidden, WindowController::onHotkeyConflicts) or a Toast.
     QStringList startupConflicts() const;

@@ -8,6 +8,7 @@
 #include "tests/subtitle_tap/test_support.h"
 
 #include <QFile>
+#include <QElapsedTimer>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -391,18 +392,62 @@ private slots:
             }
         }
 
+    }
+
+    void obs_late_final_after_end_is_not_published()
+    {
         Factory factory;
         auto *backend = factory.next.get();
         backend->finalOnAccept = true;
-        backend->delay = std::chrono::milliseconds(100);
+        backend->hold = true;
         SubtitleService service;
         service.setBackendFactory(&factory);
+        bool recording = true;
+        bool sawLine = false;
+        int nonEmptyNotifications = 0;
+        connect(&service, &SubtitleService::currentLineChanged, &service, [&] {
+            if (!service.currentLine().isEmpty()) {
+                ++nonEmptyNotifications;
+                if (recording) sawLine = true;
+            }
+        });
+
         auto tap = service.beginRecording(dir.filePath("vad-late-final.mp4").toStdString());
         QVERIFY(tap);
         feed(*tap, 0);
         QTRY_VERIFY_WITH_TIMEOUT(backend->accepts.load() > 0, 5000);
+        recording = false;
         service.endRecording(false);
-        QTRY_COMPARE_WITH_TIMEOUT(service.currentLine(), QString{}, 5000);
+        backend->hold = false;
+        QTRY_COMPARE_WITH_TIMEOUT(service.state(), QStringLiteral("idle"), 5000);
+        QCOMPARE(service.currentLine(), QString{});
+        QCOMPARE(nonEmptyNotifications, 0);
+        QVERIFY(!sawLine);
+        const bool noFinalDuringLive = !sawLine && nonEmptyNotifications == 0;
+        QVERIFY(noFinalDuringLive);
+    }
+
+    void obs_live_final_is_observed_within_one_tick()
+    {
+        Factory factory;
+        factory.next->finalOnAccept = true;
+        SubtitleService service;
+        service.setBackendFactory(&factory);
+        bool sawLine = false;
+        connect(&service, &SubtitleService::currentLineChanged, &service, [&] {
+            if (!service.currentLine().isEmpty()) sawLine = true;
+        });
+
+        auto tap = service.beginRecording(dir.filePath("vad-live-observed.mp4").toStdString());
+        QVERIFY(tap);
+        QElapsedTimer elapsed;
+        elapsed.start();
+        feed(*tap, 0);
+        constexpr int maxLiveObservationMs = 250 + 100;
+        QTRY_VERIFY_WITH_TIMEOUT(sawLine, maxLiveObservationMs);
+        QVERIFY(elapsed.elapsed() <= maxLiveObservationMs);
+        QVERIFY(!service.currentLine().isEmpty());
+        service.cancelCurrent();
         QTRY_COMPARE_WITH_TIMEOUT(service.state(), QStringLiteral("idle"), 5000);
     }
 

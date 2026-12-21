@@ -49,8 +49,7 @@ HotkeyController::HotkeyController(QObject *parent)
 HotkeyController::~HotkeyController()
 {
     cancelCapture();
-    if (window_)
-        window_->removeEventFilter(this);
+    detach();
     if (s_instance == this)
         s_instance = nullptr;
 }
@@ -69,10 +68,7 @@ HotkeyController *HotkeyController::create(QQmlEngine *engine, QJSEngine *)
 void HotkeyController::attach(shell::GlobalHotkeys *hotkeys, QQuickWindow *window)
 {
     cancelCapture();
-    if (hotkeys_)
-        disconnect(hotkeys_, nullptr, this, nullptr);
-    if (window_)
-        window_->removeEventFilter(this);
+    detach();
     hotkeys_ = hotkeys;
     statuses_.fill(shell::RegisterResult::Unsupported);
     window_ = window;
@@ -94,6 +90,16 @@ void HotkeyController::attach(shell::GlobalHotkeys *hotkeys, QQuickWindow *windo
                                                      bindings_[action]);
     }
     emit bindingsChanged();
+}
+
+void HotkeyController::detach()
+{
+    if (hotkeys_)
+        disconnect(hotkeys_, nullptr, this, nullptr);
+    if (window_)
+        window_->removeEventFilter(this);
+    hotkeys_ = nullptr;
+    window_ = nullptr;
 }
 
 QStringList HotkeyController::startupConflicts() const

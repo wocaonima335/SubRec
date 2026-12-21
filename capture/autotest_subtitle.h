@@ -145,6 +145,7 @@ inline void runSubtitleAutoTest(QObject *owner, SubtitleService *service,
         enum Phase { Starting, Recording, Finishing } phase = Starting;
         QElapsedTimer elapsed;
         bool sawLine = false;
+        qint64 firstNonEmptyCurrentLineChangedUtcMs = -1;
         int cycles = 0, pauseMs = 0, interval = 0, stopAfterMs = 0;
         std::vector<int> pauseDurationsMs;
         QElapsedTimer streamElapsed;
@@ -202,7 +203,20 @@ inline void runSubtitleAutoTest(QObject *owner, SubtitleService *service,
         }
         state->streamDisplay.observe(service->currentLine(), state->streamElapsed.elapsed());
     };
-    QObject::connect(service, &SubtitleService::currentLineChanged, owner, observeStream);
+    const auto observeCurrentLineChanged = [state, service = QPointer<SubtitleService>(service)] {
+        if (!service || service->currentLine().isEmpty()) return;
+        if (state->firstNonEmptyCurrentLineChangedUtcMs < 0) {
+            state->firstNonEmptyCurrentLineChangedUtcMs = QDateTime::currentMSecsSinceEpoch();
+            qInfo() << "[AutoTest] firstNonEmptyCurrentLineChanged utcMs="
+                    << state->firstNonEmptyCurrentLineChangedUtcMs;
+        }
+        if (state->phase == State::Recording) state->sawLine = true;
+    };
+    QObject::connect(service, &SubtitleService::currentLineChanged, owner,
+                     [observeCurrentLineChanged, observeStream] {
+                         observeCurrentLineChanged();
+                         observeStream();
+                     });
     QObject::connect(&FFRecorder::getInstance(), &FFRecorder::captureStateChanged, owner, observeStream);
     const auto reportStream = [state, service = QPointer<SubtitleService>(service)] {
         if (state->streamReported) return;
@@ -213,16 +227,23 @@ inline void runSubtitleAutoTest(QObject *owner, SubtitleService *service,
             QString::fromStdString(d.streamFallbackReason), d.streamKills};
         qInfo().noquote() << QString::fromUtf8(capture::test::streamDiagLog(metrics));
         std::vector<capture::test::StreamFinalCue> finalCues;
+        size_t cueCount = 0;
         // 仅使用完成状态的最终 SRT，超时或失败时不把旧文件、临时文件当作参照。
         if (service && service->state() == QLatin1String("done")) {
             QFile srt(service->lastSrtPath());
             std::vector<subtitle::Cue> cues;
             if (srt.open(QIODevice::ReadOnly) && subtitle::parseSrt(srt.readAll().toStdString(), cues)) {
+                cueCount = cues.size();
                 for (const auto &cue : cues)
                     finalCues.push_back({cue.beginMs, cue.endMs, QString::fromStdString(cue.text)});
             }
-            qInfo() << "[AutoTest] subtitle currentLine=" << state->sawLine << "cues=" << cues.size()
-                    << "dropped=" << FFRecorder::getInstance().captureScheduler().subtitleDroppedBlocks();
+            const bool noFinalDuringLive = cueCount > 0 && !state->sawLine;
+            qInfo() << "[AutoTest] subtitle currentLine=" << state->sawLine << "cues=" << cueCount
+                    << "dropped=" << FFRecorder::getInstance().captureScheduler().subtitleDroppedBlocks()
+                    << "firstNonEmptyCurrentLineChangedUtcMs=" << state->firstNonEmptyCurrentLineChangedUtcMs
+                    << "noFinalDuringLive=" << noFinalDuringLive;
+            if (noFinalDuringLive)
+                qWarning() << "[AutoTest] noFinalDuringLive cues=" << cueCount;
         }
         std::vector<QJsonObject> rows;
         for (const auto &utt : state->streamDisplay.rows()) {

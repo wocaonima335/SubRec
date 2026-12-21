@@ -107,7 +107,7 @@ public:
             const auto *msg = static_cast<const MSG *>(message);
             if (!msg)
                 return false;
-            if (!owner_->window || QCoreApplication::closingDown())
+            if (!owner_->window)
                 return false;
             if (owner_->taskbarCreatedMessage != 0
                 && msg->message == owner_->taskbarCreatedMessage) {
@@ -129,7 +129,9 @@ public:
 
     HWND hwndFor() const
     {
-        if (!window || QCoreApplication::closingDown() || !window->handle())
+        // The handle() guard prevents winId() from recreating a platform window during
+        // surface teardown; main.cpp detaches this filter before the QML window is destroyed.
+        if (!window || !window->handle())
             return nullptr;
         return reinterpret_cast<HWND>(window->winId());
     }
@@ -148,10 +150,6 @@ public:
 
     void apply()
     {
-#ifdef Q_OS_WIN
-        if (QCoreApplication::closingDown())
-            return;
-#endif
         const bool testing = testAcquire != nullptr;
 #ifdef Q_OS_WIN
         quintptr hwnd = 0;
@@ -237,11 +235,7 @@ bool TaskbarOverlay::supported()
 
 void TaskbarOverlay::attachWindow(QWindow *window)
 {
-    if (d->window == window
-#ifdef Q_OS_WIN
-        && !QCoreApplication::closingDown()
-#endif
-    )
+    if (d->window == window)
         return;
     if (d->window)
         d->window->removeEventFilter(this);
@@ -253,10 +247,8 @@ void TaskbarOverlay::attachWindow(QWindow *window)
         return;
     }
 #ifdef Q_OS_WIN
-    if (QCoreApplication::closingDown()) {
-        d->window = nullptr;
-        return;
-    }
+    // Detach before destruction and the handle() check in hwndFor() are the actual
+    // defenses; Qt's application shutdown flag is not set during surface teardown.
     d->haveHwnd = window->handle() != nullptr;
 #endif
     window->installEventFilter(this);
@@ -298,13 +290,13 @@ bool TaskbarOverlay::eventFilter(QObject *watched, QEvent *event)
                 return false;
             }
             if (surface->surfaceEventType() == QPlatformSurfaceEvent::SurfaceCreated
-                && d->window && d->window->handle() && !QCoreApplication::closingDown()) {
+                && d->window && d->window->handle()) {
                 d->haveHwnd = d->hwndFor() != nullptr;
                 if (d->haveHwnd)
                     d->apply();
             }
         } else if (event->type() == QEvent::WinIdChange
-                   && d->window && d->window->handle() && !QCoreApplication::closingDown()) {
+                   && d->window && d->window->handle()) {
             d->haveHwnd = d->hwndFor() != nullptr;
             if (d->haveHwnd)
                 d->apply();

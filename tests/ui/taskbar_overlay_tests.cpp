@@ -7,13 +7,11 @@
 #include "shell/taskbar_overlay.h"
 
 #include <QCoreApplication>
+#include <QEvent>
 #include <QGuiApplication>
+#include <QPlatformSurfaceEvent>
 #include <QWindow>
 #include <cstdio>
-
-#ifdef Q_OS_WIN
-#include <QPlatformSurfaceEvent>
-#endif
 
 using namespace subrec::shell;
 
@@ -37,6 +35,30 @@ struct SessionCounters {
 };
 
 SessionCounters g_session;
+
+class SurfaceCounter final : public QObject {
+public:
+    int created = 0;
+    int aboutToDestroy = 0;
+    bool handleWasNullDuringDestroy = false;
+
+    bool eventFilter(QObject *watched, QEvent *event) override
+    {
+        if (event->type() != QEvent::PlatformSurface)
+            return QObject::eventFilter(watched, event);
+        auto *window = qobject_cast<QWindow *>(watched);
+        const auto surface = static_cast<QPlatformSurfaceEvent *>(event);
+        if (!window || !surface)
+            return QObject::eventFilter(watched, event);
+        if (surface->surfaceEventType() == QPlatformSurfaceEvent::SurfaceCreated) {
+            ++created;
+        } else if (surface->surfaceEventType() == QPlatformSurfaceEvent::SurfaceAboutToBeDestroyed) {
+            ++aboutToDestroy;
+            handleWasNullDuringDestroy = window->handle() == nullptr;
+        }
+        return QObject::eventFilter(watched, event);
+    }
+};
 
 void dumpCounts(const char *step)
 {
@@ -116,6 +138,29 @@ int main(int argc, char **argv)
         overlay.setKind(TrayIconKind::Error);
         overlay.attachWindow(nullptr);
         check(true, "destroyed attached window is cleared safely");
+    }
+
+    {
+        TaskbarOverlay overlay;
+        auto *window = new QWindow;
+        SurfaceCounter surfaces;
+        window->installEventFilter(&surfaces);
+        window->create();
+        check(window->handle() != nullptr, "real QWindow create provides a platform handle");
+        const int createdBeforeDestroy = surfaces.created;
+        overlay.attachWindow(window);
+        window->destroy();
+        check(surfaces.aboutToDestroy == 1, "destroy emits one SurfaceAboutToBeDestroyed event");
+#ifdef Q_OS_WIN
+        check(surfaces.handleWasNullDuringDestroy,
+              "QWindow::handle() is null during SurfaceAboutToBeDestroyed");
+#endif
+        check(window->handle() == nullptr, "QWindow::handle() stays null after destroy");
+        checkEq(surfaces.created, createdBeforeDestroy,
+                "destroy does not recreate a platform surface");
+        delete window;
+        checkEq(surfaces.created, createdBeforeDestroy,
+                "delete does not recreate a platform surface");
     }
 
 #ifdef Q_OS_WIN

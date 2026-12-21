@@ -1,6 +1,7 @@
 #include "subtitle/runtime/live_asr_worker.h"
 
 #include "subtitle/audio/mono_resampler_16k.h"
+#include "subtitle/core/diagnostic_log.h"
 #include "subtitle/runtime/audio_archive_sink.h"
 #include "subtitle/runtime/timeline_mapper.h"
 #include "subtitle/tap/audio_tap.h"
@@ -8,11 +9,13 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <limits>
 #include <mutex>
 #include <thread>
+#include <string>
 #include <utility>
 
 #ifdef _WIN32
@@ -328,8 +331,17 @@ struct LiveAsrWorker::Impl {
         size_t count = pcm.size() - m_offset;
         if (!m_pendingBoundaries.empty())
             count = std::min(count, size_t(m_pendingBoundaries.front() - first));
+        const auto acceptStarted = std::chrono::steady_clock::now();
         const int64_t before = m_deps.clock->nowMs();
-        if (!check(callSafely([&] { return m_deps.backend->accept(pcm.data() + m_offset, count, first); }))) return;
+        const auto status = callSafely([&] { return m_deps.backend->accept(pcm.data() + m_offset, count, first); });
+        const auto acceptMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - acceptStarted).count();
+        if (acceptMs > 200) {
+            const auto line = std::string("[SubDiag:obs] slowAccept acceptMs=") + std::to_string(acceptMs) +
+                " first16k=" + std::to_string(first) + " count=" + std::to_string(count);
+            diagnostic::log(line.c_str());
+        }
+        if (!check(status)) return;
         const double rtf = double(m_deps.clock->nowMs() - before) * kAsrSamplesPerMs / double(count);
         m_stats.rtfEwma = m_stats.fed16k ? 0.8 * m_stats.rtfEwma + 0.2 * rtf : rtf;
         m_stats.fed16k += int64_t(count);

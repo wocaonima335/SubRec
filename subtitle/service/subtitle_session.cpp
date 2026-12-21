@@ -82,6 +82,12 @@ struct SubtitleSession::Impl final : IAsrResultSink {
     std::thread offline;
     int64_t lastObsTickUtcMs = -1;
 
+    const char *stateName() const
+    {
+        return state == State::Failed ? "failed" : state == State::Done ? "done" :
+               state == State::Finishing ? "finishing" : lastLagDropMs ? "lagging" : "live";
+    }
+
     template<class Callback>
     void post(Callback callback)
     {
@@ -91,8 +97,7 @@ struct SubtitleSession::Impl final : IAsrResultSink {
     void logObsTick(int64_t utcMs)
     {
         const auto tapStats = tap ? tap->stats() : AudioTap::Stats{};
-        const auto name = state == State::Failed ? "failed" : state == State::Done ? "done" :
-                          state == State::Finishing ? "finishing" : lastLagDropMs ? "lagging" : "live";
+        const auto name = stateName();
         qInfo() << "[SubDiag:obs] tick"
                 << "utcMs=" << utcMs
                 << "job=" << id
@@ -127,8 +132,7 @@ struct SubtitleSession::Impl final : IAsrResultSink {
         metrics.backlogSamples48k = tap ? tap->backlogSamples() : 0;
         if (lastLagDropMs && deps.clock->nowMs() - *lastLagDropMs >= 3000 && stats.lagSec < deps.lag.keepMs / 1000.0)
             lastLagDropMs.reset();
-        const auto name = state == State::Failed ? "failed" : state == State::Done ? "done" :
-                          state == State::Finishing ? "finishing" : lastLagDropMs ? "lagging" : "live";
+        const auto name = stateName();
         emit session->stateChanged(id, name, stats.lagSec);
         if (forceObsTick || lastObsTickUtcMs < 0 || metrics.sampledUtcMs - lastObsTickUtcMs >= 1000)
             logObsTick(metrics.sampledUtcMs);
@@ -187,8 +191,20 @@ struct SubtitleSession::Impl final : IAsrResultSink {
                     continue;
                 }
                 const auto revision = doc.revision();
+                const auto segmentId = nextSegment++;
                 lastResultEnd = std::max(lastResultEnd, result.end16k);
-                merger->onFinal({id, nextSegment++, result.begin16k, result.end16k, std::move(result.text),
+                const bool shown = state == State::Live && result.end16k > lastBoundary;
+                qInfo().noquote() << QStringLiteral("[SubDiag:obs] final job=%1 id=%2 begin16k=%3 end16k=%4 forced=%5 decodeMs=%6 utcMs=%7 state=%8 shown=%9")
+                    .arg(QString::number(static_cast<qulonglong>(id)))
+                    .arg(QString::number(static_cast<qulonglong>(segmentId)))
+                    .arg(QString::number(result.begin16k))
+                    .arg(QString::number(result.end16k))
+                    .arg(result.forcedCut ? QStringLiteral("1") : QStringLiteral("0"))
+                    .arg(QString::number(result.decodeMs, 'f', 3))
+                    .arg(QString::number(QDateTime::currentMSecsSinceEpoch()))
+                    .arg(QString::fromLatin1(stateName()))
+                    .arg(shown ? QStringLiteral("1") : QStringLiteral("0"));
+                merger->onFinal({id, segmentId, result.begin16k, result.end16k, std::move(result.text),
                                  std::move(result.language), std::move(result.emotion), std::move(result.event),
                                  std::move(result.words), result.forcedCut, result.decodeMs, 1, modelId});
                 dirty |= doc.revision() != revision;

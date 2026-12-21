@@ -52,7 +52,9 @@ if(SUBREC_TAP_HAS_FFMPEG)
             session_obs_tick_diagnostics
             session_obs_nonstream_final_updates_current_split
             obs_vad_final_updates_current_line_and_clears_on_splice
-            obs_vad_final_current_line_clears_on_end_failure_and_cancel)
+            obs_vad_final_current_line_clears_on_end_failure_and_cancel
+            obs_late_final_after_end_is_not_published
+            obs_live_final_is_observed_within_one_tick)
         add_test(NAME ${case} COMMAND subtitle_session_tests ${case})
         set_tests_properties(${case} PROPERTIES TIMEOUT 20 LABELS "subtitle;service;obs")
     endforeach()

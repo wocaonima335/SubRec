@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """No compiler/build tree needed: compare effective OFF text with the frozen base.
 
-Resolve only SUBREC_HAS_SUBTITLE / SUBREC_BUILD_SUBTITLE branches. Preserve all
+Resolve only SUBREC_HAS_SUBTITLE / SUBREC_BUILD_SUBTITLE / SUBREC_HAS_NEW_UI branches. Preserve all
 other directives/conditions verbatim, including nested unknown branches. This
 checks a stronger condition than comparing just the tokens for one platform.
 """
@@ -41,7 +41,8 @@ def effective(text, cmake=False):
         kind, condition = directive.groups()
         if kind in ("if", "ifdef", "ifndef"):
             resolved = (condition.strip() == "SUBREC_BUILD_SUBTITLE" if cmake else
-                        kind == "if" and condition.strip() == "defined(SUBREC_HAS_SUBTITLE)")
+                        (kind == "if" and condition.strip() == "defined(SUBREC_HAS_SUBTITLE)") or
+                        (kind == "ifdef" and condition.strip() == "SUBREC_HAS_NEW_UI"))
             stack.append((visible, resolved, not resolved))
             if visible and not resolved:
                 result.append(line)

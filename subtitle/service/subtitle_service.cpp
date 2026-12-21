@@ -210,7 +210,7 @@ struct ServiceState : QObject {
             if (state >= 3) {
                 this->q->setProperty("subrecDeliveredSplices",
                                     QVariant::fromValue<qulonglong>(this->diagnostic->deliveredSplices.load(std::memory_order_acquire)));
-                clearCurrentLine();
+                if (currentObs) clearCurrentLine();
             }
             this->state = name; this->progress = progress; this->lag = lag;
             if (state == 5) available = false;
@@ -221,7 +221,7 @@ struct ServiceState : QObject {
             if (id != current) return;
             if (code == int(ErrorCode::JobPoisonSegment)) {
                 error = QStringLiteral("有一段音频识别失败，已跳过");
-                clearCurrentLine();
+                if (currentObs) clearCurrentLine();
                 emit this->q->changed();
                 return;
             }
@@ -229,27 +229,32 @@ struct ServiceState : QObject {
             else if (code == 300 || code == 301 || code == 303 || code == 305 || code == 700 || code == 701 || code == 704 || code == 710 || code == 711) { state = "unavailable"; available = false; }
             else state = "failed";
             error = code == int(ErrorCode::ShutdownIncomplete) ? QStringLiteral("字幕未完成，已保存恢复数据") : QStringLiteral("字幕处理失败（%1）").arg(code);
-            clearCurrentLine();
+            if (currentObs) clearCurrentLine();
+            else { pendingConfirmed.clear(); pendingTentative.clear(); }
             emit this->q->jobProgress(videos[id], state, int(progress * 100)); emit this->q->changed();
         });
         connect(runner, &SubtitleJobRunner::currentSplitChanged, this, [this](JobId id, QString c, QString t) {
             if (id != current) return;
-            if (c.isEmpty() && t.isEmpty()) {
+            if (currentObs && c.isEmpty() && t.isEmpty()) {
                 clearCurrentLine();
                 return;
             }
-            pendingConfirmed = std::move(c); pendingTentative = std::move(t);
+            pendingConfirmed = c; pendingTentative = t;
         });
         connect(runner, &SubtitleJobRunner::levelChanged, this, [this](JobId id, int l, QString why) {
             if (id != current) return; level = l;
             reason = why == "oom" ? QStringLiteral("内存不足") : why == "rec" ? QStringLiteral("优先保证录制流畅") : why == "spool" ? QStringLiteral("字幕音频写入失败") : l == 3 ? QStringLiteral("录完后生成") : l == 2 ? QStringLiteral("字幕正在追赶") : l == 1 ? QStringLiteral("仅显示完整句子") : QString{};
-            if (l >= 2) clearCurrentLine();
+            if (l >= 2) {
+                if (currentObs) clearCurrentLine();
+                else { pendingConfirmed.clear(); pendingTentative.clear(); }
+            }
             if (state == "live" || state == "lagging") state = l == 2 ? "lagging" : l == 4 ? "failed" : "live";
             emit this->q->changed();
         });
         lineTimer.setTimerType(Qt::PreciseTimer); lineTimer.setInterval(250);
         connect(&lineTimer, &QTimer::timeout, this, [this] {
-            publishPendingLine();
+            if (confirmed == pendingConfirmed && tentative == pendingTentative) return;
+            confirmed = pendingConfirmed; tentative = pendingTentative; emit this->q->currentLineChanged();
         });
         lineTimer.start(); thread.start();
     }
@@ -266,8 +271,13 @@ struct ServiceState : QObject {
         emit q->jobProgress(videos[id], "done", 100);
         if (id != current) return;
         lastSrt = srt; state = "done"; progress = 1; lag = 0;
-        if (currentObs) reason.clear();
-        clearCurrentLine(); emit q->changed();
+        if (currentObs) {
+            reason.clear();
+            clearCurrentLine();
+        } else {
+            pendingConfirmed.clear(); pendingTentative.clear();
+        }
+        emit q->changed();
     }
     void obsProgress(JobId id, const QString &name, const ServiceDiagnostics &snapshot) {
         if (id != current) return;
@@ -464,14 +474,15 @@ std::shared_ptr<AudioTap> SubtitleService::beginRecording(const std::filesystem:
         s->diagnostic = std::make_shared<IngestDiagnostics>();
         setProperty("subrecDeliveredSplices", QVariant::fromValue<qulonglong>(0));
         s->progress = s->lag = 0; s->error.clear(); s->lastSrt.clear(); s->reason.clear();
-        s->clearCurrentLine();
         auto w = s->worker; auto video = s->video; auto live = s->live; const bool realtime = s->mode == "live";
         if (s->currentObs) {
+            s->clearCurrentLine();
             s->obsDiagnostic = {};
             QMetaObject::invokeMethod(w, [w, s, id, video, tap, request, live, realtime, config = s->obs] {
                 w->beginObs(s, id, video, tap, request, live, config, realtime);
             }, Qt::QueuedConnection);
         } else {
+            s->pendingConfirmed.clear(); s->pendingTentative.clear();
             auto diagnostic = s->diagnostic;
             QMetaObject::invokeMethod(s->runner, [w, id, video, tap, request, live, realtime, diagnostic] { w->begin(id, video, tap, request, live, realtime, diagnostic); }, Qt::QueuedConnection);
         }
@@ -486,8 +497,8 @@ void SubtitleService::endRecording(bool finalized) noexcept {
         if (!s->recording || s->closing) return;
         s->recording = false;
         if (!s->currentObs || s->level != 4) s->state = finalized ? "finishing" : "idle";
-        s->clearCurrentLine();
         if (s->currentObs) {
+            s->clearCurrentLine();
             if (s->level != 4) s->reason.clear();
         }
         auto w = s->worker; auto id = s->current;
@@ -541,8 +552,10 @@ bool SubtitleService::regenerate(const QString &) { return false; } // M3
 void SubtitleService::cancelRefine() {} // M2
 void SubtitleService::cancelCurrent() {
     auto s = stateOf(this); if (s->closing) return;
-    s->clearCurrentLine();
-    if (s->currentObs) s->recording = false;
+    if (s->currentObs) {
+        s->recording = false;
+        s->clearCurrentLine();
+    }
     auto w = s->worker; auto id = s->current;
     QMetaObject::invokeMethod(w, [w, id] { w->cancel(id); }, Qt::QueuedConnection);
 }
@@ -553,7 +566,10 @@ void SubtitleService::shutdown(int timeoutMs) {
         auto r = detail::runnerStreamFallbackReason(s->runner, s->current);
         if (!r.empty()) s->serviceStreamReason[s->current] = std::move(r);
     }
-    s->closing = true; s->recording = false;
+    s->recording = false;
+    s->lineTimer.stop();
+    s->clearCurrentLine();
+    s->closing = true;
     auto w = s->worker; auto t = &s->thread;
     QMetaObject::invokeMethod(s->runner, [w, t, timeoutMs] { w->shutdown(std::max(0, timeoutMs)); t->quit(); }, Qt::QueuedConnection);
 }

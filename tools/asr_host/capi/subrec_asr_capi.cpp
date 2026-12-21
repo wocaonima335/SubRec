@@ -140,6 +140,7 @@ bool validConfig(const subrec_asr_config &config)
         config.vad_min_speech_ms >= 0 && config.vad_min_speech_ms <= maxMs &&
         config.vad_min_silence_ms >= 0 && config.vad_min_silence_ms <= maxMs &&
         config.vad_speech_pad_ms >= 0 && config.vad_max_segment_ms >= 0 &&
+        (config.vad_max_segment_ms == 0 || config.vad_max_segment_ms > kVadFrame / kAsrSamplesPerMs) &&
         config.stream_rule1_ms >= 0 && config.stream_rule2_ms >= 0 && config.stream_rule3_ms >= 0;
 }
 
@@ -447,8 +448,9 @@ private:
         auto keep = m_vadThrough - m_history;
         if (m_vad->inSpeech()) {
             keep = std::max({m_vad->openSegmentBegin16k(), m_decodedThrough, m_base});
-            while (m_maxSegment > 0 && m_end - keep + kVadFrame >= m_maxSegment) {
+            while (m_maxSegment > 0 && m_end - keep >= m_maxSegment) {
                 const auto cut = std::min(keep + m_maxSegment, m_end);
+                if (cut <= keep) break;
                 const auto code = decode(keep, cut, true);
                 if (code != SUBREC_ASR_OK) return code;
                 keep = cut;

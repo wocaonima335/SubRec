@@ -1518,13 +1518,11 @@ int main(int argc, char *argv[])
 
     exitCode = app.exec();
     qDebug() << "[App] app.exec returned" << exitCode;
-#if defined(SUBREC_HAS_SUBTITLE)
 #ifdef SUBREC_HAS_NEW_UI
     if (useNewUi) {
       taskbarOverlay.attachWindow(nullptr);
-      hotkeyController.attach(nullptr, nullptr);
+      hotkeyController.detach();
     }
-#endif
 #endif
     windowController.attachMainWindow(nullptr); // window dies with the engine
   }
