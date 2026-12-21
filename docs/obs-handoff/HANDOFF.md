@@ -34,7 +34,7 @@
 |---|---|---|
 | `main` | `42e2bc9` | 主干，保持原样。 |
 | `ai-subtitle-stream-t23` | `7e33d58a` | 上一阶段流式字幕分支，保持原样。 |
-| `ai-subtitle-obs` | `88454111` | OBS 对齐开发分支（本目录所在分支）。 |
+| `ai-subtitle-obs` | `88454111` | OBS 对齐开发分支。本目录 `docs/obs-handoff/` 由其后的文档提交新增，分支最新 HEAD 见提交历史。 |
 
 ### 3.2 `ai-subtitle-obs` 关键里程碑
 | 提交 | 内容 | CI |
@@ -44,9 +44,16 @@
 | `9d01ba20` | 仅改 `tools/*.ps1`：修复 PC3 脚本两个 bug（工作组账户解析 `0x80070534`；注册表恢复缺项） | 未跑（纯脚本） |
 | `b058087e` | 仅改 `tools/*.ps1`：OBS 矩阵 AutoTest 默认使用新 UI（`-UiMode new\|old`，默认 new） | 未跑（纯脚本） |
 | `84c38889` | `fix(obs,ui)`：非流式 VAD 段在接近 `vad_max_segment_ms` 时强制切分以便直播中出 final；统一 `currentLine` 发布/清理；任务栏浮层不再对无原生句柄/正在关闭的窗口调用 `winId()`；`app.exec()` 返回后、引擎销毁 `mainWindow` 前解绑 `taskbarOverlay` 与 `hotkeyController` | 未跑 |
-| `88454111` | `fix(obs,ui)`：按审查意见返工 `84c38889`——纠正根因（PC3 `currentLine=false` 源于 17.7s 起播 + 10s 连续语流强切后解码完成晚于 30s 停录，不是 180 样本 shortfall），回退 512 样本 slack，保留 `cut > keep` 前进保护并拒绝 1..32ms 的非法 `vad_max_segment_ms`；保留 legacy 管线 `currentLine` 语义；新增 `[SubDiag:obs]` 诊断；完善新 UI 退出拆解（`HotkeyController::detach()`）；新增 `taskbar_overlay_tests` 真实 QWindow 回归并纳入 Windows CI | **尚未跑**，待用户同意后触发 |
+| `88454111` | `fix(obs,ui)`：按审查意见返工 `84c38889`——纠正根因（PC3 `currentLine=false` 源于 17.7s 起播 + 10s 连续语流强切后解码完成晚于 30s 停录，不是 180 样本 shortfall），回退 512 样本 slack，保留 `cut > keep` 前进保护并拒绝 1..32ms 的非法 `vad_max_segment_ms`；保留 legacy 管线 `currentLine` 语义；新增 `[SubDiag:obs]` 诊断；完善新 UI 退出拆解（`HotkeyController::detach()`）；新增 `taskbar_overlay_tests` 真实 QWindow 回归并纳入 Windows CI | **尚未跑**。复审结论 **Fail**（见下），且新增 CI 步骤因 `N-P1-1` 预计必红，**须先修复再触发** |
 
-### 3.3 看板
+### 3.3 `88454111` 复审状态（`reviews/SubRec-obs-newui-fix-rereview.md`，已落盘并收录）
+- **结论：Fail — P1: 1，P2: 2，P3: 4**（审查区间 `b058087e..88454111`，即 `84c38889` + 返工 `88454111`）。
+  - P1 ×1：**`N-P1-1`**（新增）`tests/ui/taskbar_overlay_tests.cpp:154-157` 断言“`SurfaceAboutToBeDestroyed` 时 `handle()` 为空”，与 Qt 销毁顺序相反，Windows 上必然失败；新增 CI 步骤 `.github/workflows/windows-build.yml:336-346` 会让 build job 变红并阻断打包/发布。
+  - P2 ×2：**`R-P2-1`**（上轮 P1-1 残留）受控音源、录制时长下限和 PC3 ≥3 次复测都没落地；**`R-P2-2`**（上轮 P2-3 残留）新 Windows 回归不经过原生过滤器，换回基线代码同样全绿，退出期崩溃路径仍没有“先红后绿”的锁定。
+  - P3 ×4：`N-P3-1` late-final 用例断言偏弱；`N-P3-2` `noFinalDuringLive` 区分不了信号断链；`N-P3-3` Live 可见性用例余量依赖首个 lineTimer tick；`N-P3-4` OFF 等价检查器被整体放宽且未披露。
+- 上轮 10 项：**P2-1、P3-1～P3-6 已关闭**；P1-1、P2-2、P2-3 部分关闭（P2-2 只剩 P3 级残留）。512 容差已完整回退，根因已更正，D5=B 未动，冻结头/QML 0 改动，legacy 除 shutdown（P3-5 要求的有意变化）外逐路径等价，新诊断日志与 `obs_gap_eval.py` 完全兼容。
+
+### 3.4 看板
 - 进度看板：https://cursor.com/canvas/store-e87e5ccc-39b3-4c4d-8485-ec0f06a134f2/4a36a23c-218a-4e1a-9f8e-36888f897acf
 - 类图：https://cursor.com/canvas/store-e87e5ccc-39b3-4c4d-8485-ec0f06a134f2/4fc94be9-ee59-40ae-8b14-0e6b088a1fe3
 
@@ -60,7 +67,7 @@
 | 测试 | 结论 |
 |---|---|
 | `smoke1c`（`c33457db` 包 + `9d01ba20` 脚本，T1 · G0/G1/G2 各 1 轮 60s） | 验证了脚本两个修复：原生 `USERDOMAIN=WORKGROUP` 下三轮计划任务均启动成功；脚本自身恢复注册表后 `DIFF_COUNT=0`。G0 通过（exit 0）；G1 走进程内 DLL、G2 走 `subrec-asr.exe` 子进程，均录满 60s 成片有效，但录制期间 PC3 无声音播放（全静音约 -91 dB），字幕 0 条、exit 4。`obs_gap_eval.py` 总评 `insufficient_data`。详见 `pc3-tests/smoke1c-*.md`。 |
-| `obs_newui_smoke`（`b058087e` 脚本，新 UI，T1/G1 30s） | **首次在真机新 UI 下录得真实音频和 6 条字幕**，日志确认加载新 UI（`glView` / `mainWindow`，无 `falling back to old UI`），manifest `uiMode: "new"`。但 AutoTest exit 4：`currentLine=false`。后续根因分析确认：实时字幕链路本身完好，`currentLine=false` 因 **17.7s 起播 + 10s 连续语流强切晚于 30s 停录**，首个 final 在停录后才产生。同时暴露新 UI 退出期 `qwindows.dll` `0xc0000005` 崩溃（`mainWindow` 平台窗口反复重建）。两个问题已在 `84c38889` + `88454111` 修复（待 CI 与真机复验）。注册表 `DIFF_COUNT_AFTER_SCRIPT=0`。测试后 PC3 锁屏且反向隧道断开。详见 `pc3-tests/newui-smoke-*.md`。 |
+| `obs_newui_smoke`（`b058087e` 脚本，新 UI，T1/G1 30s） | **首次在真机新 UI 下录得真实音频和 6 条字幕**，日志确认加载新 UI（`glView` / `mainWindow`，无 `falling back to old UI`），manifest `uiMode: "new"`。但 AutoTest exit 4：`currentLine=false`。后续根因分析确认：实时字幕链路本身完好，`currentLine=false` 因 **17.7s 起播 + 10s 连续语流强切晚于 30s 停录**，首个 final 在停录后才产生。同时暴露新 UI 退出期 `qwindows.dll` `0xc0000005` 崩溃（`mainWindow` 平台窗口反复重建）。两个问题已在 `84c38889` + `88454111` 修复，但 `88454111` 复审为 **Fail**（P1: 1，P2: 2，P3: 4，见 3.3），尚未经 CI 与真机复验。注册表 `DIFF_COUNT_AFTER_SCRIPT=0`。测试后 PC3 锁屏且反向隧道断开。详见 `pc3-tests/newui-smoke-*.md`。 |
 
 ### 4.3 PC3 硬红线（严禁违反）
 - **严禁通过 SSH 直接启动 `appSubRec.exe`**（会 `0xC0000005`），必须经由脚本的交互式一次性计划任务。
@@ -74,9 +81,19 @@
 
 ## 5. 新 bot 接手后的下一步（按顺序）
 
-1. **确认 `88454111` 审查通过**：`SubRec-obs-newui-fix-rereview.md` **正在复审中**（整理本目录时仅有“审查进行中”的开头部分，故未收入 `reviews/`）。报告落盘后可再补同步到 `reviews/`。
-2. **征得用户同意后触发 Windows CI**（`fast=false`），验证 MinGW + MSVC + 新增的 `taskbar_overlay_tests`。
-3. **待 PC3 唤醒且反向隧道恢复后**，用 CI 新包部署 PC3（部署前备份旧文件），播放**受控真实语音音频**（0–2s 起播、句间停顿 ≥500ms）复跑新 UI T1/G1 冒烟（≥3 次），确认 `currentLine=true` 且零 `qwindows.dll` 退出崩溃。
+> ### ⚠️ 第 1 步必做：先修 `N-P1-1` 和 `R-P2-2`，再触发 Windows CI
+> `88454111` 复审结论为 **Fail（P1: 1，P2: 2，P3: 4）**，直接触发 Windows CI 会因 `N-P1-1` 确定性失败。
+
+1. **先修复复审问题（`88454111` 复审已落盘，结论 Fail）**：
+   - **`N-P1-1`（P1，必做）**：`tests/ui/taskbar_overlay_tests.cpp:154-157` 在 `SurfaceAboutToBeDestroyed` 回调中断言 `handle() == nullptr`，方向错误，会导致 Windows CI 必红并阻断打包。应删除该断言，或改为符合 Qt 语义的断言：**回调时 `handle() != nullptr`、`destroy()` 返回后 `handle() == nullptr`**。推送前在 Windows 上实际跑通 `taskbar_overlay_tests`。
+   - **`R-P2-2`（P2，必做）**：在 `taskbar_overlay_tests.cpp` 的 Windows 分支里，窗口 attach 后 `destroy()`，再通过 `QAbstractEventDispatcher::instance()->filterNativeEvent("windows_generic_MSG", ...)` 投递 `WM_DPICHANGED` / `TaskbarButtonCreated`，断言 `SurfaceCounter::created` 不变、`handle()` 仍为空（即不重建窗口）；并在基线代码上验证该用例为红。PC3 退出复测（≥3 次无 `CreateWindowEx failed` / WER 1000）仍是退出崩溃问题的关闭条件。
+   - 建议一并处理 P3：`N-P3-1`～`N-P3-4`（详见复审报告“残留与新增问题”）。
+   - 修复涉及代码改动，改完需再次审查，推代码前须经用户批准。
+2. **修复并复审通过、且征得用户同意后触发 Windows CI**（`fast=false`），验证 MinGW + MSVC + 新增的 `taskbar_overlay_tests`。
+3. **待 PC3 唤醒且反向隧道恢复后**，用 CI 新包部署 PC3（部署前备份旧文件），按 **`R-P2-1`** 要求复跑新 UI T1/G1 冒烟：
+   - 使用**受控音源**：开始录制前播放已知测试音频（语音 **0–2s 起播、句间停顿 ≥500ms**），或启动前确认系统音频已在播放；
+   - 录制时长满足 `SUBREC_AUTOTEST_RECORD_MS ≥ 首句开始 + asr/maxSegmentMs + 2000 + 250`；
+   - 新 UI T1/G1 复测 **≥3 次**，确认 `currentLine=true`（日志含 `[SubDiag:obs] final … state=live shown=1`）且**零 `qwindows.dll` 退出崩溃**。
 4. **跑完整 OBS shortfall 矩阵**（T1–T7 / G0–G2），用 `obs_gap_eval.py` 出最终评估，再决定是否启动 P5 删除 legacy 管线，以及 4 个预留接口是否激活。
 
 ## 6. 目录索引
@@ -88,7 +105,7 @@
 | `reviews/SubRec-obs-p6-rereview4.md` | P6（`c33457db`）第四轮复审报告。 |
 | `reviews/SubRec-obs-p6-pc3fix-review.md` | PC3 脚本修复（`9d01ba20`）审查报告。 |
 | `reviews/SubRec-obs-newui-fix-review.md` | 新 UI 冒烟修复（`84c38889`）首轮审查报告（Fail，P1×1、P2×3、P3×6，已由 `88454111` 返工）。 |
-| `reviews/SubRec-obs-newui-fix-rereview.md` | （暂未收录）`84c38889` + `88454111` 复审，正在复审中。 |
+| `reviews/SubRec-obs-newui-fix-rereview.md` | `84c38889` + `88454111` 复审报告，结论 **Fail（P1: 1，P2: 2，P3: 4）**；列出 `N-P1-1`、`R-P2-1`、`R-P2-2` 及 P3 的修复要求。 |
 | `pc3-tests/smoke1c-summary.md` | PC3 `smoke1c` 实测汇总。 |
 | `pc3-tests/smoke1c-obs_gap_eval.md` | `smoke1c` 的 `obs_gap_eval.py` 评估报告。 |
 | `pc3-tests/smoke1c-obs_gap_eval.json` | `smoke1c` 评估的 JSON 原始结果。 |
