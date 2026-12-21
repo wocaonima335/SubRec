@@ -34,7 +34,7 @@
 |---|---|---|
 | `main` | `42e2bc9` | 主干，保持原样。 |
 | `ai-subtitle-stream-t23` | `7e33d58a` | 上一阶段流式字幕分支，保持原样。 |
-| `ai-subtitle-obs` | `88454111` | OBS 对齐开发分支。本目录 `docs/obs-handoff/` 由其后的文档提交新增，分支最新 HEAD 见提交历史。 |
+| `ai-subtitle-obs` | `88454111` | OBS 对齐开发分支。其后新增交接文档提交与单测修复 `42fee191`（本地 `8faa4933` 的 cherry-pick），分支最新 HEAD 见提交历史。 |
 
 ### 3.2 `ai-subtitle-obs` 关键里程碑
 | 提交 | 内容 | CI |
@@ -44,13 +44,20 @@
 | `9d01ba20` | 仅改 `tools/*.ps1`：修复 PC3 脚本两个 bug（工作组账户解析 `0x80070534`；注册表恢复缺项） | 未跑（纯脚本） |
 | `b058087e` | 仅改 `tools/*.ps1`：OBS 矩阵 AutoTest 默认使用新 UI（`-UiMode new\|old`，默认 new） | 未跑（纯脚本） |
 | `84c38889` | `fix(obs,ui)`：非流式 VAD 段在接近 `vad_max_segment_ms` 时强制切分以便直播中出 final；统一 `currentLine` 发布/清理；任务栏浮层不再对无原生句柄/正在关闭的窗口调用 `winId()`；`app.exec()` 返回后、引擎销毁 `mainWindow` 前解绑 `taskbarOverlay` 与 `hotkeyController` | 未跑 |
-| `88454111` | `fix(obs,ui)`：按审查意见返工 `84c38889`——纠正根因（PC3 `currentLine=false` 源于 17.7s 起播 + 10s 连续语流强切后解码完成晚于 30s 停录，不是 180 样本 shortfall），回退 512 样本 slack，保留 `cut > keep` 前进保护并拒绝 1..32ms 的非法 `vad_max_segment_ms`；保留 legacy 管线 `currentLine` 语义；新增 `[SubDiag:obs]` 诊断；完善新 UI 退出拆解（`HotkeyController::detach()`）；新增 `taskbar_overlay_tests` 真实 QWindow 回归并纳入 Windows CI | **尚未跑**。复审结论 **Fail**（见下），且新增 CI 步骤因 `N-P1-1` 预计必红，**须先修复再触发** |
+| `88454111` | `fix(obs,ui)`：按审查意见返工 `84c38889`——纠正根因（PC3 `currentLine=false` 源于 17.7s 起播 + 10s 连续语流强切后解码完成晚于 30s 停录，不是 180 样本 shortfall），回退 512 样本 slack，保留 `cut > keep` 前进保护并拒绝 1..32ms 的非法 `vad_max_segment_ms`；保留 legacy 管线 `currentLine` 语义；新增 `[SubDiag:obs]` 诊断；完善新 UI 退出拆解（`HotkeyController::detach()`）；新增 `taskbar_overlay_tests` 真实 QWindow 回归并纳入 Windows CI | **尚未跑**。复审结论 **Fail**（见下），且新增 CI 步骤因 `N-P1-1` 预计必红；已由 `42fee191` 修复单测（见下） |
+| `42fee191`（本地 `8faa4933`） | `test(ui)`：仅改 `tests/ui/taskbar_overlay_tests.cpp`（+43/-6），修复 `N-P1-1` 与 `R-P2-2`（见 3.3）；运行时代码、冻结头与 QML 未动。本地 `8faa4933` 基于 `88454111`，cherry-pick 到文档提交 `a218c1d0` 之上得到 `42fee191`，文件内容与 `8faa4933` 一致 | **尚未跑**；`#ifdef Q_OS_WIN` 分支待 Windows CI 实跑 |
 
 ### 3.3 `88454111` 复审状态（`reviews/SubRec-obs-newui-fix-rereview.md`，已落盘并收录）
 - **结论：Fail — P1: 1，P2: 2，P3: 4**（审查区间 `b058087e..88454111`，即 `84c38889` + 返工 `88454111`）。
   - P1 ×1：**`N-P1-1`**（新增）`tests/ui/taskbar_overlay_tests.cpp:154-157` 断言“`SurfaceAboutToBeDestroyed` 时 `handle()` 为空”，与 Qt 销毁顺序相反，Windows 上必然失败；新增 CI 步骤 `.github/workflows/windows-build.yml:336-346` 会让 build job 变红并阻断打包/发布。
   - P2 ×2：**`R-P2-1`**（上轮 P1-1 残留）受控音源、录制时长下限和 PC3 ≥3 次复测都没落地；**`R-P2-2`**（上轮 P2-3 残留）新 Windows 回归不经过原生过滤器，换回基线代码同样全绿，退出期崩溃路径仍没有“先红后绿”的锁定。
   - P3 ×4：`N-P3-1` late-final 用例断言偏弱；`N-P3-2` `noFinalDuringLive` 区分不了信号断链；`N-P3-3` Live 可见性用例余量依赖首个 lineTimer tick；`N-P3-4` OFF 等价检查器被整体放宽且未披露。
+- **修复进展（2026-12-21）**：Codex 修复提交本地 `8faa4933`（cherry-pick 到远端后为 `42fee191`）仅修改 `tests/ui/taskbar_overlay_tests.cpp`：
+  - `N-P1-1`：移除 Windows 专属的“`SurfaceAboutToBeDestroyed` 时 `handle()` 为空”断言，改为在所有平台断言**回调期间 `handle()` 非空**，并保留 `destroy()` 返回后 `handle()` 为空、`SurfaceCreated` 不增加的断言。
+  - `R-P2-2`：在 `#ifdef Q_OS_WIN` 分支中，窗口 attach 并 `destroy()` 后，通过 `QAbstractEventDispatcher::filterNativeEvent("windows_generic_MSG")` 依次投递 `WM_DPICHANGED` 与 `TaskbarButtonCreated`（`RegisterWindowMessageW`），每次断言 `handle()` 仍为空、`created` 不增加。提交说明称基线 `b058087e` 的过滤器会经 `hwndFor()` → `winId()` 重建已销毁窗口，因此该回归在基线下应变红。
+  - 宿主机（Linux/offscreen）验证：Codex 自测记录为 `taskbar_overlay_tests` 构建通过、直接运行 `all checks passed`、Linux 源文件级 `-Wall -Wextra -Werror` 编译无告警、`git diff --check` 通过。管家通报的“43/43 新 UI 测试、508/508 CI 测试通过”在宿主机上**未找到对应日志**，此处不作为已核实结论。
+  - **未验证项**：`#ifdef Q_OS_WIN` 分支在 Linux 宿主机上不编译，仍待 Windows CI 实跑；基线下该回归是否变红也未实际运行确认。`42fee191` 本身尚未经过独立复审。
+- 仍待处理：`R-P2-1`（PC3 受控音源复测）与 P3 `N-P3-1`～`N-P3-4`。
 - 上轮 10 项：**P2-1、P3-1～P3-6 已关闭**；P1-1、P2-2、P2-3 部分关闭（P2-2 只剩 P3 级残留）。512 容差已完整回退，根因已更正，D5=B 未动，冻结头/QML 0 改动，legacy 除 shutdown（P3-5 要求的有意变化）外逐路径等价，新诊断日志与 `obs_gap_eval.py` 完全兼容。
 
 ### 3.4 看板
@@ -81,20 +88,16 @@
 
 ## 5. 新 bot 接手后的下一步（按顺序）
 
-> ### ⚠️ 第 1 步必做：先修 `N-P1-1` 和 `R-P2-2`，再触发 Windows CI
-> `88454111` 复审结论为 **Fail（P1: 1，P2: 2，P3: 4）**，直接触发 Windows CI 会因 `N-P1-1` 确定性失败。
+> `N-P1-1` 和 `R-P2-2` 已由 `42fee191`（本地 `8faa4933`）修复单测，但 `#ifdef Q_OS_WIN` 分支尚未在 Windows 上实跑，需由下面第 1 步的 Windows CI 验证。
 
-1. **先修复复审问题（`88454111` 复审已落盘，结论 Fail）**：
-   - **`N-P1-1`（P1，必做）**：`tests/ui/taskbar_overlay_tests.cpp:154-157` 在 `SurfaceAboutToBeDestroyed` 回调中断言 `handle() == nullptr`，方向错误，会导致 Windows CI 必红并阻断打包。应删除该断言，或改为符合 Qt 语义的断言：**回调时 `handle() != nullptr`、`destroy()` 返回后 `handle() == nullptr`**。推送前在 Windows 上实际跑通 `taskbar_overlay_tests`。
-   - **`R-P2-2`（P2，必做）**：在 `taskbar_overlay_tests.cpp` 的 Windows 分支里，窗口 attach 后 `destroy()`，再通过 `QAbstractEventDispatcher::instance()->filterNativeEvent("windows_generic_MSG", ...)` 投递 `WM_DPICHANGED` / `TaskbarButtonCreated`，断言 `SurfaceCounter::created` 不变、`handle()` 仍为空（即不重建窗口）；并在基线代码上验证该用例为红。PC3 退出复测（≥3 次无 `CreateWindowEx failed` / WER 1000）仍是退出崩溃问题的关闭条件。
-   - 建议一并处理 P3：`N-P3-1`～`N-P3-4`（详见复审报告“残留与新增问题”）。
-   - 修复涉及代码改动，改完需再次审查，推代码前须经用户批准。
-2. **修复并复审通过、且征得用户同意后触发 Windows CI**（`fast=false`），验证 MinGW + MSVC + 新增的 `taskbar_overlay_tests`。
-3. **待 PC3 唤醒且反向隧道恢复后**，用 CI 新包部署 PC3（部署前备份旧文件），按 **`R-P2-1`** 要求复跑新 UI T1/G1 冒烟：
+1. **征得用户同意后直接触发 Windows CI**（`fast=false`），验证 MinGW + MSVC + `taskbar_overlay_tests` 的 `#ifdef Q_OS_WIN` 分支实跑通过（包括 `SurfaceAboutToBeDestroyed` 期间句柄非空断言，以及 `destroy()` 后投递 `WM_DPICHANGED` / `TaskbarButtonCreated` 不重建窗口）。如有条件，可在基线代码上确认该回归为红。
+2. **待 PC3 唤醒且反向隧道恢复后**，用 CI 新包部署 PC3（部署前备份旧文件），按 **`R-P2-1`** 要求复跑新 UI T1/G1 冒烟：
    - 使用**受控音源**：开始录制前播放已知测试音频（语音 **0–2s 起播、句间停顿 ≥500ms**），或启动前确认系统音频已在播放；
    - 录制时长满足 `SUBREC_AUTOTEST_RECORD_MS ≥ 首句开始 + asr/maxSegmentMs + 2000 + 250`；
-   - 新 UI T1/G1 复测 **≥3 次**，确认 `currentLine=true`（日志含 `[SubDiag:obs] final … state=live shown=1`）且**零 `qwindows.dll` 退出崩溃**。
-4. **跑完整 OBS shortfall 矩阵**（T1–T7 / G0–G2），用 `obs_gap_eval.py` 出最终评估，再决定是否启动 P5 删除 legacy 管线，以及 4 个预留接口是否激活。
+   - 新 UI T1/G1 复测 **≥3 次**，确认 `currentLine=true`（日志含 `[SubDiag:obs] final … state=live shown=1`）以关闭 `R-P2-1`，并确认**零 `qwindows.dll` 退出崩溃**（≥3 次无 `CreateWindowEx failed` / WER 1000）。
+3. **跑完整 OBS shortfall 矩阵**（T1–T7 / G0–G2），用 `obs_gap_eval.py` 出最终评估，再决定是否启动 P5 删除 legacy 管线，以及 4 个预留接口是否激活。
+
+P3 `N-P3-1`～`N-P3-4` 仍未处理，可在上述步骤之间视需要安排（详见复审报告“残留与新增问题”）。
 
 ## 6. 目录索引
 
