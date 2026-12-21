@@ -326,6 +326,86 @@ private slots:
         QCOMPARE(cues(fixture.part).size(), size_t(2));
     }
 
+    void session_obs_nonstream_final_updates_current_split()
+    {
+        Fixture fixture;
+        fixture.start();
+        fixture.fake->finalOnAccept = true;
+        feed(*fixture.tap, 0);
+        QTRY_VERIFY_WITH_TIMEOUT(fixture.lines.contains("final|"), 5000);
+
+        fixture.tap->markSplice();
+        QTRY_COMPARE_WITH_TIMEOUT(fixture.lines.last(), QStringLiteral("|"), 5000);
+        fixture.end(false);
+        QTRY_COMPARE_WITH_TIMEOUT(fixture.failure, int(ErrorCode::JobCancelled), 5000);
+    }
+
+    void obs_vad_final_updates_current_line_and_clears_on_splice()
+    {
+        Factory factory;
+        factory.next->finalOnAccept = true;
+        SubtitleService service;
+        service.setBackendFactory(&factory);
+        QSignalSpy lineChanged(&service, &SubtitleService::currentLineChanged);
+        auto tap = service.beginRecording(dir.filePath("vad-live.mp4").toStdString());
+        QVERIFY(tap);
+
+        feed(*tap, 0);
+        QTRY_VERIFY_WITH_TIMEOUT(!service.currentLine().isEmpty(), 5000);
+        QVERIFY(!lineChanged.isEmpty());
+        QCOMPARE(service.currentLine(), service.currentConfirmed() + service.currentTentative());
+
+        tap->markSplice();
+        QTRY_COMPARE_WITH_TIMEOUT(service.currentLine(), QString{}, 5000);
+        QVERIFY(lineChanged.size() >= 2);
+        service.endRecording(false);
+        QTRY_COMPARE_WITH_TIMEOUT(service.state(), QStringLiteral("idle"), 5000);
+    }
+
+    void obs_vad_final_current_line_clears_on_end_failure_and_cancel()
+    {
+        for (const auto action : {0, 1, 2}) {
+            Factory factory;
+            auto *backend = factory.next.get();
+            backend->finalOnAccept = true;
+            SubtitleService service;
+            service.setBackendFactory(&factory);
+            auto tap = service.beginRecording(dir.filePath(QStringLiteral("vad-%1.mp4").arg(action)).toStdString());
+            QVERIFY(tap);
+            feed(*tap, 0);
+            QTRY_VERIFY_WITH_TIMEOUT(!service.currentLine().isEmpty(), 5000);
+
+            if (action == 0) {
+                service.endRecording(true);
+                QTRY_COMPARE_WITH_TIMEOUT(service.currentLine(), QString{}, 5000);
+                QTRY_COMPARE_WITH_TIMEOUT(service.state(), QStringLiteral("done"), 5000);
+            } else if (action == 1) {
+                backend->acceptStatus = Status::error(ErrorCode::EngineRecognizeFailed);
+                feed(*tap, 500);
+                QTRY_COMPARE_WITH_TIMEOUT(service.state(), QStringLiteral("failed"), 5000);
+                QCOMPARE(service.currentLine(), QString{});
+            } else {
+                service.cancelCurrent();
+                QTRY_COMPARE_WITH_TIMEOUT(service.currentLine(), QString{}, 5000);
+                QTRY_COMPARE_WITH_TIMEOUT(service.state(), QStringLiteral("idle"), 5000);
+            }
+        }
+
+        Factory factory;
+        auto *backend = factory.next.get();
+        backend->finalOnAccept = true;
+        backend->delay = std::chrono::milliseconds(100);
+        SubtitleService service;
+        service.setBackendFactory(&factory);
+        auto tap = service.beginRecording(dir.filePath("vad-late-final.mp4").toStdString());
+        QVERIFY(tap);
+        feed(*tap, 0);
+        QTRY_VERIFY_WITH_TIMEOUT(backend->accepts.load() > 0, 5000);
+        service.endRecording(false);
+        QTRY_COMPARE_WITH_TIMEOUT(service.currentLine(), QString{}, 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(service.state(), QStringLiteral("idle"), 5000);
+    }
+
     void session_finalize_writes_srt_atomically()
     {
         for (bool blockRename : {false, true}) {

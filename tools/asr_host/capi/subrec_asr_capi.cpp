@@ -447,10 +447,11 @@ private:
         auto keep = m_vadThrough - m_history;
         if (m_vad->inSpeech()) {
             keep = std::max({m_vad->openSegmentBegin16k(), m_decodedThrough, m_base});
-            while (m_end - keep >= m_maxSegment) {
-                const auto code = decode(keep, keep + m_maxSegment, true);
+            while (m_maxSegment > 0 && m_end - keep + kVadFrame >= m_maxSegment) {
+                const auto cut = std::min(keep + m_maxSegment, m_end);
+                const auto code = decode(keep, cut, true);
                 if (code != SUBREC_ASR_OK) return code;
-                keep += m_maxSegment;
+                keep = cut;
             }
         }
         keep = std::min(m_vadThrough, std::max(keep, m_decodedThrough));

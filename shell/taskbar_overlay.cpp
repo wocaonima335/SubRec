@@ -3,7 +3,9 @@
 #include "shell/tray_icon_factory.h"
 
 #include <QEvent>
+#include <QPointer>
 #include <QPixmap>
+#include <QPlatformSurfaceEvent>
 #include <QWindow>
 
 #include <vector>
@@ -81,7 +83,7 @@ TaskbarOverlay::Session acquireProduction()
 // crashed 47056c1 after stop/Idle following a display-scale change).
 class TaskbarOverlay::Private {
 public:
-    QWindow *window = nullptr;
+    QPointer<QWindow> window;
     TrayIconKind kind = TrayIconKind::Idle;
     QString description;
     // Test hook, if set. Instance state (not a file-static) so apply() always
@@ -105,12 +107,15 @@ public:
             const auto *msg = static_cast<const MSG *>(message);
             if (!msg)
                 return false;
-            const HWND ours = owner_->hwndFor();
+            if (!owner_->window || QCoreApplication::closingDown())
+                return false;
             if (owner_->taskbarCreatedMessage != 0
                 && msg->message == owner_->taskbarCreatedMessage) {
-                owner_->apply();
+                if (owner_->window->handle())
+                    owner_->apply();
                 return false;
             }
+            const HWND ours = owner_->hwndFor();
             if (ours && msg->hwnd == ours
                 && (msg->message == WM_DPICHANGED || msg->message == WM_DISPLAYCHANGE)) {
                 owner_->apply();
@@ -124,7 +129,9 @@ public:
 
     HWND hwndFor() const
     {
-        return window ? reinterpret_cast<HWND>(window->winId()) : nullptr;
+        if (!window || QCoreApplication::closingDown() || !window->handle())
+            return nullptr;
+        return reinterpret_cast<HWND>(window->winId());
     }
 #endif
 
@@ -141,6 +148,10 @@ public:
 
     void apply()
     {
+#ifdef Q_OS_WIN
+        if (QCoreApplication::closingDown())
+            return;
+#endif
         const bool testing = testAcquire != nullptr;
 #ifdef Q_OS_WIN
         quintptr hwnd = 0;
@@ -202,9 +213,13 @@ void TaskbarOverlay::setTestAcquire(AcquireFn fn)
 
 TaskbarOverlay::~TaskbarOverlay()
 {
+    if (d->window)
+        d->window->removeEventFilter(this);
+    d->window = nullptr;
 #ifdef Q_OS_WIN
     if (d->nativeFilter) {
-        QCoreApplication::instance()->removeNativeEventFilter(d->nativeFilter);
+        if (auto *app = QCoreApplication::instance())
+            app->removeNativeEventFilter(d->nativeFilter);
         delete d->nativeFilter;
         d->nativeFilter = nullptr;
     }
@@ -222,7 +237,11 @@ bool TaskbarOverlay::supported()
 
 void TaskbarOverlay::attachWindow(QWindow *window)
 {
-    if (d->window == window)
+    if (d->window == window
+#ifdef Q_OS_WIN
+        && !QCoreApplication::closingDown()
+#endif
+    )
         return;
     if (d->window)
         d->window->removeEventFilter(this);
@@ -234,9 +253,11 @@ void TaskbarOverlay::attachWindow(QWindow *window)
         return;
     }
 #ifdef Q_OS_WIN
-    // winId() may synchronously deliver PlatformSurface / WinIdChange; resolve the HWND
-    // before installing the event filter so attach applies exactly once, via reapply().
-    d->haveHwnd = window->winId() != 0;
+    if (QCoreApplication::closingDown()) {
+        d->window = nullptr;
+        return;
+    }
+    d->haveHwnd = window->handle() != nullptr;
 #endif
     window->installEventFilter(this);
 #ifdef Q_OS_WIN
@@ -270,14 +291,23 @@ bool TaskbarOverlay::eventFilter(QObject *watched, QEvent *event)
 {
 #ifdef Q_OS_WIN
     if (watched == d->window) {
-        // HWND recreated (QEvent::PlatformSurface / SurfaceCreated) and Explorer restart
-        // (TaskbarButtonCreated arrives as a QEvent::WinIdChange through Qt's translation)
-        // both need the overlay re-applied to the new button. A fresh ITaskbarList3 is
-        // acquired inside apply(); nothing is cached to drop here.
-        if (event->type() == QEvent::PlatformSurface
-            || event->type() == QEvent::WinIdChange) {
-            d->haveHwnd = d->window && d->window->winId() != 0;
-            d->apply();
+        if (event->type() == QEvent::PlatformSurface) {
+            const auto surface = static_cast<QPlatformSurfaceEvent *>(event);
+            if (surface->surfaceEventType() == QPlatformSurfaceEvent::SurfaceAboutToBeDestroyed) {
+                d->haveHwnd = false;
+                return false;
+            }
+            if (surface->surfaceEventType() == QPlatformSurfaceEvent::SurfaceCreated
+                && d->window && d->window->handle() && !QCoreApplication::closingDown()) {
+                d->haveHwnd = d->hwndFor() != nullptr;
+                if (d->haveHwnd)
+                    d->apply();
+            }
+        } else if (event->type() == QEvent::WinIdChange
+                   && d->window && d->window->handle() && !QCoreApplication::closingDown()) {
+            d->haveHwnd = d->hwndFor() != nullptr;
+            if (d->haveHwnd)
+                d->apply();
         }
     }
 #else

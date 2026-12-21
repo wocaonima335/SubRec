@@ -49,7 +49,10 @@ if(SUBREC_TAP_HAS_FFMPEG)
             session_pts_gap_followed_by_lag_drops_are_classified
             session_obs_tick_excludes_pts_gap_from_drop_metrics
             session_auxiliary_write_failures session_progress_throttled
-            session_obs_tick_diagnostics)
+            session_obs_tick_diagnostics
+            session_obs_nonstream_final_updates_current_split
+            obs_vad_final_updates_current_line_and_clears_on_splice
+            obs_vad_final_current_line_clears_on_end_failure_and_cancel)
         add_test(NAME ${case} COMMAND subtitle_session_tests ${case})
         set_tests_properties(${case} PROPERTIES TIMEOUT 20 LABELS "subtitle;service;obs")
     endforeach()

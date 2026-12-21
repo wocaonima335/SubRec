@@ -25,7 +25,7 @@ public:
     std::chrono::milliseconds delay{0};
     std::atomic<bool> hold{false}, cancelled{false};
     std::atomic<int> accepts{0};
-    bool throwOnAccept = false, holdClose = false, contiguous = true;
+    bool throwOnAccept = false, holdClose = false, contiguous = true, finalOnAccept = false;
     std::promise<void> closeStarted, resumeClose;
     int opens = 0, closes = 0, polls = 0, flushes = 0;
     std::vector<Feed> feeds;
@@ -64,6 +64,10 @@ public:
         feeds.push_back({first16k, count});
         pcm.insert(pcm.end(), samples, samples + count);
         m_end16k += int64_t(count);
+        if (finalOnAccept && !request.stream && m_end16k > m_begin16k) {
+            m_ready.push_back(result());
+            m_begin16k = m_end16k;
+        }
         if (request.stream) {
             auto draft = result();
             draft.kind = AsrResultKind::Stream;

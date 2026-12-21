@@ -6,9 +6,14 @@
 // An injectable acquire hook covers the no-cache and failed-HRESULT paths on every CI OS.
 #include "shell/taskbar_overlay.h"
 
+#include <QCoreApplication>
 #include <QGuiApplication>
 #include <QWindow>
 #include <cstdio>
+
+#ifdef Q_OS_WIN
+#include <QPlatformSurfaceEvent>
+#endif
 
 using namespace subrec::shell;
 
@@ -102,6 +107,37 @@ int main(int argc, char **argv)
         overlay.setKind(TrayIconKind::Recording);
     }
     check(true, "destroy with an attached window is clean");
+
+    {
+        TaskbarOverlay overlay;
+        auto *window = new QWindow;
+        overlay.attachWindow(window);
+        delete window;
+        overlay.setKind(TrayIconKind::Error);
+        overlay.attachWindow(nullptr);
+        check(true, "destroyed attached window is cleared safely");
+    }
+
+#ifdef Q_OS_WIN
+    {
+        g_session = SessionCounters{};
+        TaskbarOverlay overlay;
+        overlay.setTestAcquire(&testAcquire);
+        QWindow window;
+        overlay.attachWindow(&window);
+        const int acquired = g_session.acquire;
+
+        QPlatformSurfaceEvent aboutToDestroy(QPlatformSurfaceEvent::SurfaceAboutToBeDestroyed);
+        QCoreApplication::sendEvent(&window, &aboutToDestroy);
+        checkEq(g_session.acquire, acquired,
+                "SurfaceAboutToBeDestroyed does not reacquire the taskbar session");
+
+        QEvent winIdChange(QEvent::WinIdChange);
+        QCoreApplication::sendEvent(&window, &winIdChange);
+        checkEq(g_session.acquire, acquired,
+                "WinIdChange without a native handle does not force window creation");
+    }
+#endif
 
     // Injected factory (per-instance): every apply must acquire and release; a failed
     // SetOverlayIcon must still release and a later apply must still run (would fail

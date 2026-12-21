@@ -386,6 +386,34 @@ TEST(capi_buffer_too_small_keeps_result_queued)
     CHECK(subrec_asr_engine_poll(engine.get(), &result, &available) == 0 && !available);
 }
 
+TEST(capi_vad_max_segment_emits_before_frame_boundary)
+{
+    auto config = configuration();
+    config.vad_max_segment_ms = 10000;
+    auto engine = create(config);
+    constexpr size_t samples = 160000 - 180;
+    const std::vector<float> speech(samples, 0.8f);
+    CHECK(subrec_asr_engine_accept(engine.get(), speech.data(), speech.size(), 0) == SUBREC_ASR_OK);
+
+    std::vector<char> text(64), wordText(256);
+    std::vector<subrec_asr_word> words(16);
+    subrec_asr_result result{};
+    result.struct_size = sizeof(result);
+    result.text = text.data();
+    result.text_capacity = static_cast<uint32_t>(text.size());
+    result.words = words.data();
+    result.words_capacity = static_cast<uint32_t>(words.size());
+    result.word_text = wordText.data();
+    result.word_text_capacity = static_cast<uint32_t>(wordText.size());
+    int32_t available = 0;
+    CHECK(subrec_asr_engine_poll(engine.get(), &result, &available) == SUBREC_ASR_OK);
+    CHECK(available == 1);
+    CHECK(result.kind == SUBREC_ASR_RESULT_FINAL && result.forced_cut == 1);
+    CHECK(result.begin16k == 0 && result.end16k == int64_t(samples));
+    CHECK(subrec_asr_engine_poll(engine.get(), &result, &available) == SUBREC_ASR_OK);
+    CHECK(available == 0);
+}
+
 TEST(capi_exception_becomes_status)
 {
     auto config = configuration("fake:throw");
