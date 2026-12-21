@@ -6,6 +6,19 @@
 // An injectable acquire hook covers the no-cache and failed-HRESULT paths on every CI OS.
 #include "shell/taskbar_overlay.h"
 
+#ifdef Q_OS_WIN
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
+#include <QAbstractEventDispatcher>
+#include <QByteArray>
+#endif
+
 #include <QCoreApplication>
 #include <QEvent>
 #include <QGuiApplication>
@@ -40,7 +53,7 @@ class SurfaceCounter final : public QObject {
 public:
     int created = 0;
     int aboutToDestroy = 0;
-    bool handleWasNullDuringDestroy = false;
+    bool handleWasNonNullDuringDestroy = false;
 
     bool eventFilter(QObject *watched, QEvent *event) override
     {
@@ -54,7 +67,7 @@ public:
             ++created;
         } else if (surface->surfaceEventType() == QPlatformSurfaceEvent::SurfaceAboutToBeDestroyed) {
             ++aboutToDestroy;
-            handleWasNullDuringDestroy = window->handle() == nullptr;
+            handleWasNonNullDuringDestroy = window->handle() != nullptr;
         }
         return QObject::eventFilter(watched, event);
     }
@@ -151,13 +164,37 @@ int main(int argc, char **argv)
         overlay.attachWindow(window);
         window->destroy();
         check(surfaces.aboutToDestroy == 1, "destroy emits one SurfaceAboutToBeDestroyed event");
-#ifdef Q_OS_WIN
-        check(surfaces.handleWasNullDuringDestroy,
-              "QWindow::handle() is null during SurfaceAboutToBeDestroyed");
-#endif
+        check(surfaces.handleWasNonNullDuringDestroy,
+              "QWindow::handle() is non-null during SurfaceAboutToBeDestroyed");
         check(window->handle() == nullptr, "QWindow::handle() stays null after destroy");
         checkEq(surfaces.created, createdBeforeDestroy,
                 "destroy does not recreate a platform surface");
+#ifdef Q_OS_WIN
+        auto *dispatcher = QAbstractEventDispatcher::instance();
+        check(dispatcher != nullptr, "a native event dispatcher is available");
+        if (dispatcher) {
+            MSG message{};
+            message.hwnd = nullptr;
+            qintptr result = 0;
+
+            message.message = WM_DPICHANGED;
+            (void)dispatcher->filterNativeEvent(QByteArrayLiteral("windows_generic_MSG"),
+                                                &message, &result);
+            check(window->handle() == nullptr,
+                  "WM_DPICHANGED does not recreate a destroyed window");
+            checkEq(surfaces.created, createdBeforeDestroy,
+                    "WM_DPICHANGED does not recreate a platform surface after destroy");
+
+            message.hwnd = nullptr;
+            message.message = RegisterWindowMessageW(L"TaskbarButtonCreated");
+            (void)dispatcher->filterNativeEvent(QByteArrayLiteral("windows_generic_MSG"),
+                                                &message, &result);
+            check(window->handle() == nullptr,
+                  "TaskbarButtonCreated does not recreate a destroyed window");
+            checkEq(surfaces.created, createdBeforeDestroy,
+                    "TaskbarButtonCreated does not recreate a platform surface after destroy");
+        }
+#endif
         delete window;
         checkEq(surfaces.created, createdBeforeDestroy,
                 "delete does not recreate a platform surface");
