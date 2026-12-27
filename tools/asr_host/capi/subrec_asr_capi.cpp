@@ -17,6 +17,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <filesystem>
@@ -215,6 +216,8 @@ public:
         std::filesystem::directory_iterator modelFiles(request.modelDir, error);
         if (error) return fail(SUBREC_ASR_E_ENGINE_LOAD_FAILED, "cannot read model directory");
         if (request.language == "en") options = "lang=en";
+        for (const auto *text : {"clause", "decimal", "wobble", "song", "lyric", "hum"})
+            if (request.language == std::string("fake:") + text) options = std::string("lang=") + text;
         m_fakeMode = request.language;
         m_vad = asrhost::createVad(request, &status);
 #else
@@ -243,7 +246,9 @@ public:
             status = m_engine->load(request, nullptr);
         }
         if (!status.ok()) return failure(status);
-        if (config.stream_model_dir_utf8 && *config.stream_model_dir_utf8) {
+        if (config.stream_kind && std::strcmp(config.stream_kind, "rolling") == 0) {
+            m_rolling = true; // drafts come from the final model, no second model to load
+        } else if (config.stream_model_dir_utf8 && *config.stream_model_dir_utf8) {
             asrhost::StreamRequest stream;
             stream.engineId = request.engineId;
             stream.modelDir = std::filesystem::u8path(config.stream_model_dir_utf8);
@@ -282,14 +287,17 @@ public:
         if (m_finished) return fail(SUBREC_ASR_E_NOT_READY, "engine already flushed");
         if (m_restart) {
             m_vad->reset(first16k);
-            m_base = m_vadThrough = m_decodedThrough = first16k;
+            m_base = m_vadThrough = m_decodedThrough = m_draftThrough = m_probeThrough = first16k;
+            m_draft = {};
+            m_song = m_songEnd = -1;
             m_restart = false;
         }
         m_pcm.insert(m_pcm.end(), pcm, pcm + count);
         m_end = first16k + static_cast<int64_t>(count);
         if (m_stream && !m_streamFailed) draft(pcm, count, first16k);
         if (m_cancelled) return cancelled();
-        return advance(false, false);
+        const auto code = advance(false, false);
+        return code == SUBREC_ASR_OK && m_rolling ? roll() : code;
     }
 
     subrec_asr_status seal(bool boundary, int64_t at16k = 0)
@@ -383,6 +391,243 @@ private:
         }
     }
 
+    // SenseVoice writes punctuation as tokens of its own.
+    static bool isPunctuation(const std::string &token)
+    {
+        for (const char *mark : {"，", "。", "？", "！", "、", "；", "：", ",", ".", "?", "!"})
+            if (token == mark) return true;
+        return false;
+    }
+
+    // A place where a sentence may be cut. The point of "1.94" and the comma of "1,000" are not.
+    static bool isClauseMark(const std::vector<subtitle::Word> &words, size_t i)
+    {
+        const auto digit = [](char c) { return c >= '0' && c <= '9'; };
+        if (!isPunctuation(words[i].text)) return false;
+        return !(words[i].text.size() == 1 && i && i + 1 < words.size() && !words[i - 1].text.empty() &&
+                 !words[i + 1].text.empty() && digit(words[i - 1].text.back()) && digit(words[i + 1].text.front()));
+    }
+
+    // Speech without a usable mark still has to be cut somewhere: at the quietest 60 ms of its
+    // last 2.5 s, which is between words more often than not.
+    int64_t quietCut(int64_t begin, int64_t limit) const
+    {
+        constexpr int64_t window = 60 * kAsrSamplesPerMs, step = 10 * kAsrSamplesPerMs;
+        const auto from = std::max(begin + (limit - begin) / 2, limit - 2500 * kAsrSamplesPerMs);
+        auto best = limit;
+        auto lowest = std::numeric_limits<double>::max();
+        for (auto at = from; at + window <= limit; at += step) {
+            double energy = 0;
+            for (auto i = at; i < at + window; ++i) {
+                const double v = m_pcm[size_t(i - m_base)];
+                energy += v * v;
+            }
+            if (energy < lowest) { lowest = energy; best = at + window / 2; }
+        }
+        return best;
+    }
+
+    // Words that carry text: Han characters or pieces of Latin words, not marks.
+    static size_t spokenCount(const std::vector<subtitle::Word> &words, size_t count = SIZE_MAX)
+    {
+        return size_t(std::count_if(words.begin(), words.begin() + ptrdiff_t(std::min(count, words.size())),
+                                    [](const auto &w) { return !isPunctuation(w.text); }));
+    }
+
+    // How long a rest has to be to end a sung line before words[count]. Slow songs rest inside
+    // their lines, for longer than fast ones do between them: a line of a few characters waits
+    // for a long rest, a longer one for a rest that stands out from its own pace.
+    static int64_t lineRestMs(const std::vector<subtitle::Word> &words, size_t count)
+    {
+        constexpr int64_t restMs = 900, shortLineRestMs = 1800;
+        std::vector<int64_t> gaps;
+        int64_t previous = -1;
+        for (size_t i = 0; i < count; ++i) {
+            if (isPunctuation(words[i].text)) continue;
+            if (previous >= 0) gaps.push_back(words[i].beginMs - previous);
+            previous = words[i].beginMs;
+        }
+        if (gaps.size() + 1 < kSongLineChars) return shortLineRestMs;
+        std::nth_element(gaps.begin(), gaps.begin() + ptrdiff_t(gaps.size() / 2), gaps.end());
+        return std::max(restMs, 2 * gaps[gaps.size() / 2]);
+    }
+
+    bool sentenceOpen() const { return m_song >= 0 || m_vad->inSpeech(); }
+    int64_t sentenceBegin() const
+    {
+        return std::max({m_song >= 0 ? m_song : m_vad->openSegmentBegin16k(), m_decodedThrough, m_base});
+    }
+
+    subrec_asr_status readPass(int64_t begin, subtitle::FinalSegment &pass)
+    {
+        pass.begin16k = begin;
+        pass.end16k = m_end;
+#if SUBREC_ASR_CAPI_FAKE
+        std::lock_guard<std::mutex> lock(fakeRngMutex);
+#endif
+        const auto status = m_engine->recognize(m_pcm.data() + (begin - m_base), size_t(m_end - begin),
+                                                asrhost::RecognizeKind::Partial, pass);
+        if (m_cancelled) return cancelled();
+        return status.ok() ? SUBREC_ASR_OK : failure(status);
+    }
+
+    void queueDraft(subtitle::FinalSegment pass)
+    {
+        // The model closes every pass with a mark; the sentence is still being spoken.
+        while (!pass.words.empty() && isPunctuation(pass.words.back().text)) {
+            const auto &mark = pass.words.back().text;
+            if (pass.text.size() < mark.size() || pass.text.compare(pass.text.size() - mark.size(), mark.size(), mark)) break;
+            pass.text.resize(pass.text.size() - mark.size());
+            pass.words.pop_back();
+        }
+        if (pass.text.empty()) return;
+        QueuedResult draft;
+        draft.kind = SUBREC_ASR_RESULT_STREAM;
+        draft.utt = m_utt;
+        draft.segment = std::move(pass);
+        m_results.push_back(std::move(draft));
+    }
+
+    // To Silero, singing over music is no speech at all, at any threshold. The recogniser does read
+    // the words, and of music without a voice it makes nothing or a single character. So while the
+    // detector hears nothing but the sound is not silent, let the recogniser listen to the last
+    // seconds; text of a few characters opens a sentence that stays open while words keep coming.
+    subrec_asr_status listenForSong()
+    {
+        constexpr int64_t second = 1000 * kAsrSamplesPerMs;
+        const bool recent = m_songEnd >= 0 && m_end - m_songEnd < 15 * second; // between two verses
+        const auto begin = std::max({m_end - kSongWindow, m_decodedThrough, m_base});
+        if (m_end - begin < (recent ? 2 : 3) * second || m_end - m_probeThrough < (recent ? 1 : 2) * second)
+            return SUBREC_ASR_OK;
+        m_probeThrough = m_end;
+        double energy = 0;
+        for (auto i = begin; i < m_end; ++i) energy += double(m_pcm[size_t(i - m_base)]) * m_pcm[size_t(i - m_base)];
+        if (energy < 3e-5 * double(m_end - begin)) return SUBREC_ASR_OK; // under -45 dBFS
+        subtitle::FinalSegment pass;
+        const auto code = readPass(begin, pass);
+        if (code != SUBREC_ASR_OK) return code;
+        if (spokenCount(pass.words) < (recent ? 3u : 4u)) return SUBREC_ASR_OK;
+        const auto first = std::find_if(pass.words.begin(), pass.words.end(), [](const auto &w) { return !isPunctuation(w.text); });
+        m_song = std::clamp((first->beginMs - 200) * kAsrSamplesPerMs, begin, m_end - 1);
+        pass.begin16k = m_song;
+        m_draft = pass;
+        m_draftThrough = m_end;
+        queueDraft(std::move(pass));
+        return SUBREC_ASR_OK;
+    }
+
+    // Rolling drafts: the final model re-reads the open sentence about twice a second, so a
+    // draft is as accurate as the final. A clause that two passes agree on and that ended over
+    // a second ago is final at once: the next pass starts after it. That keeps every pass short
+    // and cuts long speech at punctuation instead of in the middle of a word. Every pass costs
+    // more the longer the sentence is, so after 5 s it is enough that both passes put a mark at
+    // the same place, whatever they made of the words, and after 7 s the mark of one pass will do.
+    subrec_asr_status roll()
+    {
+        constexpr int64_t firstPass = 600 * kAsrSamplesPerMs, step = 400 * kAsrSamplesPerMs;
+        constexpr int64_t settledMs = 1000, minClauseMs = 1500;
+        constexpr int64_t longMs = 5000, longSettledMs = 700, urgentMs = 7000, urgentSettledMs = 500, samePlaceMs = 300;
+        constexpr int64_t songOverMs = 2000, songUrgentMs = 9000;
+        if (!sentenceOpen()) return listenForSong();
+        const auto begin = sentenceBegin();
+        // Audio time between passes stays above 1.25 x the last decode, so passes never pile up.
+        const auto wait = std::max(step, int64_t(m_draft.decodeMs * 1.25f) * kAsrSamplesPerMs);
+        if (m_end - begin < firstPass || m_end - m_draftThrough < wait) return SUBREC_ASR_OK;
+
+        subtitle::FinalSegment pass;
+        const auto code = readPass(begin, pass);
+        if (code != SUBREC_ASR_OK) return code;
+        m_draftThrough = m_end;
+
+        const auto nowMs = m_end / kAsrSamplesPerMs, beginMs = begin / kAsrSamplesPerMs;
+        if (m_song >= 0) {
+            const auto last = std::find_if(pass.words.rbegin(), pass.words.rend(), [](const auto &w) { return !isPunctuation(w.text); });
+            if (last == pass.words.rend() || nowMs - last->beginMs >= songOverMs) { // the voice has stopped
+                if (spokenCount(pass.words) > 1) {
+                    QueuedResult line;
+                    line.segment = std::move(pass);
+                    line.segment.id = m_nextId++;
+                    m_results.push_back(std::move(line));
+                }
+                m_decodedThrough = m_songEnd = m_probeThrough = m_end;
+                m_song = -1;
+                m_draft = {};
+                ++m_utt;
+                return SUBREC_ASR_OK;
+            }
+        }
+
+        std::string joined;
+        for (const auto &word : pass.words) joined += word.text;
+        size_t settled = 0; // words of the clause that becomes final now
+        int64_t restCutMs = -1; // sung lines end at a rest, mostly without a mark
+        if (joined == pass.text && m_draft.begin16k == begin) {
+            const auto count = std::min(pass.words.size(), m_draft.words.size());
+            // Lyrics are shown line by line, and the model likes a mark after the first two or
+            // three words of a line ("在我眼中，你是谁"): that one does not end a sung line.
+            const auto endsClause = [&](size_t i) {
+                return isClauseMark(pass.words, i) && pass.words[i].endMs - beginMs >= minClauseMs &&
+                       (m_song < 0 || spokenCount(pass.words, i) >= kSongLineChars);
+            };
+            for (size_t i = 0; i + 1 < count && pass.words[i].text == m_draft.words[i].text; ++i)
+                if (endsClause(i) && pass.words[i].endMs + settledMs <= nowMs) settled = i + 1;
+            const auto samePlace = [&](const subtitle::Word &mark) {
+                for (size_t i = 0; i < m_draft.words.size(); ++i)
+                    if (isClauseMark(m_draft.words, i) &&
+                        std::abs(m_draft.words[i].beginMs - mark.beginMs) <= samePlaceMs) return true;
+                return false;
+            };
+            const bool urgent = nowMs - beginMs >= urgentMs;
+            if (!settled && nowMs - beginMs >= longMs)
+                for (size_t i = 0; i + 1 < pass.words.size(); ++i)
+                    if (endsClause(i) && pass.words[i].endMs + (urgent ? urgentSettledMs : longSettledMs) <= nowMs &&
+                        (urgent || samePlace(pass.words[i])))
+                        settled = i + 1;
+            if (!settled && m_song >= 0) {
+                const bool tooLong = nowMs - beginMs >= songUrgentMs;
+                int64_t longest = 0;
+                size_t previous = pass.words.size();
+                for (size_t i = 0; i < pass.words.size(); ++i) {
+                    if (!tooLong && (i >= count || pass.words[i].text != m_draft.words[i].text)) break;
+                    if (isPunctuation(pass.words[i].text)) continue;
+                    if (previous < i && pass.words[i].beginMs - beginMs >= minClauseMs) {
+                        const auto rest = pass.words[i].beginMs - pass.words[previous].beginMs;
+                        if (rest > longest && (tooLong || rest >= lineRestMs(pass.words, i))) {
+                            longest = rest;
+                            restCutMs = pass.words[i].beginMs - std::min<int64_t>(100, rest / 2);
+                            settled = i;
+                        }
+                    }
+                    previous = i;
+                }
+            }
+        }
+        if (settled) {
+            // Token times are spikes inside the sounds: cut half way between the mark and the next word.
+            const auto &mark = pass.words[settled - 1];
+            const auto cut = std::clamp((restCutMs >= 0 ? restCutMs : (mark.beginMs + mark.endMs) / 2) * kAsrSamplesPerMs,
+                                        begin + 1, m_end - 1);
+            QueuedResult clause;
+            clause.segment = pass;
+            clause.segment.id = m_nextId++;
+            clause.segment.end16k = cut;
+            clause.segment.words.resize(settled);
+            clause.segment.words.back().endMs = cut / kAsrSamplesPerMs;
+            clause.segment.text.clear();
+            for (const auto &word : clause.segment.words) clause.segment.text += word.text;
+            m_results.push_back(std::move(clause));
+            m_decodedThrough = cut;
+            ++m_utt;
+            pass.words.erase(pass.words.begin(), pass.words.begin() + settled);
+            pass.begin16k = cut;
+            pass.text.clear();
+            for (const auto &word : pass.words) pass.text += word.text;
+        }
+        m_draft = pass;
+        queueDraft(std::move(pass));
+        return SUBREC_ASR_OK;
+    }
+
     subrec_asr_status decode(int64_t begin, int64_t end, bool forced)
     {
         if (m_cancelled) return cancelled();
@@ -416,6 +661,10 @@ private:
         if (!status.ok()) return failure(status);
         m_results.push_back(std::move(result));
         m_decodedThrough = end;
+        if (m_rolling) {
+            ++m_utt;
+            m_draft = {};
+        }
         return SUBREC_ASR_OK;
     }
 
@@ -430,8 +679,13 @@ private:
             m_vad->feed(m_pcm.data() + (m_vadThrough - m_base), size_t(count), m_vadThrough, closed);
             m_vadThrough += count;
         }
-        const auto natural = closed.size();
+        auto natural = closed.size();
         if (finish) m_vad->finish(closed);
+        if (m_song >= 0) { // the open song line covers whatever the detector closed meanwhile
+            closed.clear();
+            natural = 0;
+            if (finish) closed.emplace_back(sentenceBegin(), m_end);
+        }
         if (m_cancelled) return cancelled();
         for (size_t index = 0; index < closed.size(); ++index) {
             auto [begin, end] = closed[index];
@@ -444,12 +698,16 @@ private:
                 begin = cut;
             }
         }
-        if (finish) return SUBREC_ASR_OK;
-        auto keep = m_vadThrough - m_history;
-        if (m_vad->inSpeech()) {
-            keep = std::max({m_vad->openSegmentBegin16k(), m_decodedThrough, m_base});
+        if (finish) {
+            m_song = -1;
+            return SUBREC_ASR_OK;
+        }
+        auto keep = m_vadThrough - (m_rolling ? std::max(m_history, kSongWindow) : m_history);
+        if (sentenceOpen()) {
+            keep = sentenceBegin();
             while (m_maxSegment > 0 && m_end - keep >= m_maxSegment) {
-                const auto cut = std::min(keep + m_maxSegment, m_end);
+                auto cut = std::min(keep + m_maxSegment, m_end);
+                if (m_rolling) cut = quietCut(keep, cut);
                 if (cut <= keep) break;
                 const auto code = decode(keep, cut, true);
                 if (code != SUBREC_ASR_OK) return code;
@@ -473,6 +731,14 @@ private:
     int64_t m_base = 0, m_end = 0, m_vadThrough = 0, m_decodedThrough = 0;
     int64_t m_maxSegment = 0, m_history = 0, m_nextId = 0;
     int64_t m_streamBegin = -1, m_utt = 0;
+    subtitle::FinalSegment m_draft; // last rolling pass over the open sentence
+    int64_t m_draftThrough = 0;
+    static constexpr int64_t kSongWindow = 5000 * kAsrSamplesPerMs;
+    static constexpr size_t kSongLineChars = 6; // a sung line this long may end at a mark or a short rest
+    int64_t m_song = -1;            // begin of the open sung line, -1 = none
+    int64_t m_songEnd = -1;         // where the last one ended
+    int64_t m_probeThrough = 0;     // last time the recogniser listened for singing
+    bool m_rolling = false;
     bool m_restart = true, m_finished = false, m_streamFailed = false;
 #if SUBREC_ASR_CAPI_FAKE
     std::string m_fakeMode;

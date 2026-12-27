@@ -15,6 +15,7 @@ set(subrec_subtitle_qt_headers
     subtitle/service/subtitle_session.h
     subtitle/service/subtitle_job_runner.h
     subtitle/service/refine_scheduler.h
+    subtitle/service/word_packs.h
     subtitle/models/model_manager.h)
 
 set(pure_sources)

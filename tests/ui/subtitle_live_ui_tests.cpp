@@ -35,7 +35,21 @@ class LiveService : public QObject {
     Q_PROPERTY(QString currentTentative READ tentative NOTIFY currentLineChanged)
     Q_PROPERTY(int degradeLevel READ level NOTIFY changed)
     Q_PROPERTY(QString degradeReason READ reason NOTIFY changed)
+    Q_PROPERTY(QVariantList wordPacks READ wordPacks NOTIFY wordPacksChanged)
 public:
+    QVariantList packs;
+    QVariantList wordPacks() const { return packs; }
+    Q_INVOKABLE void setWordPackEnabled(const QString &id, bool enabled)
+    {
+        for (auto &item : packs) {
+            auto pack = item.toMap();
+            if (pack["id"].toString() == id) pack["enabled"] = enabled;
+            item = pack;
+        }
+        emit wordPacksChanged();
+    }
+    int refreshes = 0;
+    Q_INVOKABLE void refreshWordPacks() { ++refreshes; }
     QString stateValue = "live";
     bool availableValue = true;
     QString confirmedText = "已确认的字";
@@ -53,6 +67,7 @@ public:
 signals:
     void changed();
     void currentLineChanged();
+    void wordPacksChanged();
 };
 
 // ModelManager stub whose invokables record the call order (acceptLicense → requestDownload).
@@ -62,14 +77,6 @@ class OrderManager : public QObject {
 public:
     QString statusValue = "installed";
     QStringList calls;
-    QVariantMap stream;
-    void setStreamState(const QString &phase, const QString &error = {})
-    {
-        stream["downloadState"] = phase;
-        stream["errorText"] = error;
-        setProperty("streamModels", QVariantList{stream});
-        emit changed();
-    }
     QVariantList models() const
     {
         return {QVariantMap{{"modelId", "sensevoice-small"}, {"status", statusValue},
@@ -83,17 +90,13 @@ public:
     Q_INVOKABLE void requestDownload(const QString &modelId)
     {
         calls << QStringLiteral("requestDownload");
-        if (modelId == stream.value("modelId").toString()) {
-            setStreamState("downloading");
-            return;
-        }
+        Q_UNUSED(modelId)
         statusValue = QStringLiteral("downloading");
         emit changed();
     }
     Q_INVOKABLE void cancelDownload(const QString &modelId)
     {
         calls << "cancelDownload:" + modelId;
-        setStreamState("notInstalled");
     }
     Q_INVOKABLE QString remove(const QString &)
     {
@@ -105,69 +108,15 @@ signals:
     void changed();
 };
 
-struct StreamSettingsHost {
-    QTemporaryDir directory;
-    const QString modelId = "streaming-paraformer-bilingual-zh-en-int8";
-    OrderManager manager;
-    LiveService service;
-    SubtitleView view{nullptr};
-    QQmlEngine engine;
-    ModelCatalog *catalog;
-    QSignalSpy warnings{&engine, &QQmlEngine::warnings};
-    QQmlComponent component{&engine};
-    std::unique_ptr<QObject> window;
-
-    StreamSettingsHost()
-    {
-        setUiSettingsIniPath(directory.filePath("ui.ini"));
-        manager.stream = {{"modelId", modelId}, {"role", "stream"}, {"displayName", "Paraformer"},
-                          {"summary", "中文实时字幕草稿"}, {"sizeText", "226 MB"}, {"progress", 0.42},
-                          {"licenseVersion", "1.1"}, {"licenseAccepted", false},
-                          {"licenseName", "Apache-2.0 + FunASR Model Open Source License v1.1"},
-                          {"attribution", "Paraformer / k2-fsa / csukuangfj"}};
-        manager.stream["licenseText"] = manager.stream["attribution"].toString()
-            + QStringLiteral("\nFunASR MODEL_LICENSE v1.1\n").repeated(25) + "Apache-2.0";
-        manager.setStreamState("notInstalled");
-        catalog = new ModelCatalog(&engine);
-        catalog->attach(&manager);
-        ModelCatalog::setInstance(catalog);
-        service.stateValue = "idle";
-        view.attach(&service, {});
-        view.setModelCatalog(catalog);
-        SubtitleView::setInstance(&view);
-        component.setData(R"(
-import QtQuick
-import SubRec.Ui
-Window {
-    width: 768; height: 1200; visible: true
-    SubtitleSettings { width: parent.width }
-    ContentDialogs { anchors.fill: parent }
-}
-)", QUrl("qrc:/subtitle_live_ui_tests/StreamSettings.qml"));
-        if (component.isReady())
-            window.reset(component.create());
-    }
-
-    ~StreamSettingsHost() { setUiSettingsIniPath({}); }
-
-    static QQuickItem *button(QObject *owner, const QString &label)
-    {
-        for (auto *item : owner->findChildren<QQuickItem *>()) {
-            if (item->property("text").toString() == label && item->metaObject()->indexOfSignal("clicked()") >= 0)
-                return item;
-        }
-        return nullptr;
-    }
-
-    static void click(QQuickItem *item)
-    {
-        QVERIFY(item && item->isVisible() && item->window());
-        QTest::mouseClick(item->window(), Qt::LeftButton, Qt::NoModifier,
-                          item->mapToScene(item->boundingRect().center()).toPoint());
-    }
+// The recorder facade shape ControlBar reads (as in recorder_view_tests.cpp).
+// Stand-in for FFGLItem, which main.cpp registers as GLPreview/GLView.
+class FakePreview : public QQuickItem {
+    Q_OBJECT
+    Q_PROPERTY(bool keepRatio MEMBER keepRatio)
+public:
+    bool keepRatio = false;
 };
 
-// The recorder facade shape ControlBar reads (as in recorder_view_tests.cpp).
 class FakeRecorder : public QObject {
     Q_OBJECT
     Q_PROPERTY(QString captureState MEMBER captureState NOTIFY captureStateChanged)
@@ -300,11 +249,14 @@ private slots:
         QCOMPARE(label(), QStringLiteral("字幕：失败"));
     }
 
-    void controlBarLineFollowsSwitchPauseAndDegrade()
+    void subtitleStripShowsOneLineAtATime()
     {
         QTemporaryDir directory;
         setUiSettingsIniPath(directory.filePath("ui.ini"));
+        openUiSettings()->setValue("asr/mode", "live");
         LiveService service;
+        service.confirmedText.clear();
+        service.tentativeText.clear();
         SubtitleView view(nullptr);
         view.attach(&service, {});
         SubtitleView::setInstance(&view);
@@ -317,72 +269,147 @@ private slots:
         QQmlEngine engine;
         QSignalSpy warnings(&engine, &QQmlEngine::warnings);
         QQmlComponent component(&engine);
-        component.loadFromModule("SubRec.Ui", QStringLiteral("ControlBar"));
+        component.loadFromModule("SubRec.Ui", QStringLiteral("SubtitleStrip"));
         QVERIFY2(component.isReady(), qPrintable(component.errorString()));
         std::unique_ptr<QObject> object(component.create());
         QVERIFY(object != nullptr);
         QQuickWindow window;
         window.resize(1000, 800);
-        auto *bar = qobject_cast<QQuickItem *>(object.get());
-        bar->setParentItem(window.contentItem());
-        bar->setWidth(800); // wide layout (>= 720): side by side, no UI 1114 reflow involved
-        bar->setHeight(bar->implicitHeight());
-        auto *row = bar->findChild<QQuickItem *>(QStringLiteral("subtitleLineRow"));
-        auto *confirmed = bar->findChild<QQuickItem *>(QStringLiteral("subtitleLineConfirmed"));
-        auto *tentative = bar->findChild<QQuickItem *>(QStringLiteral("subtitleLineTentative"));
-        QVERIFY(row && confirmed && tentative);
-        QTRY_VERIFY(row->isVisible());
-        QCOMPARE(confirmed->property("text").toString(), QStringLiteral("已确认的字"));
-        QCOMPARE(tentative->property("text").toString(), QStringLiteral("未确认的字"));
-        // The row sits under the timer block and clear of the buttons; it lies inside the
-        // card, and the card heights (104 wide / 148 compact, UI 1114 #1) do not depend on it.
-        const auto rowInsideCard = [&] {
-            const QRectF rect = row->mapRectToItem(bar, QRectF(0, 0, row->width(), row->height()));
-            return QRectF(0, 0, bar->width(), bar->height()).adjusted(-0.5, -0.5, 0.5, 0.5)
-                    .contains(rect);
+        auto *strip = qobject_cast<QQuickItem *>(object.get());
+        strip->setParentItem(window.contentItem());
+        strip->setWidth(673); // PC3's 1081 px window
+        strip->setHeight(strip->implicitHeight());
+        auto *text = strip->findChild<QQuickItem *>(QStringLiteral("subtitleStripText"));
+        auto *hint = strip->findChild<QQuickItem *>(QStringLiteral("subtitleStripHint"));
+        QVERIFY(text && hint);
+        const auto say = [&service](const char *confirmed, const char *tentative = "") {
+            service.confirmedText = QString::fromUtf8(confirmed);
+            service.tentativeText = QString::fromUtf8(tentative);
+            emit service.currentLineChanged();
         };
-        QVERIFY(!bar->property("compact").toBool());
-        QVERIFY(rowInsideCard());
-        QCOMPARE(bar->implicitHeight(), 104.0);
+        const auto shown = [text] { return text->property("text").toString(); };
+        QCOMPARE(hint->property("text").toString(), QStringLiteral("正在听…"));
+        QVERIFY(!text->isVisible());
 
-        // Compact (< 720) but still side by side: the save line moves under the buttons and
-        // the card is 148 high; the row sits just above the save line, still inside the card.
-        bar->setWidth(656);
-        bar->setHeight(bar->implicitHeight());
-        QVERIFY(bar->property("compact").toBool());
-        QVERIFY(!bar->property("stacked").toBool());
-        QTRY_VERIFY(row->isVisible());
-        QVERIFY(rowInsideCard());
-        QCOMPARE(bar->implicitHeight(), 148.0);
+        // The line grows word by word: confirmed and tentative words together.
+        say("赵松元的", "投球");
+        QCOMPARE(shown(), QStringLiteral("赵松元的投球"));
+        QVERIFY(text->isVisible() && !hint->isVisible());
+        QCOMPARE(text->property("lineCount").toInt(), 1);
+        // A finished clause stays without its comma until the next one has a word.
+        say("赵松元的投球攻门非常精彩，");
+        QCOMPARE(shown(), QStringLiteral("赵松元的投球攻门非常精彩"));
+        say("赵松元的投球攻门非常精彩，对方");
+        QCOMPARE(shown(), QStringLiteral("对方"));
+        // The end of one line and the start of the next in one update: first line completes first.
+        say("赵松元的投球攻门非常精彩，对方门将也是做出了极限扑救。当然");
+        QCOMPARE(shown(), QStringLiteral("对方门将也是做出了极限扑救"));
+        QTRY_COMPARE(shown(), QStringLiteral("当然"));
 
-        bar->setWidth(800); // back to the wide layout for the switch / degrade / pause checks
-        bar->setHeight(bar->implicitHeight());
-        QTRY_VERIFY(row->isVisible());
+        // An empty final clears the current sentence at once (2026-12-24 PC3 log); the line stays.
+        say("");
+        QCOMPARE(shown(), QStringLiteral("当然"));
+        QVERIFY(text->isVisible());
 
-        view.setShowControlBarLine(false);
-        QTRY_VERIFY(!row->isVisible());
-        view.setShowControlBarLine(true);
-        QTRY_VERIFY(row->isVisible());
+        const auto lines = [&](const QString &sentence) {
+            QVariant result;
+            QMetaObject::invokeMethod(strip, "linesOf", Q_RETURN_ARG(QVariant, result), Q_ARG(QString, sentence));
+            return result.toStringList();
+        };
+        // Short clauses stay together; 20 characters is the limit; words and numbers stay whole.
+        QCOMPARE(lines(QStringLiteral("当然，赵松元引起关注，可不仅仅是因为头球啊！")),
+                 (QStringList{QStringLiteral("当然，赵松元引起关注"), QStringLiteral("可不仅仅是因为头球啊！")}));
+        QCOMPARE(lines(QStringLiteral("一二三四五六七八九十一二三四五六七八九十一二")),
+                 (QStringList{QStringLiteral("一二三四五六七八九十一二三四五六七八九十"), QStringLiteral("一二")}));
+        QCOMPARE(lines(QStringLiteral("你要知道他的身高有1.94米。")), QStringList{QStringLiteral("你要知道他的身高有1.94米")});
+        QCOMPARE(lines(QStringLiteral("this is a subtitle line made of whole words only")),
+                 (QStringList{QStringLiteral("this is a subtitle line made of whole"), QStringLiteral("words only")}));
+        for (const QString &whole : {QStringLiteral("国足没有放弃，这次万向前场得球之后，精彩转身抡出一脚世界波。")})
+            for (int n = 1; n < whole.size(); ++n) { // a complete line never changes while the sentence grows
+                const auto now = lines(whole.left(n)), later = lines(whole.left(n + 1));
+                for (int i = 0; i + 1 < now.size(); ++i) QCOMPARE(later[i], now[i]);
+            }
 
-        service.levelValue = 2; // §6.2: no current line from L2 on
+        service.levelValue = 2; // §6.2: no live text from L2 on
+        service.reasonText = QStringLiteral("字幕正在追赶");
         service.push();
-        QTRY_VERIFY(!row->isVisible());
+        QTRY_VERIFY(hint->isVisible());
+        QVERIFY(!text->isVisible());
+        QCOMPARE(hint->property("text").toString(), service.reasonText);
         service.levelValue = 0;
         service.push();
-        QTRY_VERIFY(row->isVisible());
+        say("继续");
+        QCOMPARE(shown(), QStringLiteral("继续"));
 
-        recorder.captureState = QStringLiteral("Paused"); // 暂停期间清空（§12.2）
+        const qreal bandHeight = strip->implicitHeight();
+        QVERIFY(bandHeight <= 48);
+        recorder.captureState = QStringLiteral("Paused");
         emit recorder.captureStateChanged();
-        QTRY_VERIFY(!row->isVisible());
-        recorder.captureState = QStringLiteral("Running");
-        emit recorder.captureStateChanged();
-        QTRY_VERIFY(row->isVisible());
+        QTRY_VERIFY(!text->isVisible());
+        QCOMPARE(hint->property("text").toString(), QStringLiteral("已暂停"));
+        QCOMPARE(strip->implicitHeight(), bandHeight);
 
-        service.confirmedText.clear();
-        service.tentativeText.clear();
-        emit service.currentLineChanged();
-        QTRY_VERIFY(!row->isVisible());
+        QVERIFY(strip->property("wanted").toBool());
+        view.setShowControlBarLine(false);
+        QVERIFY(!strip->property("wanted").toBool());
         QCOMPARE(warnings.count(), 0);
+        RecorderView::setInstance(nullptr);
+        SubtitleView::setInstance(nullptr);
+        setUiSettingsIniPath({});
+    }
+
+    void recordPageKeepsStripAndButtonsOnScreen()
+    {
+        qmlRegisterType<FakePreview>("GLPreview", 1, 0, "GLView");
+        QTemporaryDir directory;
+        setUiSettingsIniPath(directory.filePath("ui.ini"));
+        openUiSettings()->setValue("asr/mode", "live");
+        LiveService service;
+        SubtitleView view(nullptr);
+        view.attach(&service, {});
+        SubtitleView::setInstance(&view);
+        FakeRecorder recorder;
+        RecorderView recorderView(nullptr);
+        recorderView.attach(&recorder, {});
+        RecorderView::setInstance(&recorderView);
+
+        QQmlEngine engine;
+        QQmlComponent component(&engine);
+        component.loadFromModule("SubRec.Ui", QStringLiteral("RecordPage"));
+        QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+        std::unique_ptr<QObject> object(component.create());
+        QVERIFY(object != nullptr);
+        QQuickWindow window;
+        auto *page = qobject_cast<QQuickItem *>(object.get());
+        page->setParentItem(window.contentItem());
+        window.show(); // the page's Columns lay out on polish, which needs a shown window
+        auto *strip = page->findChild<QQuickItem *>(QStringLiteral("subtitleStrip"));
+        auto *bar = page->findChild<QQuickItem *>(QStringLiteral("controlBar"));
+        auto *sources = page->findChild<QQuickItem *>(QStringLiteral("sourcePanel"));
+        QVERIFY(strip && bar && sources);
+        const auto rect = [page](QQuickItem *item) {
+            return item->mapRectToItem(page, QRectF(0, 0, item->width(), item->height()));
+        };
+        // Page sizes at 1280x800, the 1081x705 window used on PC3, and the 960x640 minimum
+        // (title bar 40, nav rail 200 / 64 / 64).
+        for (const QSizeF size : {QSizeF(1080, 760), QSizeF(1017, 665), QSizeF(896, 600)}) {
+            window.resize(size.toSize());
+            page->setSize(size);
+            QTRY_COMPARE(strip->width(), page->property("previewWidth").toReal());
+            const qreal previewHeight = page->property("previewHeight").toReal();
+            QVERIFY(previewHeight >= 180);
+            QTRY_COMPARE(rect(strip).top(), 40 + 16 + previewHeight + 8);
+            QTRY_COMPARE(rect(bar).top(), rect(strip).bottom() + 16);
+            QVERIFY2(rect(bar).bottom() <= size.height(), "record buttons on screen without scrolling");
+            QVERIFY(rect(sources).bottom() >= rect(bar).bottom() - 0.5);
+        }
+        // Switched off: the preview takes the room back.
+        const qreal before = page->property("previewHeight").toReal();
+        view.setShowControlBarLine(false);
+        QTRY_VERIFY(!strip->isVisible());
+        QVERIFY(page->property("previewHeight").toReal() > before);
+        QTRY_VERIFY(qAbs(rect(bar).top() - (40 + 16 + page->property("previewHeight").toReal() + 16)) < 0.5);
+        object.reset();
         RecorderView::setInstance(nullptr);
         SubtitleView::setInstance(nullptr);
         setUiSettingsIniPath({});
@@ -419,181 +446,139 @@ private slots:
         FloatingBarView::setInstance(nullptr);
     }
 
-    void streamModelOptInAndLicense()
+    // Drafts come from the final model: the page offers no second model and no draft switch.
+    void settingsOfferNoSeparateDraftModel()
     {
         QTemporaryDir directory;
         setUiSettingsIniPath(directory.filePath("ui.ini"));
+        LiveService service;
+        service.stateValue = "idle";
+        SubtitleView view(nullptr);
+        view.attach(&service, {});
+        QQmlEngine engine;
+        auto *catalog = new ModelCatalog(&engine);
         OrderManager manager;
-        const QString id = "streaming-paraformer-bilingual-zh-en-int8";
-        QVariantMap info{{"modelId", id}, {"role", "stream"}, {"licenseVersion", "1.1"},
-                         {"licenseText", "Apache-2.0 + FunASR"}, {"attribution", "Paraformer"},
-                         {"downloadState", "notInstalled"}, {"licenseAccepted", false}};
-        manager.setProperty("streamModels", QVariantList{info});
-        ModelCatalog catalog(nullptr);
-        catalog.attach(&manager);
-        QCOMPARE(catalog.models()->count(), 2);
-        QVERIFY(catalog.streamModelId().isEmpty());
-        QCOMPARE(catalog.streamModel()["downloadState"].toString(), QString("notInstalled"));
-        QCOMPARE(catalog.modelInfo(id)["attribution"].toString(), QString("Paraformer"));
-        QSignalSpy changed(&catalog, &ModelCatalog::catalogChanged);
-        QSignalSpy prompt(&catalog, &ModelCatalog::licenseRequired);
-        catalog.setStreamModelId("sensevoice-small");
-        QVERIFY(catalog.streamModelId().isEmpty());
-        catalog.setStreamModelId(id);
-        QCOMPARE(changed.size(), 1);
-        QCOMPARE(openUiSettings()->value("asr/streamModelId").toString(), id);
-        QVERIFY(catalog.streamModel()["selected"].toBool());
-        QVERIFY(manager.calls.isEmpty());
-        catalog.acceptLicenseAndDownload(id);
-        QVERIFY(manager.calls.isEmpty());
-        QVERIFY(!openUiSettings()->contains("asr/licenseAccepted/" + id));
-        catalog.requestDownload(id);
-        QCOMPARE(prompt.size(), 1);
-        QCOMPARE(prompt.first()[0].toString(), id);
-        QVERIFY(manager.calls.isEmpty());
-        QCOMPARE(catalog.modelInfo(id)["licenseText"].toString(), info["licenseText"].toString());
-        catalog.acceptLicenseAndDownload(id);
-        catalog.acceptLicenseAndDownload(id);
-        QCOMPARE(manager.calls, (QStringList{"acceptLicense:1.1", "requestDownload"}));
-        QVERIFY(openUiSettings()->value("asr/licenseAccepted/" + id).toBool());
-        info["downloadState"] = "ready";
-        manager.setProperty("streamModels", QVariantList{info});
-        changed.clear();
-        emit manager.changed();
-        QCOMPARE(changed.size(), 1);
-        QCOMPARE(catalog.streamModel()["downloadState"].toString(), QString("ready"));
-        catalog.setSelectionLocked(true);
-        catalog.setStreamModelId({});
-        QCOMPARE(catalog.streamModelId(), id);
-        QVERIFY(!catalog.remove(id).isEmpty());
-        catalog.setSelectionLocked(false);
-        catalog.setStreamModelId({});
-        QVERIFY(catalog.streamModelId().isEmpty());
-        QVERIFY(!openUiSettings()->contains("asr/modelId"));
+        catalog->attach(&manager);
+        ModelCatalog::setInstance(catalog);
+        view.setModelCatalog(catalog);
+        SubtitleView::setInstance(&view);
+        QSignalSpy warnings(&engine, &QQmlEngine::warnings);
+        QQmlComponent component(&engine);
+        component.setData("import QtQuick\nimport SubRec.Ui\nWindow { width: 768; height: 1200; visible: true\n"
+                          "SubtitleSettings { width: parent.width } }",
+                          QUrl("qrc:/subtitle_live_ui_tests/Settings.qml"));
+        QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+        std::unique_ptr<QObject> window(component.create());
+        QVERIFY(window != nullptr);
+        int rows = 0;
+        QList<QQuickItem *> items{qobject_cast<QQuickWindow *>(window.get())->contentItem()};
+        for (int i = 0; i < items.size(); ++i) { // visual tree: the model rows are Repeater delegates
+            auto *item = items[i];
+            items += item->childItems();
+            const auto text = item->property("text").toString() + item->property("title").toString();
+            QVERIFY2(!text.contains("Paraformer") && !text.contains(QStringLiteral("草稿")), qPrintable(text));
+            rows += item->objectName() == "modelStatus";
+        }
+        QCOMPARE(rows, catalog->models()->count());
+        QCOMPARE(warnings.count(), 0);
+        window.reset();
+        SubtitleView::setInstance(nullptr);
+        ModelCatalog::setInstance(nullptr);
         setUiSettingsIniPath({});
     }
 
-    void streamSettingsSwitchOptIn()
+    // Typed words are stored without leaving the field, and while recording nothing changes.
+    void settingsStoreTheWordList()
     {
-        StreamSettingsHost host;
-        QVERIFY2(host.window, qPrintable(host.component.errorString()));
-        auto *setting = host.window->findChild<QQuickItem *>("streamModelSetting");
-        auto *toggle = host.window->findChild<QQuickItem *>("streamModelSwitch");
-        QVERIFY(setting && toggle);
-        QTRY_VERIFY(toggle->isVisible() && toggle->isEnabled() && toggle->width() > 0);
-        QVERIFY(setting->property("title").toString().contains("实验性"));
-        QVERIFY(!toggle->property("checked").toBool());
-        QVERIFY(host.catalog->streamModelId().isEmpty());
-        QSignalSpy prompt(host.catalog, &ModelCatalog::licenseRequired);
-        host.click(toggle);
-        QCOMPARE(host.catalog->streamModelId(), host.modelId);
-        QVERIFY(toggle->property("checked").toBool());
-        host.view.setCapturing(true);
-        QVERIFY(!toggle->isEnabled());
-        host.view.setCapturing(false);
-        host.click(toggle);
-        QVERIFY(!toggle->property("checked").toBool());
-        QVERIFY(openUiSettings()->value("asr/streamModelId").toString().isEmpty());
-        QVERIFY(!openUiSettings()->contains("asr/modelId"));
-        QVERIFY(host.manager.calls.isEmpty());
-        QCOMPARE(prompt.count(), 0);
-        QCOMPARE(host.warnings.count(), 0);
+        QTemporaryDir directory;
+        setUiSettingsIniPath(directory.filePath("ui.ini"));
+        openUiSettings()->setValue("asr/glossary", QStringLiteral("传中"));
+        LiveService service;
+        service.stateValue = "idle";
+        SubtitleView view(nullptr);
+        view.attach(&service, {});
+        QQmlEngine engine;
+        SubtitleView::setInstance(&view);
+        QSignalSpy warnings(&engine, &QQmlEngine::warnings);
+        QQmlComponent component(&engine);
+        component.setData("import QtQuick\nimport SubRec.Ui\nWindow { width: 768; height: 1300; visible: true\n"
+                          "SubtitleSettings { width: parent.width } }",
+                          QUrl("qrc:/subtitle_live_ui_tests/WordList.qml"));
+        QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+        std::unique_ptr<QObject> window(component.create());
+        QVERIFY(window != nullptr);
+        auto *field = window->findChild<QQuickItem *>("glossaryField");
+        auto *input = window->findChild<QQuickItem *>("textAreaInput");
+        QVERIFY(field && input);
+        QCOMPARE(input->property("text").toString(), QStringLiteral("传中"));
+        QTRY_COMPARE(field->height(), 132.0); // laid out with the next frame
+        QTRY_COMPARE(field->width(), 464.0);
+        input->forceActiveFocus();
+        QMetaObject::invokeMethod(input, "append", Q_ARG(QString, QStringLiteral("优7=U17")));
+        QTRY_COMPARE(view.glossary(), QStringLiteral("传中\n优7=U17"));
+        QCOMPARE(input->property("text").toString(), QStringLiteral("传中\n优7=U17"));
+        view.setCapturing(true);
+        QTRY_VERIFY(input->property("readOnly").toBool());
+        QCOMPARE(warnings.count(), 0);
+        window.reset();
+        SubtitleView::setInstance(nullptr);
+        setUiSettingsIniPath({});
     }
 
-    void streamSettingsDownloadStates()
+    // Word packs come from the service; their switches also work while recording.
+    void settingsListTheWordPacks()
     {
-        StreamSettingsHost host;
-        QVERIFY2(host.window, qPrintable(host.component.errorString()));
-        auto *row = host.window->findChild<QQuickItem *>("streamModelRow");
-        QVERIFY(row && row->isVisible());
-        auto *status = row->findChild<QQuickItem *>("modelStatus");
-        auto *action = row->findChild<QQuickItem *>("modelAction");
-        auto *progress = row->findChild<QQuickItem *>("modelProgress");
-        auto *error = host.window->findChild<QQuickItem *>("streamModelError");
-        QVERIFY(status && action && progress && error);
-        QTRY_VERIFY(status->isVisible() && action->isVisible() && action->width() > 0);
-        QCOMPARE(status->property("text").toString(), QString("未下载"));
-        QCOMPARE(action->property("text").toString(), QString("下载"));
-        QVERIFY(!progress->isVisible() && !error->isVisible());
-        host.manager.setStreamState("downloading");
-        QCOMPARE(status->property("text").toString(), QString("下载中"));
-        QCOMPARE(action->property("text").toString(), QString("取消"));
-        QVERIFY(progress->isVisible());
-        QCOMPARE(progress->property("value").toDouble(), 0.42);
-        host.click(action);
-        QCOMPARE(host.manager.calls, QStringList{"cancelDownload:" + host.modelId});
-        QCOMPARE(status->property("text").toString(), QString("未下载"));
-        host.manager.setStreamState("ready");
-        QCOMPARE(status->property("text").toString(), QString("就绪"));
-        QVERIFY(!action->isEnabled() && !progress->isVisible() && !error->isVisible());
-        host.click(host.button(row, "许可与署名"));
-        auto *dialog = host.window->findChild<QObject *>("modelLicenseDialog");
-        QVERIFY(dialog);
-        QTRY_VERIFY(dialog->property("opened").toBool());
-        QVERIFY(dialog->property("readOnly").toBool());
-        QVERIFY(QMetaObject::invokeMethod(dialog, "accept"));
-        QTRY_VERIFY(!dialog->property("visible").toBool());
-        host.manager.setStreamState("failed", "SHA256 校验失败");
-        QCOMPARE(status->property("text").toString(), QString("失败"));
-        QVERIFY(error->isVisible() && action->isEnabled());
-        QCOMPARE(error->property("text").toString(), QString("SHA256 校验失败"));
-        QCOMPARE(action->property("text").toString(), QString("重试"));
-        QSignalSpy prompt(host.catalog, &ModelCatalog::licenseRequired);
-        host.click(action);
-        QCOMPARE(prompt.count(), 1);
-        QCOMPARE(host.manager.calls.size(), 1);
-        QCOMPARE(host.warnings.count(), 0);
-    }
-
-    void streamSettingsLicenseGate()
-    {
-        StreamSettingsHost host;
-        QVERIFY2(host.window, qPrintable(host.component.errorString()));
-        auto *row = host.window->findChild<QQuickItem *>("streamModelRow");
-        auto *dialog = host.window->findChild<QObject *>("modelLicenseDialog");
-        QVERIFY(row && dialog);
-        auto *download = row->findChild<QQuickItem *>("modelAction");
-        QVERIFY(download);
-        QTRY_VERIFY(download->width() > 0 && download->isEnabled());
-        QSignalSpy prompt(host.catalog, &ModelCatalog::licenseRequired);
-        host.click(download);
-        QCOMPARE(prompt.count(), 1);
-        QCOMPARE(prompt.first().first().toString(), host.modelId);
-        QTRY_VERIFY(dialog->property("opened").toBool());
-        QVERIFY(!dialog->property("readOnly").toBool());
-        auto *content = dialog->property("contentItem").value<QQuickItem *>();
-        QVERIFY(content);
-        auto *scroll = dialog->findChild<QQuickItem *>("modelLicenseScroll");
-        auto *terms = dialog->findChild<QQuickItem *>("modelLicenseText");
-        auto *agreement = dialog->findChild<QQuickItem *>("modelLicenseAgreement");
-        auto *accept = host.button(content, "同意并下载");
-        QVERIFY(scroll && terms);
-        QVERIFY(agreement);
-        QVERIFY(accept);
-        QVERIFY(terms->isVisible() && terms->height() > scroll->height());
-        QVERIFY(scroll->property("contentHeight").toReal() >= terms->height());
-        QCOMPARE(terms->property("text").toString(), host.manager.stream["licenseText"].toString());
-        QVERIFY(!agreement->property("checked").toBool() && !accept->isEnabled());
-        host.click(accept);
-        QVERIFY(host.manager.calls.isEmpty());
-        host.click(agreement);
-        QVERIFY(accept->isEnabled());
-        host.click(host.button(content, "取消"));
-        QTRY_VERIFY(!dialog->property("visible").toBool());
-        QVERIFY(host.manager.calls.isEmpty());
-        QVERIFY(!openUiSettings()->contains("asr/licenseAccepted/" + host.modelId));
-        host.click(download);
-        QTRY_VERIFY(dialog->property("opened").toBool());
-        QCOMPARE(prompt.count(), 2);
-        QVERIFY(!agreement->property("checked").toBool() && !accept->isEnabled());
-        host.click(agreement);
-        QVERIFY(host.manager.calls.isEmpty());
-        host.click(accept);
-        QCOMPARE(host.manager.calls, (QStringList{"acceptLicense:1.1", "requestDownload"}));
-        QCOMPARE(download->property("text").toString(), QString("取消"));
-        QVERIFY(openUiSettings()->value("asr/licenseAccepted/" + host.modelId).toBool());
-        QVERIFY(host.catalog->streamModelId().isEmpty());
-        QCOMPARE(host.warnings.count(), 0);
+        QTemporaryDir directory;
+        setUiSettingsIniPath(directory.filePath("ui.ini"));
+        const auto pack = [](const char *id, const char *name, int words, bool builtIn, const char *error) {
+            return QVariantMap{{"id", id}, {"name", name}, {"note", builtIn ? "说明文字" : ""}, {"words", words},
+                               {"builtIn", builtIn}, {"enabled", false}, {"error", error}};
+        };
+        LiveService service;
+        service.packs = {pack("football", "足球解说", 49, true, ""), pack("mine", "我的球员", 2, false, ""),
+                         pack("broken", "旧编码", 0, false, "不是 UTF-8 编码")};
+        SubtitleView view(nullptr);
+        view.attach(&service, {});
+        QQmlEngine engine;
+        SubtitleView::setInstance(&view);
+        QSignalSpy warnings(&engine, &QQmlEngine::warnings);
+        QQmlComponent component(&engine);
+        component.setData("import QtQuick\nimport SubRec.Ui\nWindow { width: 768; height: 1500; visible: true\n"
+                          "SubtitleSettings { width: parent.width } }",
+                          QUrl("qrc:/subtitle_live_ui_tests/WordPacks.qml"));
+        QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+        std::unique_ptr<QObject> window(component.create());
+        QVERIFY(window != nullptr);
+        QCOMPARE(service.refreshes, 1);
+        const auto find = [&](const QString &name) -> QQuickItem * {
+            QList<QQuickItem *> items{qobject_cast<QQuickWindow *>(window.get())->contentItem()};
+            for (int i = 0; i < items.size(); ++i) {
+                if (items[i]->objectName() == name) return items[i];
+                items += items[i]->childItems();
+            }
+            return nullptr;
+        };
+        const auto toggle = [&](const QString &name) -> QQuickItem * {
+            auto *row = find(name);
+            return row ? row->childItems().value(0) : nullptr;
+        };
+        QVERIFY(toggle("wordPack_football") && toggle("wordPack_mine") && toggle("wordPack_broken"));
+        QVERIFY(!toggle("wordPack_broken")->isEnabled());
+        auto *folderButton = find("openWordPackFolder");
+        QVERIFY(folderButton);
+        QTRY_VERIFY(find("wordPack_broken")->height() >= 20); // laid out: rows do not overlap the button
+        QTRY_VERIFY(folderButton->y() >= find("wordPack_broken")->y() + find("wordPack_broken")->height());
+        view.setCapturing(true);
+        QVERIFY(toggle("wordPack_mine")->isEnabled());
+        const auto centre = toggle("wordPack_mine")->mapToScene(QPointF(18, 10)).toPoint();
+        QTest::mouseClick(qobject_cast<QQuickWindow *>(window.get()), Qt::LeftButton, {}, centre);
+        QTRY_VERIFY(view.wordPacks().at(1).toMap()["enabled"].toBool());
+        QTRY_VERIFY(toggle("wordPack_mine")->property("checked").toBool());
+        QVERIFY(!toggle("wordPack_football")->property("checked").toBool());
+        QCOMPARE(warnings.count(), 0);
+        window.reset();
+        SubtitleView::setInstance(nullptr);
+        setUiSettingsIniPath({});
     }
 
     void licenseOrderAndInUseLock()

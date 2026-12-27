@@ -269,7 +269,10 @@ if(TARGET subrec_asr_engine)
 endif()
 foreach(case IN ITEMS capi_buffer_too_small_keeps_result_queued capi_exception_becomes_status
                       capi_bad_alloc_is_105 capi_cancel_from_other_thread capi_utf8_model_path
-                      capi_vad_max_segment_rejects_small_value)
+                      capi_vad_max_segment_rejects_small_value capi_rolling_drafts_settle_clauses
+                      capi_rolling_never_cuts_inside_a_number capi_rolling_cuts_long_speech_at_marks_of_unstable_text
+                      capi_rolling_hears_singing_the_detector_misses capi_rolling_stays_quiet_on_music_without_words
+                      capi_rolling_keeps_a_slow_song_line_whole capi_rolling_does_not_end_a_sung_line_at_an_early_mark)
     add_test(NAME ${case} COMMAND asr_capi_tests ${case})
     set_tests_properties(${case} PROPERTIES TIMEOUT 15 LABELS "subtitle;asr_host" ENVIRONMENT "SUBREC_ASR_TEST_HOOKS=1")
 endforeach()

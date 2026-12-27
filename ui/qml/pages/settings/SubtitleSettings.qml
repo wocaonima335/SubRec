@@ -15,7 +15,6 @@ import QtQuick.Controls.Basic
 ColumnLayout {
     id: root
     spacing: Theme.space16
-    readonly property var streamModel: ModelCatalog.streamModel
 
     // TODO(U8): rows.
     Text {
@@ -75,7 +74,7 @@ ColumnLayout {
         }
     }
 
-    // F (design-live-v2 §12.3): live-display switches. The control-bar one is always
+    // F (design-live-v2 §12.3): live-display switches. The record-page strip is always
     // available (the main window is capture-excluded while recording). The floating-bar
     // one only when CaptureExclusion is supported, ExcludeMode != Never and the capture
     // backend is 桌面复制 (§12.4 rule 2); otherwise grayed out with the reason.
@@ -106,7 +105,7 @@ ColumnLayout {
                     }
                 }
                 Text {
-                    text: "控制栏显示当前句"
+                    text: "录制页显示字幕区"
                     font: Theme.bodyFont
                     color: liveDisplayControl.enabled ? Theme.textPrimary : Theme.textTertiary
                 }
@@ -172,46 +171,79 @@ ColumnLayout {
         wrapMode: Text.WordWrap
     }
     FormRow {
-        id: streamSetting
-        objectName: "streamModelSetting"
-        title: "流式字幕草稿（实验性）"
-        description: streamRow.modelId.length > 0 ? (root.streamModel.summary || "") : "流式模型不可用"
-        extraText: streamRow.selected && streamRow.status !== "installed" ? "模型未就绪，录制时仍使用原有识别方式。" : ""
-        control: AppSwitch {
-            objectName: "streamModelSwitch"
-            Accessible.name: streamSetting.title
-            backendChecked: streamRow.selected
-            enabled: streamRow.modelId.length > 0 && !SubtitleView.settingsLocked
-            onToggledTo: function (value) {
-                ModelCatalog.streamModelId = value ? streamRow.modelId : "";
+        wide: true
+        title: "常用词纠正"
+        description: "每行一个人名或术语，读音相同的错字会自动改成它。写成“错词=对词”就只改这一种错法，例如 优7=U17；两个字的词容易误改，建议这样写。下次录制生效。"
+        control: AppTextArea {
+            objectName: "glossaryField"
+            implicitWidth: 464
+            implicitHeight: 132
+            locked: SubtitleView.settingsLocked
+            placeholderText: "传中\n攻门\n优7=U17"
+            text: SubtitleView.glossary
+            onCommitted: function (value) {
+                SubtitleView.glossary = value;
             }
         }
     }
-    ModelRow {
-        id: streamRow
-        objectName: "streamModelRow"
-        Layout.fillWidth: true
-        visible: modelId.length > 0
-        stream: true
-        modelId: root.streamModel.modelId || ""
-        displayName: root.streamModel.displayName || ""
-        summary: root.streamModel.sizeText || ""
-        status: root.streamModel.downloadState === "ready" ? "installed" : (root.streamModel.downloadState || "notInstalled")
-        progress: root.streamModel.progress || 0
-        bytesDone: root.streamModel.bytesDone || 0
-        bytesTotal: root.streamModel.bytesTotal || 0
-        selected: modelId.length > 0 && ModelCatalog.streamModelId === modelId
-        inUse: root.streamModel.inUse || false
-    }
-    Text {
-        objectName: "streamModelError"
-        Layout.fillWidth: true
-        visible: streamRow.status === "failed" && text.length > 0
-        text: root.streamModel.errorText || ""
-        textFormat: Text.PlainText
-        wrapMode: Text.Wrap
-        color: Theme.dangerFg
-        font: Theme.captionFont
+    FormRow {
+        id: wordPackRow
+        wide: true
+        title: "词库"
+        description: "一个 .txt 文件就是一个词库，写法和上面一样。放进词库文件夹会自动出现在这里；打开就生效，录制中也可以切换。"
+        Component.onCompleted: SubtitleView.refreshWordPacks()
+        control: ColumnLayout {
+            implicitWidth: 464
+            spacing: Theme.space12
+
+            Repeater {
+                model: SubtitleView.wordPacks
+                delegate: RowLayout {
+                    id: pack
+                    required property var modelData
+                    objectName: "wordPack_" + pack.modelData.id
+                    readonly property bool broken: pack.modelData.error.length > 0
+                    Layout.fillWidth: true
+                    spacing: Theme.space12
+
+                    AppSwitch {
+                        Layout.alignment: Qt.AlignTop
+                        backendChecked: pack.modelData.enabled
+                        enabled: !pack.broken || pack.modelData.enabled
+                        disabledReason: pack.modelData.error
+                        onToggledTo: function (value) {
+                            SubtitleView.setWordPackEnabled(pack.modelData.id, value);
+                        }
+                    }
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        spacing: 2
+                        Text {
+                            Layout.fillWidth: true
+                            text: pack.modelData.name + (pack.broken ? "" : "（" + pack.modelData.words + " 个词" + (pack.modelData.builtIn ? "，自带" : "") + "）")
+                            textFormat: Text.PlainText
+                            font: Theme.bodyFont
+                            color: Theme.textPrimary
+                            elide: Text.ElideRight
+                        }
+                        Text {
+                            visible: text.length > 0
+                            Layout.fillWidth: true
+                            text: pack.broken ? pack.modelData.error : pack.modelData.note
+                            textFormat: Text.PlainText
+                            font: Theme.captionFont
+                            color: pack.broken ? Theme.dangerFg : Theme.textSecondary
+                            wrapMode: Text.WordWrap
+                        }
+                    }
+                }
+            }
+            AppButton {
+                objectName: "openWordPackFolder"
+                text: "打开词库文件夹"
+                onClicked: SubtitleView.openWordPackFolder()
+            }
+        }
     }
     FormGroupTitle {
         text: "字幕格式与性能"
@@ -250,7 +282,7 @@ ColumnLayout {
     }
     FormRow {
         title: "线程数"
-        description: "数值越大识别越快，但会和录制抢 CPU，建议保持 1"
+        description: "数值越大识别越快，但会和录制抢 CPU，建议保持默认的 " + SubtitleView.defaultThreads
         control: AppComboBox {
             enabled: !SubtitleView.settingsLocked
             model: [

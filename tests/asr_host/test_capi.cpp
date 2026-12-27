@@ -386,6 +386,193 @@ TEST(capi_buffer_too_small_keeps_result_queued)
     CHECK(subrec_asr_engine_poll(engine.get(), &result, &available) == 0 && !available);
 }
 
+TEST(capi_rolling_drafts_settle_clauses)
+{
+    auto config = configuration("fake:clause");
+    config.stream_kind = "rolling"; // no stream model directory
+    auto engine = create(config);
+    struct Item { int32_t kind; int64_t utt, begin, end; int32_t forced; std::string text; };
+    std::vector<Item> items;
+    char text[256], wordText[256];
+    subrec_asr_word words[64];
+    const std::vector<float> speech(3200, 0.8f), silence(3200, 0.f);
+    int64_t at = 0;
+    auto feed = [&](const std::vector<float> &pcm, int blocks) {
+        for (int i = 0; i < blocks; ++i, at += int64_t(pcm.size())) {
+            CHECK(subrec_asr_engine_accept(engine.get(), pcm.data(), pcm.size(), at) == 0);
+            for (;;) {
+                subrec_asr_result result{};
+                result.struct_size = sizeof(result);
+                result.text = text; result.text_capacity = sizeof(text);
+                result.words = words; result.words_capacity = 64;
+                result.word_text = wordText; result.word_text_capacity = sizeof(wordText);
+                int32_t available = 0;
+                CHECK(subrec_asr_engine_poll(engine.get(), &result, &available) == 0);
+                if (!available) break;
+                items.push_back({result.kind, result.utt, result.begin16k, result.end16k, result.forced_cut,
+                                 std::string(result.text, result.text_length)});
+            }
+        }
+    };
+    feed(speech, 25); // 5 s of speech: one character per 250 ms, the first clause ends at 2.25 s
+    size_t clause = 0;
+    while (clause < items.size() && items[clause].kind != SUBREC_ASR_RESULT_FINAL) ++clause;
+    CHECK(clause > 1 && clause + 1 < items.size());
+    for (size_t i = 0; i < clause; ++i) {
+        CHECK(items[i].utt == 0 && !items[i].text.empty());
+        CHECK(!i || items[i].text.compare(0, items[i - 1].text.size(), items[i - 1].text) == 0);
+        CHECK(items[i].text.compare(items[i].text.size() - 3, 3, "，") != 0); // an open draft has no closing mark
+    }
+    CHECK(items[clause].text == "一二三四五六七八，" && !items[clause].forced);
+    // The rest of the sentence goes on as the next draft, exactly where the clause ended.
+    CHECK(items[clause + 1].kind == SUBREC_ASR_RESULT_STREAM && items[clause + 1].utt == 1);
+    CHECK(items[clause + 1].begin == items[clause].end);
+    CHECK(items[clause].end > 32000 && items[clause].end < 40000);
+
+    const auto before = items.size();
+    feed(silence, 5); // the sentence closes: a final for what is left, no draft after it
+    CHECK(items.size() > before && items.back().kind == SUBREC_ASR_RESULT_FINAL);
+    int64_t through = 0;
+    for (const auto &item : items) {
+        if (item.kind != SUBREC_ASR_RESULT_FINAL) continue;
+        CHECK(item.begin >= through && item.end > item.begin); // finals never overlap
+        through = item.end;
+    }
+}
+
+namespace {
+struct Rolled { int32_t kind; int64_t begin, end; int32_t forced; std::string text; };
+// Feeds 200 ms blocks of a constant level; the fake detector hears speech from 0.1 on.
+struct Rolling {
+    Engine engine;
+    int64_t at = 0;
+    std::vector<Rolled> items;
+    explicit Rolling(const char *language) : engine(nullptr, subrec_asr_engine_destroy)
+    {
+        auto config = configuration(language);
+        config.stream_kind = "rolling";
+        engine = create(config);
+    }
+    void drain()
+    {
+        std::vector<char> text(1024), wordText(1024);
+        std::vector<subrec_asr_word> words(256);
+        for (;;) {
+            subrec_asr_result result{};
+            result.struct_size = sizeof(result);
+            result.text = text.data(); result.text_capacity = text.size();
+            result.words = words.data(); result.words_capacity = words.size();
+            result.word_text = wordText.data(); result.word_text_capacity = wordText.size();
+            int32_t available = 0;
+            CHECK(subrec_asr_engine_poll(engine.get(), &result, &available) == 0);
+            if (!available) return;
+            items.push_back({result.kind, result.begin16k, result.end16k, result.forced_cut,
+                             std::string(result.text, result.text_length)});
+        }
+    }
+    void feed(float level, int milliseconds)
+    {
+        const std::vector<float> pcm(3200, level);
+        for (int i = 0; i < milliseconds / 200; ++i, at += 3200) {
+            CHECK(subrec_asr_engine_accept(engine.get(), pcm.data(), pcm.size(), at) == 0);
+            drain();
+        }
+    }
+    void flush() { CHECK(subrec_asr_engine_flush(engine.get()) == 0); drain(); }
+    std::vector<Rolled> finals() const
+    {
+        std::vector<Rolled> result;
+        int64_t through = 0;
+        for (const auto &item : items) {
+            if (item.kind != SUBREC_ASR_RESULT_FINAL) continue;
+            CHECK(item.begin >= through && item.end > item.begin); // finals never overlap
+            through = item.end;
+            result.push_back(item);
+        }
+        return result;
+    }
+};
+}
+
+TEST(capi_rolling_never_cuts_inside_a_number)
+{
+    Rolling rolling("fake:decimal");
+    rolling.feed(0.8f, 8000);
+    rolling.feed(0.f, 1000);
+    const auto finals = rolling.finals();
+    CHECK(!finals.empty());
+    CHECK(finals.front().text == "你要知道他的身高有1.94米下半场过半，");
+}
+
+TEST(capi_rolling_cuts_long_speech_at_marks_of_unstable_text)
+{
+    Rolling rolling("fake:wobble"); // no two passes read the same words; a comma every 2.25 s
+    rolling.feed(0.8f, 30000);
+    rolling.flush();
+    const auto finals = rolling.finals();
+    CHECK(finals.size() >= 4);
+    for (size_t i = 0; i + 1 < finals.size(); ++i) {
+        CHECK(!finals[i].forced && finals[i].end - finals[i].begin < 8000 * 16);
+        CHECK(finals[i].text.compare(finals[i].text.size() - 3, 3, "，") == 0);
+    }
+}
+
+TEST(capi_rolling_hears_singing_the_detector_misses)
+{
+    constexpr float music = 0.05f; // far below the detector, far above silence
+    Rolling rolling("fake:song");
+    rolling.feed(0.f, 4000);
+    CHECK(rolling.items.empty()); // silence is not worth listening to
+    rolling.feed(music, 4000);
+    CHECK(!rolling.items.empty() && rolling.items.front().kind == SUBREC_ASR_RESULT_STREAM);
+    CHECK(rolling.items.front().begin >= 4000 * 16 - 4800);
+    rolling.feed(0.f, 1200); // a rest: the next line starts after it
+    rolling.feed(music, 4000);
+    rolling.feed(0.f, 3000); // the voice stops: the line is finished without a flush
+    const auto finals = rolling.finals();
+    CHECK(finals.size() == 2);
+    CHECK(finals[0].text == "七八九十一二三四五六七八九十一二"); // 4.0 .. 8.0 s
+    CHECK(finals[0].end >= 8000 * 16 && finals[0].end <= 9200 * 16);
+    CHECK(!finals[0].forced && !finals[1].forced);
+    const auto count = rolling.items.size();
+    rolling.feed(0.f, 6000);
+    rolling.flush();
+    CHECK(rolling.items.size() == count);
+}
+
+TEST(capi_rolling_keeps_a_slow_song_line_whole)
+{
+    Rolling rolling("fake:song");
+    rolling.feed(0.f, 4000);
+    for (int i = 0; i < 4; ++i) { // three characters, a rest of 1.2 s, three more ...
+        rolling.feed(0.05f, 600);
+        rolling.feed(0.f, 1000);
+    }
+    rolling.feed(0.f, 3000);
+    const auto finals = rolling.finals();
+    CHECK(finals.size() == 2); // six characters and a rest that stands out end the first line
+    for (const auto &line : finals) CHECK(!line.forced && line.text.size() >= 6 * 3);
+}
+
+TEST(capi_rolling_does_not_end_a_sung_line_at_an_early_mark)
+{
+    Rolling rolling("fake:lyric");
+    rolling.feed(0.f, 4000);
+    rolling.feed(0.05f, 7000);
+    rolling.feed(0.f, 3000);
+    const auto finals = rolling.finals();
+    CHECK(!finals.empty());
+    CHECK(finals.front().text == "七八九十，二三四五六七八九十一二，");
+}
+
+TEST(capi_rolling_stays_quiet_on_music_without_words)
+{
+    Rolling rolling("fake:hum"); // two or three characters in the five seconds it listens to
+    rolling.feed(0.05f, 30000);
+    rolling.flush();
+    CHECK(rolling.items.empty());
+}
+
 TEST(capi_vad_max_segment_rejects_small_value)
 {
     auto config = configuration();

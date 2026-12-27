@@ -21,7 +21,6 @@ Rectangle {
     property string errorText: ""
     property bool selected: false
     property bool inUse: false
-    property bool stream: false
 
     implicitWidth: 768
     implicitHeight: compact ? Theme.space12 + info.implicitHeight + Theme.space8 + actions.implicitHeight + Theme.space16
@@ -57,9 +56,8 @@ Rectangle {
         height: root.compact ? implicitHeight : root.height
         spacing: Theme.space12
         AppRadioButton {
-            visible: !root.stream
             checked: root.selected
-            enabled: !root.stream && root.status === "installed" && !SubtitleView.settingsLocked
+            enabled: root.status === "installed" && !SubtitleView.settingsLocked
             onClicked: SubtitleView.modelId = root.modelId
         }
         Text {
@@ -72,11 +70,8 @@ Rectangle {
         }
         Text {
             objectName: "modelStatus"
-            text: !root.stream ? (root.tag === "recommended" ? "推荐" : "备选")
-                : root.status === "installed" ? "就绪" : root.status === "downloading" ? "下载中"
-                : root.status === "failed" ? "失败" : "未下载"
-            color: root.stream && root.status === "failed" ? Theme.dangerFg
-                : root.tag === "recommended" ? Theme.accentText : Theme.textSecondary
+            text: root.tag === "recommended" ? "推荐" : "备选"
+            color: root.tag === "recommended" ? Theme.accentText : Theme.textSecondary
             font: Theme.captionFont
         }
         Text {
@@ -112,7 +107,6 @@ Rectangle {
             small: true
             text: root.status === "installed" ? "已安装" : root.status === "downloading" ? "取消" : root.status === "verifying" ? "校验中…" : root.status === "stale" ? "重新下载" : root.status === "failed" ? "重试" : "下载"
             enabled: root.status !== "installed" && root.status !== "verifying"
-                && (!root.stream || !root.inUse || root.status === "downloading")
             onClicked: {
                 if (root.status === "downloading")
                     ModelCatalog.cancelDownload(root.modelId);
@@ -123,7 +117,7 @@ Rectangle {
         AppButton {
             id: licenseButton
             small: true
-            text: root.stream ? "许可与署名" : "许可"
+            text: "许可"
             disabledReason: "模型许可"
             onClicked: DialogRequests.showLicense(root.modelId, true)
         }

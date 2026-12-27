@@ -11,6 +11,7 @@ set(UI_ZCODE_QML
     qml/components/AppButton.qml
     qml/components/IconButton.qml
     qml/components/CaptionGlyph.qml
+    qml/components/AppTextArea.qml
     qml/components/AppTextField.qml
     qml/components/AppComboBox.qml
     qml/components/AppSwitch.qml
@@ -48,6 +49,7 @@ set(UI_ZCODE_QML
     qml/pages/record/RecordPage.qml
     qml/pages/record/PreviewPanel.qml
     qml/pages/record/PreviewSurface.qml
+    qml/pages/record/SubtitleStrip.qml
     qml/pages/record/ControlBar.qml
     qml/pages/record/SourcePanel.qml
     qml/pages/record/RecentRecordings.qml

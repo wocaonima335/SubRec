@@ -16,6 +16,7 @@
 
 #include <QObject>
 #include <QString>
+#include <QVariantList>
 
 #include <filesystem>
 #include <memory>
@@ -47,6 +48,9 @@ class SubtitleService : public QObject, public subtitle::RecordingAudioHook {   
     Q_PROPERTY(QString refineState READ refineState NOTIFY refineChanged)        // M2："" | "queued" | "running" | "interrupted" | "done" | "failed"
     Q_PROPERTY(qreal refineProgress READ refineProgress NOTIFY refineChanged)    // M2：0..1
 
+    // 词库（word_packs.h）：每项 {id, name, note, words, builtIn, enabled, error}
+    Q_PROPERTY(QVariantList wordPacks READ wordPacks NOTIFY wordPacksChanged)
+
 public:
     explicit SubtitleService(QObject *parent = nullptr);
     ~SubtitleService() override;
@@ -71,7 +75,12 @@ public:
     QString refineState() const;
     qreal refineProgress() const;
 
+    QVariantList wordPacks() const;
+
     Q_INVOKABLE void openLastSrtFolder();
+    Q_INVOKABLE void setWordPackEnabled(const QString &id, bool enabled);   // 录制中也可以，从下一次识别结果起生效
+    Q_INVOKABLE void refreshWordPacks();
+    Q_INVOKABLE QString createWordPackFolder();              // 返回词库文件夹；创建失败返回空
     Q_INVOKABLE bool regenerate(const QString &videoPath);   // M3：需 spool 仍在
     Q_INVOKABLE void cancelCurrent();
     Q_INVOKABLE void restoreLive();                          // L3 → L2 手动恢复一次
@@ -92,5 +101,6 @@ signals:
     void changed();
     void currentLineChanged();
     void refineChanged();                                    // M2
+    void wordPacksChanged();
     void jobProgress(QString videoPath, QString state, int percent);  // → RecordingLibrary::setSubtitleJob
 };

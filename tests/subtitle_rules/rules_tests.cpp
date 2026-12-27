@@ -125,6 +125,93 @@ void glossary_miss()
     CHECK(!glossaryMiss("asubrec", {{"SubRec", "", true}}));
 }
 
+void glossary_names()
+{
+    // The whole GB 2312 table: characters that only turn up in names. Three equal syllables need no anchor.
+    for (const auto *heard : {"匡招雷", "矿赵雷", "匡赵雷"}) {
+        std::string text = std::string("传给") + heard + "，";
+        CHECK(applyGlossary(text, {{"匡兆镭", "", true, {}}}) == 1);
+        CHECK(text == "传给匡兆镭，");
+    }
+    unchanged("黄招雷", {{"匡兆镭", "", true, {}}}); // huang is not kuang
+    std::string text = "李常乐";
+    CHECK(applyGlossary(text, {{"李长乐", "", true, {}}}) == 1); // 长 has two readings
+    CHECK(text == "李长乐");
+    unchanged("他的球", {{"塔德球", "", true, {}}}); // particles have no reading here
+}
+
+void glossary_listed_spellings()
+{
+    const std::vector<GlossaryEntry> glossary{{"U17", "", true, {"优7"}}, {"攻门", "", true, {"公門", "公司"}}};
+    std::string text = "国足优7对优71，头球宫门，公司";
+    CHECK(applyGlossary(text, glossary) == 3); // 优71 is another number; the user's word beats 公司
+    CHECK(text == "国足U17对优71，头球攻门，攻门");
+    CHECK(applyGlossary(text, glossary) == 0);
+    unchanged("优7", {{"U17", "", true, {"优7"}}, {"优7", "", true, {}}}); // an exact term stays
+    text = "SUBREK";
+    CHECK(applyGlossary(text, {{"SubRec", "", true, {"subrek"}}}) == 1 && text == "SubRec");
+    unchanged("subreks", {{"SubRec", "", true, {"subrek"}}});
+    CHECK(!glossaryMiss("优7", glossary));
+}
+
+void glossary_keeps_word_times()
+{
+    const std::vector<GlossaryEntry> glossary{{"传中", "", true, {}}, {"U17", "", true, {"优7"}}};
+    std::string text = "优7船中，";
+    std::vector<Word> words{{0, 100, "优", -1}, {100, 200, "7", -1}, {200, 300, "船", -1}, {300, 400, "中", -1}, {400, 500, "，", -1}};
+    CHECK(applyGlossary(text, words, glossary) == 2);
+    CHECK(text == "U17传中，");
+    CHECK(words.size() == 4 && words[0].text == "U17" && words[0].beginMs == 0 && words[0].endMs == 200);
+    CHECK(words[1].text == "传" && words[1].beginMs == 200 && words[1].endMs == 300 && words[2].text == "中");
+    // One token can hold more than the match.
+    text = "a船中b";
+    words = {{0, 100, "a船", -1}, {100, 200, "中b", -1}};
+    CHECK(applyGlossary(text, words, glossary) == 1);
+    CHECK(text == "a传中b" && words.size() == 1 && words[0].text == text && words[0].endMs == 200);
+    // Tokens that never matched the text are left alone.
+    text = "船中";
+    words = {{0, 100, "?", -1}};
+    CHECK(applyGlossary(text, words, glossary) == 1 && text == "传中" && words.size() == 1 && words[0].text == "?");
+    words.clear();
+    text = "船中";
+    CHECK(applyGlossary(text, words, glossary) == 1 && words.empty());
+}
+
+void glossary_parses_user_text()
+{
+    const auto entries = parseGlossary("传中\r\n\n 攻门、打门， 低射 \n优7=U17\n宫门，公门＝攻门\n字\n=空\n错=\na=b=c\n同=同");
+    CHECK(entries.size() == 6);
+    CHECK(entries[0].term == "传中" && entries[0].wrong.empty());
+    CHECK(entries[1].term == "攻门" && entries[2].term == "打门" && entries[3].term == "低射");
+    CHECK(entries[4].term == "U17" && entries[4].wrong == std::vector<std::string>{"优7"});
+    CHECK(entries[0].homophones && !entries[4].homophones); // "wrong=right" replaces what is listed, nothing else
+    std::string text = "石球，但这是球队的球";
+    CHECK(applyGlossary(text, parseGlossary("石球=失球")) == 1 && text == "失球，但这是球队的球");
+    CHECK(entries[5].term == "攻门" && (entries[5].wrong == std::vector<std::string>{"宫门", "公门"}));
+    CHECK(parseGlossary("").empty());
+    CHECK(parseGlossary("\xff\xfe").empty());
+    // A word pack: byte order mark, comment lines.
+    const auto pack = parseGlossary("\xEF\xBB\xBF# 名称：足球\n  # 传球=x\n传中\n");
+    CHECK(pack.size() == 1 && pack[0].term == "传中");
+}
+
+void glossary_priority_breaks_ties()
+{
+    // Same sound, same length: nothing is changed, unless the user's own word is one of them.
+    std::vector<GlossaryEntry> glossary{{"赵松源", "", true}, {"赵松元", "", true}};
+    std::string text = "赵颂员";
+    CHECK(applyGlossary(text, glossary) == 0);
+    glossary[1].priority = 1;
+    CHECK(applyGlossary(text, glossary) == 1 && text == "赵松元");
+    std::swap(glossary[0], glossary[1]);
+    text = "赵颂员";
+    CHECK(applyGlossary(text, glossary) == 1 && text == "赵松元");
+    glossary = {{"U17", "", true, {"优7"}}, {"U7", "", true, {"优7"}}};
+    glossary[1].priority = 1;
+    text = "优7";
+    CHECK(applyGlossary(text, glossary) == 1 && text == "U7");
+}
+
 void prompt_filter_order()
 {
     const std::vector<GlossaryEntry> entries{{"recent", "", true}, {"hidden", "", false},
@@ -245,6 +332,9 @@ int main(int argc, char **argv)
         {"glossary_no_false_replacements", glossary_no_false_replacements},
         {"glossary_conflicts_and_overlaps", glossary_conflicts_and_overlaps},
         {"glossary_ascii_words", glossary_ascii_words}, {"glossary_miss", glossary_miss},
+        {"glossary_names", glossary_names}, {"glossary_listed_spellings", glossary_listed_spellings},
+        {"glossary_keeps_word_times", glossary_keeps_word_times}, {"glossary_parses_user_text", glossary_parses_user_text},
+        {"glossary_priority_breaks_ties", glossary_priority_breaks_ties},
         {"prompt_filter_order", prompt_filter_order}, {"prompt_budget_boundaries", prompt_budget_boundaries},
         {"prompt_utf8_safety", prompt_utf8_safety}, {"event_mapping", event_mapping},
         {"event_application", event_application}, {"event_idempotence", event_idempotence},

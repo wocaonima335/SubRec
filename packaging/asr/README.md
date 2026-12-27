@@ -96,8 +96,7 @@ $env:SUBREC_ASR_ENGINE_DLL = Join-Path $PWD 'subrec_asr_engine.dll'
 ```
 
 See `README-PC3.txt` for the language and RTF overrides. No streaming model is
-required: drafts are off by default and an unavailable optional Paraformer model
-must not prevent SenseVoice finals.
+required: live drafts come from the same SenseVoice model as the finals.
 
 Assembly refuses existing `asr/` or `licenses/asr/` destinations, so a rerun cannot
 silently retain a stale VAD, DLL or CLI. Use fresh ASR destinations within the

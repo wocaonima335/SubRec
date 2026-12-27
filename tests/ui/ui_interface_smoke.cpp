@@ -213,7 +213,7 @@ void checkDefaults()
     check(shell.excludeFromCapture() == QLatin1String("recording"), "ShellView default exclude (C6)");
     SubtitleView subtitle(nullptr);
     check(subtitle.state() == QLatin1String("off") && !subtitle.enabled(), "Subtitle off by default");
-    check(subtitle.maxCharsPerLine() == 18 && subtitle.threads() == 1, "asr defaults 18 / 1");
+    check(subtitle.maxCharsPerLine() == 18 && subtitle.threads() == subtitle.defaultThreads(), "asr defaults 18 / per CPU");
     OutputNaming naming(nullptr);
     check(naming.fileNameTemplate() == naming::defaultTemplate(), "default file-name template");
     RecordingLibrary library(nullptr);

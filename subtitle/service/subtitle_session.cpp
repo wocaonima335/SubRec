@@ -66,6 +66,7 @@ struct SubtitleSession::Impl final : IAsrResultSink {
     int64_t lastBoundary = -1, lastResultEnd = 0;
     QString confirmed, tentative;
     int partIntervalMs = 0, ticksSinceReport = 0;
+    double tickStreamLag = 0; // oldest draft since the last diagnostic tick, seconds behind the audio
     std::optional<int64_t> lastPartMs, lastLagDropMs;
     struct PendingDrop {
         DroppedRange range;
@@ -113,7 +114,10 @@ struct SubtitleSession::Impl final : IAsrResultSink {
                 << "tapEmergencyDrops=" << metrics.tapEmergencyDrops
                 << "tapMaxPushNs=" << tapStats.maxPushNs
                 << "tapDroppedBlocks=" << tapStats.droppedBlocks
-                << "tapPushed=" << tapStats.pushed;
+                << "tapPushed=" << tapStats.pushed
+                << "streamN=" << metrics.streamN
+                << "streamLagSec=" << tickStreamLag;
+        tickStreamLag = 0;
         lastObsTickUtcMs = utcMs;
     }
 
@@ -179,6 +183,7 @@ struct SubtitleSession::Impl final : IAsrResultSink {
         post([this, results = std::move(results)]() mutable {
             if (stopped || state == State::Failed || state == State::Done) return;
             for (auto &result : results) {
+                if (!deps.glossary.empty()) applyGlossary(result.text, result.words, deps.glossary);
                 if (result.kind == AsrResultKind::Stream) {
                     if (!streaming || state != State::Live) continue;
                     lastResultEnd = std::max(lastResultEnd, result.end16k);
@@ -188,6 +193,7 @@ struct SubtitleSession::Impl final : IAsrResultSink {
                     metrics.streamRevisions = merger->streamRevisions();
                     const auto lag = double(worker->stats().received16k - result.end16k) / kAsrSampleRate;
                     metrics.streamLagMaxSec = std::max(metrics.streamLagMaxSec, lag);
+                    tickStreamLag = std::max(tickStreamLag, lag);
                     continue;
                 }
                 const auto revision = doc.revision();
@@ -464,6 +470,11 @@ void SubtitleSession::cancel()
     if (impl.worker) impl.worker->requestStop();
     else impl.stopped = true;
     impl.fail(Status::error(ErrorCode::JobCancelled));
+}
+
+void SubtitleSession::setGlossary(std::vector<GlossaryEntry> glossary)
+{
+    m_impl->deps.glossary = std::move(glossary); // results are handled on this thread too
 }
 
 void SubtitleSession::shutdown(bool timedOut)

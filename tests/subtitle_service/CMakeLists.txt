@@ -20,7 +20,6 @@ list(APPEND cases stream_stub_forwarding)   # T14 (A7/A8/A9)
 list(APPEND cases stream_features_missing_baseline stream_load_with_feature stream_loaded_fallback_reason
     stream_fault_disables stream_d5_stuck_restart stream_d6_oom stream_d6_reload_keeps_disabled
     stream_d6_stale_provider stream_lag_no_value_when_paused_or_l1)   # T19 (D streaming wiring)
-list(APPEND cases stream_model_settings stream_model_missing stream_model_disabled_restart)
 list(APPEND cases stream_loaded_fallback_all_reasons stream_f9_crash_disables
     stream_f16_finishing_no_stream)   # T22 (integration review)
 list(APPEND cases stream_f8_no_stream stream_f8_stuck_restart stream_f8_progress
@@ -53,6 +52,12 @@ if(SUBREC_TAP_HAS_FFMPEG)
             session_obs_nonstream_final_updates_current_split
             obs_vad_final_updates_current_line_and_clears_on_splice
             obs_vad_final_current_line_clears_on_end_failure_and_cancel
+            obs_drafts_come_from_the_final_model_by_default
+            obs_threads_default_follows_the_cpu_and_the_setting_wins
+            session_glossary_corrects_drafts_and_finals
+            word_packs_come_from_the_program_and_the_folder
+            word_packs_follow_the_files
+            word_packs_switch_while_recording
             obs_late_final_after_end_is_not_published
             obs_live_final_is_observed_within_one_tick)
         add_test(NAME ${case} COMMAND subtitle_session_tests ${case})

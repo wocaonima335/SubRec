@@ -22,6 +22,8 @@
 //   partialRegress=<k>  第 k 次 partial 改掉已出现的前缀（测「只增不减」）
 //   finalDiffers=<p>    final 以概率 p 与最后一次 partial 不同
 //   lang=<zh|en|mix>    final 的 language 与 ASCII 占比（mix = language "zh" 且 ASCII ≥ 30 %）
+//   lang=<decimal|wobble|song|lyric|hum> 文本随声音走：每 250 ms 有声一个字，静音没有字；decimal 含 "1.94"，
+//                       wobble 每次识别的字都不同而逗号位置不变，song 供唱歌检测测试，lyric 在一句的第 4 个字后就有逗号，hum 每 2 s 才有一个字
 //   refineRtf=<x>       role=refine 时的模拟耗时
 //   refineEmpty=<p>     role=refine 时以概率 p 返回空文本
 //   seed=<u32>          随机数种子（默认 1），保证测试可复现

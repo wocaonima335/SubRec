@@ -103,6 +103,36 @@ std::string replaceCodepoint(const std::string &s, size_t index, const std::stri
     return s;
 }
 
+// lang=decimal|wobble|song|lyric|hum: the text follows the sound. Every loud 250 ms of absolute time is one
+// character, silent ones are none, so passes with different begins agree and rests show up as gaps.
+// lyric puts a mark after the fourth character and then after every eleven more, as the real model
+// does after the first words of a sung line.
+// wobble reads the characters differently in every pass while its commas stay where they are; hum has
+// one character in two seconds, as the real model has for music without a voice.
+bool textFromSound(const std::string &lang, const float *pcm, size_t n, uint32_t pass, subtitle::FinalSegment &io)
+{
+    static const std::vector<const char *> decimal = {"你", "要", "知", "道", "他", "的", "身", "高", "有", "1", ".",
+                                                      "9", "4", "米", "下", "半", "场", "过", "半", "，"};
+    static const std::vector<const char *> digits = {"一", "二", "三", "四", "五", "六", "七", "八", "九", "十"};
+    if (lang != "decimal" && lang != "wobble" && lang != "song" && lang != "lyric" && lang != "hum") return false;
+    constexpr int64_t block = 250 * subtitle::kAsrSamplesPerMs;
+    io.text.clear();
+    io.words.clear();
+    for (int64_t index = io.begin16k / block; index * block < io.end16k; ++index) {
+        const auto from = std::max(index * block, io.begin16k), to = std::min((index + 1) * block, io.end16k);
+        float peak = 0;
+        for (auto i = from; i < to && size_t(i - io.begin16k) < n; ++i) peak = std::max(peak, std::abs(pcm[i - io.begin16k]));
+        if (peak < 0.02f) continue;
+        const auto at = size_t(index);
+        if (lang == "hum" && at % 8) continue;
+        const std::string token = lang == "decimal" ? decimal[at % decimal.size()]
+            : (lang == "wobble" && at % 9 == 8) || (lang == "lyric" && at % 12 == 8) ? "，" : digits[(at + (lang == "wobble" ? pass : 0)) % digits.size()];
+        io.text += token;
+        io.words.push_back({from / subtitle::kAsrSamplesPerMs, to / subtitle::kAsrSamplesPerMs, token, -1.f});
+    }
+    return true;
+}
+
 size_t utf8Bytes(size_t cpIndexIn, const std::string &s, size_t &byteIndex)
 {
     size_t n = 0;
@@ -126,6 +156,8 @@ std::string fullTextFor(int64_t segId, const std::string &lang)
     const std::string id = std::to_string(segId);
     if (lang == "en")
         return "seg " + id + " spoken";
+    if (lang == "clause")
+        return "一二三四五六七八，九十百千万亿零一二三四五六七八。";
     if (lang == "mix")
         return "第" + id + "段 with some english words mixed in " + id;
     return "第" + id + "段";
@@ -222,7 +254,8 @@ bool parseFakeOptions(std::string_view text, FakeEngineOptions &out, subtitle::S
         else if (key == "partialNoise" && parseDouble(val, d)) o.partialNoise = d;
         else if (key == "partialRegress" && parseInt(val, i)) o.partialRegress = i;
         else if (key == "finalDiffers" && parseDouble(val, d)) o.finalDiffers = d;
-        else if (key == "lang" && (val == "zh" || val == "en" || val == "mix")) o.lang = std::string(val);
+        else if (key == "lang" && (val == "zh" || val == "en" || val == "mix" || val == "clause" ||
+                                  val == "decimal" || val == "wobble" || val == "song" || val == "lyric" || val == "hum")) o.lang = std::string(val);
         else if (key == "refineRtf" && parseDouble(val, d)) o.refineRtf = d;
         else if (key == "refineEmpty" && parseDouble(val, d)) o.refineEmpty = d;
         else if (key == "seed" && parseInt(val, i) && i >= 0) o.seed = static_cast<uint32_t>(i);
@@ -288,7 +321,6 @@ subtitle::Status FakeAsrEngine::recognize(const float *pcm16k, size_t n, Recogni
 {
     const int64_t t0 = nowMs();
     const double durationMs = static_cast<double>(n) / subtitle::kAsrSamplesPerMs;
-    (void)pcm16k;
     // 共享 RNG 在每次 recognize 入口按 seed 重置：同一参数的调用序列完全确定，
     // 与调用顺序 / 其他引擎实例无关（引擎不能加私有成员，见 engine_fake.h 冻结说明）。
     sharedRng().seed(m_options.seed);
@@ -332,6 +364,13 @@ subtitle::Status FakeAsrEngine::recognize(const float *pcm16k, size_t n, Recogni
     const double rtf = kind == RecognizeKind::Refine ? m_options.refineRtf : m_options.rtf;
     if (rtf > 0)
         sleepCancellable(durationMs * rtf, g_fakeCancel);
+
+    if (textFromSound(m_options.lang, pcm16k, n, kind == RecognizeKind::Partial ? ++m_partialCount : 0, io)) {
+        io.language = "zh";
+        io.modelId = "fake";
+        io.decodeMs = static_cast<float>(nowMs() - t0);
+        return {};
+    }
 
     std::string text = fullTextFor(io.id, m_options.lang);
     if (kind == RecognizeKind::Partial) {

@@ -1,0 +1,7 @@
+<!DOCTYPE RCC>
+<RCC version="1.0">
+    <!-- 自带词库。运行时路径 :/subtitle/wordlists/<文件名>；word_packs.cpp 用 Q_INIT_RESOURCE 保证静态链接时保留。 -->
+    <qresource prefix="/subtitle/wordlists">
+        <file alias="football.txt">../wordlists/football.txt</file>
+    </qresource>
+</RCC>

@@ -60,11 +60,11 @@ typedef struct subrec_asr_config {
     const char *model_dir_utf8;          /* SenseVoice 模型目录 */
     const char *vad_model_utf8;          /* 全路径；NULL 或空串取引擎 DLL 同目录的 silero_vad.onnx */
     const char *language;                /* "zh"、"auto" 等 */
-    int32_t num_threads;                 /* 录制中建议 1 */
+    int32_t num_threads;                 /* 只用于识别模型；0 = 1 */
     float vad_threshold;
     int32_t vad_min_speech_ms, vad_min_silence_ms, vad_speech_pad_ms, vad_max_segment_ms;
     const char *stream_model_dir_utf8;   /* NULL 或空串关闭流式草稿 */
-    const char *stream_kind;             /* "paraformer"、"zipformer2-ctc" 或 "transducer" */
+    const char *stream_kind;             /* "paraformer"、"zipformer2-ctc"、"transducer"；"rolling" 用定稿模型出草稿，不需要 stream_model_dir */
     int32_t stream_rule1_ms, stream_rule2_ms, stream_rule3_ms;
 } subrec_asr_config;
 

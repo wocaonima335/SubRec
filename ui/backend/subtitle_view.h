@@ -4,6 +4,7 @@
 #include <QObject>
 #include <QPointer>
 #include <QString>
+#include <QVariantList>
 #include <QtQml/qqmlregistration.h>
 #include <functional>
 
@@ -60,7 +61,13 @@ class SubtitleView : public QObject {
     Q_PROPERTY(bool enabled READ enabled WRITE setEnabled NOTIFY settingsChanged)
     Q_PROPERTY(QString modelId READ modelId WRITE setModelId NOTIFY settingsChanged)   // default SenseVoice Small id
     Q_PROPERTY(int maxCharsPerLine READ maxCharsPerLine WRITE setMaxCharsPerLine NOTIFY settingsChanged) // 14|16|18|20|24, 18
-    Q_PROPERTY(int threads READ threads WRITE setThreads NOTIFY settingsChanged)       // 1..4, 1
+    Q_PROPERTY(int threads READ threads WRITE setThreads NOTIFY settingsChanged)       // 1..4, 2 (1 below 8 logical CPUs)
+    Q_PROPERTY(int defaultThreads READ defaultThreads CONSTANT)
+    // 常用词纠正: one entry per line, format in subtitle/core/glossary.h (parseGlossary).
+    Q_PROPERTY(QString glossary READ glossary WRITE setGlossary NOTIFY settingsChanged)
+    // 词库: the word packs the service found, {id, name, note, words, builtIn, enabled, error}.
+    // Not locked while recording: a change applies from the next words on.
+    Q_PROPERTY(QVariantList wordPacks READ wordPacks NOTIFY wordPacksChanged)
     Q_PROPERTY(bool srtBom READ srtBom WRITE setSrtBom NOTIFY settingsChanged)         // true
     Q_PROPERTY(bool keepSpool READ keepSpool WRITE setKeepSpool NOTIFY settingsChanged) // false
     // Live-display switches (design-live-v2.md §12.3 "录制中显示"). Not locked while
@@ -117,6 +124,10 @@ public:
     void setMaxCharsPerLine(int chars);
     int threads() const;
     void setThreads(int threads);
+    int defaultThreads() const;
+    QString glossary() const;
+    void setGlossary(const QString &text);
+    QVariantList wordPacks() const;
     bool srtBom() const;
     void setSrtBom(bool bom);
     bool keepSpool() const;
@@ -132,11 +143,15 @@ public:
 
     Q_INVOKABLE void openLastSrtFolder(); // forwarded (U9 action, T2)
     Q_INVOKABLE void openModelDir();      // P3-4 "打开"
+    Q_INVOKABLE void setWordPackEnabled(const QString &id, bool enabled);
+    Q_INVOKABLE void refreshWordPacks();
+    Q_INVOKABLE void openWordPackFolder(); // creates it on first use
 
 signals:
     void serviceChanged();
     void currentLineChanged();
     void settingsChanged();
+    void wordPacksChanged();
     void uiStateChanged();
     // §3.2.4 rule 1: enabling with the selected model not installed -> AppWindow opens D2.
     void modelDownloadPromptRequested(const QString &modelId);

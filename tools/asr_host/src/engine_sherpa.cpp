@@ -375,7 +375,8 @@ std::unique_ptr<IVad> createSherpaVad(const subtitle::EngineRequest &request, St
             || v.minSpeechMs <= 0 || v.minSilenceMs <= 0 || v.speechPadMs < 0 || v.maxSegmentMs < 0)
             return fail(ErrorCode::InvalidArgument, "invalid Silero VAD configuration");
         const std::string model = path.u8string();
-        const auto config = sherpaVadConfig(v, model.c_str(), request.threads);
+        // One 32 ms window at a time: a second thread only adds hand-over cost.
+        const auto config = sherpaVadConfig(v, model.c_str(), 1);
         SileroVad::Detector detector(SherpaOnnxCreateVoiceActivityDetector(&config,
             std::max(60.f, (static_cast<float>(v.maxSegmentMs) + v.minSpeechMs + v.minSilenceMs) / 1000.f + 1)),
             &SherpaOnnxDestroyVoiceActivityDetector);

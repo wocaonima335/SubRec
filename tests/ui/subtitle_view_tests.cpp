@@ -107,7 +107,9 @@ private slots:
         QCOMPARE(view.uiState(), QString("off"));
         QVERIFY(!view.serviceAttached());
         QCOMPARE(view.maxCharsPerLine(), 18);
-        QCOMPARE(view.threads(), 1);
+        QCOMPARE(view.threads(), view.defaultThreads());
+        QCOMPARE(view.defaultThreads(), QThread::idealThreadCount() >= 8 ? 2 : 1);
+        QCOMPARE(view.glossary(), QString());
         QVERIFY(view.srtBom());
         QVERIFY(!view.keepSpool());
         Service service;
@@ -118,6 +120,11 @@ private slots:
         QCOMPARE(view.mode(), QString("after"));
         view.setMaxCharsPerLine(24);
         view.setThreads(3);
+        const auto reloads = service.reloads;
+        view.setGlossary("传中\n优7=U17");
+        view.setGlossary("传中\n优7=U17"); // unchanged: nothing to reload
+        QCOMPARE(service.reloads, reloads + 1);
+        QCOMPARE(view.glossary(), QString("传中\n优7=U17"));
         view.setSrtBom(false);
         view.setKeepSpool(true);
         QCOMPARE(view.maxCharsPerLine(), 24);
@@ -134,6 +141,8 @@ private slots:
             if (view.settingsLocked()) {
                 view.setThreads(1);
                 QCOMPARE(view.threads(), 3);
+                view.setGlossary("x");
+                QCOMPARE(view.glossary(), QString("传中\n优7=U17"));
             }
         }
         emit service.changed("unavailable");

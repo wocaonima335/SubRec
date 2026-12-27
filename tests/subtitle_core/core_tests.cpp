@@ -182,6 +182,16 @@ void cues_punctuation()
     invariant(cues, f, cfg);
     f = final("一，二三"); cfg.maxCharsPerLine = 18;
     CHECK(buildCues(f, cfg, {}).size() == 1);
+    // A number keeps its mark: not a sentence end, and not a place to break a long line.
+    f = final("你要知道他的身高有1.94米，"); cues = buildCues(f, cfg, {});
+    CHECK(cues.size() == 1 && cues[0].text == f.text);
+    f = final("比分是3:1，票价1,000元。"); cues = buildCues(f, cfg, {});
+    CHECK(cues.size() == 1 && cues[0].text == f.text);
+    f = final("身高有1.94米"); cfg.maxCharsPerLine = 4; cues = buildCues(f, cfg, {});
+    CHECK(cues.size() == 2 && cues[0].text == "身高有" && cues[1].text == "1.94米");
+    invariant(cues, f, cfg);
+    f = final("版本是1.二"); cfg.maxCharsPerLine = 18; // Only digits on both sides make a number.
+    CHECK(buildCues(f, cfg, {}).size() == 2);
 }
 void cues_char_count()
 {
@@ -210,6 +220,9 @@ void cues_duration()
     // Hard boundaries take precedence over the minimum display duration.
     cues = buildCues(f, cfg, {1200});
     CHECK(cues.front().endMs == 1200); invariant(cues, f, cfg, {1200});
+    // A slowly sung line stays whole with the default settings.
+    f = final("爱得多的人总先掉眼泪。", 9500);
+    CHECK(buildCues(f, CueConfig{}, {}).size() == 1);
     f = final("一个词", 30000);
     cues = buildCues(f, cfg, {}); CHECK(joined(cues) == f.text); invariant(cues, f, cfg);
 }

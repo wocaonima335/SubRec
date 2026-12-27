@@ -3,7 +3,8 @@ import QtQuick.Controls.Basic
 
 // Module U5 (ZCode). P1 录制 (UI_REDESIGN §3.2). Layout at 1280×800 (content area origin
 // 224,64): A title row, B PreviewPanel 736×414 (16:9, grows with width), C ControlBar
-// 736×104, D SourcePanel 280 wide, E RecentRecordings.
+// 736×104, D SourcePanel 280 wide, E RecentRecordings. With live subtitles on, a
+// SubtitleStrip sits between B and C.
 // All recording state comes from RecorderView.uiState (§3.2.3); all subtitle state from
 // SubtitleView.uiState (§3.2.4). Nothing is cached in QML.
 // FROZEN API: none (page root; navigation via Navigation, dialogs via DialogRequests).
@@ -34,7 +35,15 @@ Flickable {
     readonly property real previewRatio: previewPanel.frameWidth > 0 && previewPanel.frameHeight > 0
                                          ? previewPanel.frameHeight / previewPanel.frameWidth
                                          : 9 / 16
-    readonly property int previewHeight: Math.round(previewWidth * Math.min(1, Math.max(9 / 32, previewRatio)))
+    readonly property int naturalPreviewHeight: Math.round(previewWidth * Math.min(1, Math.max(9 / 32, previewRatio)))
+    // The strip takes its room from the preview (letterboxed, keepRatio) when the window is
+    // short, so picture, subtitles and record buttons stay on screen together; the preview
+    // keeps at least 180 px. Without the strip nothing changes.
+    readonly property int stripSpace: subtitleStrip.wanted ? subtitleStrip.implicitHeight + Theme.space8 : 0
+    readonly property int previewHeight: stripSpace === 0 ? naturalPreviewHeight
+        : Math.min(naturalPreviewHeight,
+                   Math.max(180, Math.floor(height - 40 - Theme.space16 - stripSpace - Theme.space16
+                                            - controlBar.implicitHeight - Theme.space16)))
 
     Column {
         id: layout
@@ -98,10 +107,17 @@ Flickable {
 
             Column {
                 spacing: Theme.space16
-                PreviewPanel {
-                    id: previewPanel
-                    width: root.previewWidth
-                    height: root.previewHeight
+                Column {
+                    spacing: Theme.space8
+                    PreviewPanel {
+                        id: previewPanel
+                        width: root.previewWidth
+                        height: root.previewHeight
+                    }
+                    SubtitleStrip {
+                        id: subtitleStrip
+                        width: root.previewWidth
+                    }
                 }
                 ControlBar {
                     id: controlBar
@@ -114,7 +130,7 @@ Flickable {
             SourcePanel {
                 objectName: "sourcePanel"
                 width: root.sourcePanelWidth
-                height: Math.max(root.previewHeight + Theme.space16 + controlBar.height, 534)
+                height: Math.max(root.previewHeight + root.stripSpace + Theme.space16 + controlBar.height, 534)
             }
         }
 

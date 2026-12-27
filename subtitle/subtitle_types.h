@@ -59,7 +59,7 @@ struct Cue {
 };
 
 struct CueConfig {
-    int maxCharsPerLine = 18, maxLines = 1, minDurationMs = 800, maxDurationMs = 7000;
+    int maxCharsPerLine = 18, maxLines = 1, minDurationMs = 800, maxDurationMs = 10000; // 慢歌一句可唱 8 s 以上，不拆开
 };
 
 // VAD 参数（§3.5 实时值）。实时模式下 maxSegmentMs 以 LiveConfig::maxSegmentMs 为准。
@@ -78,6 +78,7 @@ struct StreamRequest {
     std::string modelId;
     std::filesystem::path modelDir;
     std::string kind;                       // "zipformer2-ctc" | "transducer" | "paraformer"（宿主不认识 → streamFallbackReason）
+                                            // | "rolling"：定稿模型滚动识别当前句，仅进程内引擎，不用 modelDir
     int threads = 1;
     struct Endpoint {                       // sherpa-onnx OnlineRecognizer 端点规则（毫秒）
         int rule1SilenceMs = 2400;          // 尚无文字时的尾随静音
@@ -99,6 +100,10 @@ struct EngineRequest {
     // ---- T14 追加（A4）----
     std::optional<StreamRequest> stream;    // 缺省 = 不启用流式通道；仅当宿主 hello.features 含 "stream" 时才带
 };
+
+// 「线程数」的默认值：滚动草稿反复重读当前句，两个线程让每次识别快三分之一以上；
+// 逻辑核少于 8 个的电脑留给编码，仍用 1 个。ui/backend/subtitle_view.cpp 显示同一个值。
+inline int defaultAsrThreads(int logicalCpus) noexcept { return logicalCpus >= 8 ? 2 : 1; }
 
 // ---- v2 新增（§10.1）----
 

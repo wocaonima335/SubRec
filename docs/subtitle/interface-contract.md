@@ -693,8 +693,10 @@ typedef struct subrec_asr_result {
   只追加字段，按大小使用双方已知的前缀。`word` 是结果数组元素，`begin_ms/end_ms` 为绝对毫秒，`text_offset/text_length` 指向 `word_text`，`prob < 0` 表示未提供。
 - `model_dir_utf8` 指向 SenseVoice 目录（`tokens.txt`、`model.int8.onnx`）；`vad_model_utf8` 是 `silero_vad.onnx` 全路径，
   `NULL` 或空串时取引擎 DLL / 共享库自身目录下的 `silero_vad.onnx`，不回退到宿主可执行文件目录，也不读取 legacy 环境变量
-  `SUBREC_ASR_VAD_MODEL`。`language` 如 `zh` / `auto`；录制中建议 `num_threads=1`，让 ORT 在低优先级调用线程计算。
-- `stream_model_dir_utf8` 为 `NULL` 或空串时关闭草稿；`stream_kind` 支持 `paraformer` / `zipformer2-ctc` / `transducer`，
+  `SUBREC_ASR_VAD_MODEL`。`language` 如 `zh` / `auto`；`num_threads` 只用于识别模型，Silero 固定 1 个线程；应用默认 2（逻辑核少于 8 个时为 1，2026-12-26），其余线程由 ORT 以普通优先级运行。
+- `stream_kind="rolling"`：不加载第二个模型，定稿模型反复重读未说完的句子出草稿，并在标点处提前定稿；检测器没有人声而声音高于 −45 dBFS 时，
+  每 2 s 试识别最近 5 s，得到 4 个字以上即按唱歌处理，逐行输出，直到 2 s 没有新字。唱歌时一行满 6 个字后才在标点或停顿（≥ 0.9 s 且不小于本行字间隔中位数的 2 倍）处断开，不足 6 个字要停 1.8 s，一行最长约 9 s。
+- 其余 `stream_kind` 下，`stream_model_dir_utf8` 为 `NULL` 或空串时关闭草稿；`stream_kind` 支持 `paraformer` / `zipformer2-ctc` / `transducer`，
   三条端点规则用毫秒（§3）。真引擎启用草稿而未指定种类时使用 `paraformer`；草稿模型加载失败或流式解码发生运行错误时，记录日志并继续 SenseVoice 定稿。
   结果 `kind` 取 `subrec_asr_result_kind`，其他识别字段语义同 §15.1。
 
@@ -942,7 +944,7 @@ signals:
   唯一兼容例外：未写 `asr/pipeline`、没有注入后端工厂且通过既有测试门控指定了 `SUBREC_TEST_ASR_EXE` 或 `SUBREC_TEST_ASR_FAKE`，
   视为仅注入旧宿主，走 legacy。每次 `beginRecording` 固定本次路由，重载设置不切换在途任务的 tap 消费者。
 - OBS 的 `asr/executor=inproc|child` 默认 `inproc`（`child` 仍为预留）。`asr/maxLagMs`、`asr/keepMs` 覆盖 `LagPolicy` 初值，
-  服务保证 `maxLagMs >= 1000` 且 `feedChunkMs <= keepMs < maxLagMs`，连续读到非法设置只告警一次。OBS 固定使用 `CueConfig{}`，不可配置。
+  服务保证 `maxLagMs >= 1000` 且 `feedChunkMs <= keepMs < maxLagMs`，连续读到非法设置只告警一次。OBS 固定使用 `CueConfig{}`，不可配置（`maxDurationMs` 自 2026-12-27 起为 10000，慢歌的一句不拆开）。
   仅 `live` 中文录制按 `asr/streamModelId` 请求草稿；`after` 不显示实时行、不启用草稿，OBS 仍由 worker 消费音频，收尾时定稿。
   流式结果仅进 `onStream`，`subtitle::AsrResult` 追加注册为 Qt 元类型。
 - 第一个 final 立即写 `.srt.part`，后续变更按 `LiveConfig::partFlushIntervalMs` 合并重写。正常定稿需要 EOF 与 MP4 成功收尾：

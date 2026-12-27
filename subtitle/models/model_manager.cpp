@@ -99,41 +99,10 @@ struct ManifestFile {
 
 struct ManifestLicense {
     QString name, version, url, text;
-    QString sha256, apacheUrl, attribution;
-
-    bool loadStreamTerms(const QJsonObject &license)
-    {
-        sha256 = license.value(QStringLiteral("sha256")).toString();
-        apacheUrl = license.value(QStringLiteral("apacheUrl")).toString();
-        attribution = license.value(QStringLiteral("attribution")).toString();
-        QFile apache(QStringLiteral(":/subtitle/models/Apache-2.0.txt"));
-        QFile funasr(QStringLiteral(":/subtitle/models/FunASR-MODEL_LICENSE.txt"));
-        if (name.isEmpty() || version.isEmpty() || attribution.isEmpty() || text.isEmpty()
-            || url.isEmpty() || apacheUrl.isEmpty()
-            || !apache.open(QIODevice::ReadOnly) || !funasr.open(QIODevice::ReadOnly))
-            return false;
-        const QByteArray modelTerms = funasr.readAll().replace("\r\n", "\n");
-        const QByteArray apacheTerms = apache.readAll();
-        if (apacheTerms.isEmpty() || modelTerms.isEmpty()
-            || QCryptographicHash::hash(modelTerms, QCryptographicHash::Sha256).toHex() != sha256.toLatin1())
-            return false;
-        const QString gap = QStringLiteral("\n\n");
-        text += gap + attribution + gap + url + gap + QString::fromUtf8(modelTerms)
-                + gap + apacheUrl + gap + QString::fromUtf8(apacheTerms);
-        return true;
-    }
-
-    QString acceptanceKey() const
-    {
-        return sha256.isEmpty() ? version : version + QLatin1Char(':') + sha256;
-    }
 };
 
 struct ManifestModel {
     QString modelId, engine, displayName, tag, summary, milestone;
-    bool stream = false;
-    QString kind;
-    int threads = 1;
     ManifestLicense license;
     QList<ManifestFile> files;
 
@@ -175,13 +144,8 @@ bool parseManifest(const QByteArray &raw, ModelManifest *out, QString *error)
         *error = QStringLiteral("缺少 models 数组");
         return false;
     }
-    QJsonArray entries = modelsValue.toArray();
-    for (const auto &entry : root.value(QStringLiteral("streamModels")).toArray()) {
-        if (entry.toObject().value(QStringLiteral("role")).toString() == QLatin1String("stream"))
-            entries.append(entry);
-    }
     QStringList seenIds;
-    for (const QJsonValue &modelValue : entries) {
+    for (const QJsonValue &modelValue : modelsValue.toArray()) {
         const QJsonObject modelObject = modelValue.toObject();
         ManifestModel m;
         m.modelId = modelObject.value(QStringLiteral("modelId")).toString();
@@ -204,18 +168,6 @@ bool parseManifest(const QByteArray &raw, ModelManifest *out, QString *error)
         m.license.version = licenseObject.value(QStringLiteral("version")).toString();
         m.license.url = licenseObject.value(QStringLiteral("url")).toString();
         m.license.text = licenseObject.value(QStringLiteral("text")).toString();
-        m.stream = modelObject.value(QStringLiteral("role")).toString() == QLatin1String("stream");
-        if (m.stream) {
-            m.kind = modelObject.value(QStringLiteral("kind")).toString();
-            m.threads = modelObject.value(QStringLiteral("num_threads")).toInt();
-            if (m.kind != QLatin1String("paraformer") || m.threads != 1
-                || modelObject.value(QStringLiteral("is_final")).toInt() != 1
-                || modelObject.value(QStringLiteral("decoding")).toString() != QLatin1String("greedy_search")
-                || !m.license.loadStreamTerms(licenseObject)) {
-                qWarning("ModelManager: 流式模型配置或许可无效：%s", qPrintable(m.modelId));
-                continue;
-            }
-        }
 
         const QJsonValue filesValue = modelObject.value(QStringLiteral("files"));
         if (!filesValue.isArray()) {
@@ -230,7 +182,7 @@ bool parseManifest(const QByteArray &raw, ModelManifest *out, QString *error)
             f.size = fileObject.value(QStringLiteral("size")).toInteger(-1);
             f.sha256 = fileObject.value(QStringLiteral("sha256")).toString().toLower();
             f.placeholder = fileObject.value(QStringLiteral("placeholder")).toBool(false);
-            if (f.name.isEmpty() || f.size < 0 || (m.stream && (f.placeholder || f.size == 0))) {
+            if (f.name.isEmpty() || f.size < 0) {
                 *error = QStringLiteral("文件 name/size 无效：") + f.name;
                 return false;
             }
@@ -276,18 +228,13 @@ bool parseManifest(const QByteArray &raw, ModelManifest *out, QString *error)
 }
 
 // installed.json（清单版本 + 每文件哈希）
-QJsonArray installedFileRecords(const QString &path, const ManifestModel &model)
+QJsonArray installedFileRecords(const ManifestModel &model)
 {
     QJsonArray files;
     for (const auto &file : model.files) {
-        QJsonObject record{{QStringLiteral("name"), file.name},
-                           {QStringLiteral("size"), file.size},
-                           {QStringLiteral("sha256"), file.sha256}};
-        if (model.stream) {
-            const QFileInfo info(QFileInfo(path).dir(), file.name);
-            record.insert(QStringLiteral("modifiedMs"), info.lastModified().toMSecsSinceEpoch());
-        }
-        files.append(record);
+        files.append(QJsonObject{{QStringLiteral("name"), file.name},
+                                 {QStringLiteral("size"), file.size},
+                                 {QStringLiteral("sha256"), file.sha256}});
     }
     return files;
 }
@@ -296,7 +243,7 @@ bool writeInstalledMarker(const QString &path, int manifestVersion, const Manife
 {
     const QJsonObject root{{QStringLiteral("manifestVersion"), manifestVersion},
                            {QStringLiteral("modelId"), m.modelId},
-                           {QStringLiteral("files"), installedFileRecords(path, m)}};
+                           {QStringLiteral("files"), installedFileRecords(m)}};
     QSaveFile file(path);
     if (!file.open(QIODevice::WriteOnly)) {
         *error = QStringLiteral("无法写入 %1").arg(path);
@@ -311,7 +258,7 @@ bool writeInstalledMarker(const QString &path, int manifestVersion, const Manife
 }
 
 // installed.json 内容可解析且 modelId 对得上（内容损坏 → stale）
-bool installedMarkerValid(const QString &path, const ManifestModel &m, int manifestVersion)
+bool installedMarkerValid(const QString &path, const ManifestModel &m)
 {
     QFile file(path);
     if (!file.open(QIODevice::ReadOnly))
@@ -320,9 +267,6 @@ bool installedMarkerValid(const QString &path, const ManifestModel &m, int manif
     if (!doc.isObject())
         return false;
     const QJsonObject root = doc.object();
-    if (m.stream && (root.value(QStringLiteral("manifestVersion")).toInt() != manifestVersion
-                     || root.value(QStringLiteral("files")).toArray() != installedFileRecords(path, m)))
-        return false;
     return root.value(QStringLiteral("modelId")).toString() == m.modelId
            && root.value(QStringLiteral("files")).isArray();
 }
@@ -360,14 +304,6 @@ bool hashPrefix(QFile *part, qint64 prefix, QCryptographicHash *hash)
     return true;
 }
 
-bool verifiedFile(const QFileInfo &info, const ManifestFile &expected)
-{
-    QFile file(info.filePath());
-    QCryptographicHash hash(QCryptographicHash::Sha256);
-    return file.open(QIODevice::ReadOnly) && hash.addData(&file)
-           && hash.result().toHex() == expected.sha256.toLatin1();
-}
-
 // ---- 下载运行状态 ----
 
 struct DownloadState {
@@ -379,7 +315,6 @@ struct DownloadState {
     bool rangeResolved = false; // 已按 206/200 决定续传或重下
     bool cancelRequested = false;    // 用户取消（保留 .part）
     bool finishedHandled = false;
-    bool oversized = false;
     QString lastError;          // 最近一次镜像失败原因（全部用尽时上报）
     std::unique_ptr<QFile> part;
     std::unique_ptr<QCryptographicHash> hash;
@@ -435,7 +370,7 @@ public:
     explicit ModelManagerPrivate(ModelManager *owner);
     ~ModelManagerPrivate() override;
 
-    QVariantList models(bool stream = false) const;
+    QVariantList models() const;
     void requestDownload(const QString &modelId);
     void acceptLicense(const QString &modelId, const QString &licenseVersion);
     void cancelDownload(const QString &modelId);
@@ -458,12 +393,11 @@ private:
             return false;
         if (m.license.version.isEmpty())
             return true;
-        return *it == m.license.acceptanceKey();
+        return *it == m.license.version;
     }
 
     void emitChanged()
     {
-        m_owner->setProperty("streamModels", models(true));
         emit m_owner->modelsChanged();
     }
 
@@ -581,7 +515,7 @@ void ModelManager::ModelManagerPrivate::scanInstalledState()
             continue;
         }
         QString why;
-        if (installedMarkerValid(marker, m, m_manifest.version) && installedFilesHealthy(m, dir, &why)) {
+        if (installedMarkerValid(marker, m) && installedFilesHealthy(m, dir, &why)) {
             st->status = QStringLiteral("installed");
             st->progress = 1.0;
             st->bytesTotal = m.totalSize();
@@ -594,12 +528,10 @@ void ModelManager::ModelManagerPrivate::scanInstalledState()
     }
 }
 
-QVariantList ModelManager::ModelManagerPrivate::models(bool stream) const
+QVariantList ModelManager::ModelManagerPrivate::models() const
 {
     QVariantList rows;
     for (const auto &m : m_manifest.models) {
-        if (m.stream != stream)
-            continue;
         const ModelRuntime *st = state(m.modelId);
         QVariantMap row;
         row.insert(QStringLiteral("modelId"), m.modelId);
@@ -618,23 +550,6 @@ QVariantList ModelManager::ModelManagerPrivate::models(bool stream) const
         row.insert(QStringLiteral("bytesDone"), st ? st->bytesDone : qint64(0));
         row.insert(QStringLiteral("bytesTotal"), st ? st->bytesTotal : qint64(0));
         row.insert(QStringLiteral("errorText"), st ? st->errorText : QString());
-        if (m.stream) {
-            row.insert(QStringLiteral("role"), QStringLiteral("stream"));
-            row.insert(QStringLiteral("kind"), m.kind);
-            row.insert(QStringLiteral("attribution"), m.license.attribution);
-            row.insert(QStringLiteral("licenseSha256"), m.license.sha256);
-            row.insert(QStringLiteral("apacheLicenseUrl"), m.license.apacheUrl);
-            QString phase = st->status;
-            if (phase == QLatin1String("verifying"))
-                phase = QStringLiteral("downloading");
-            else if (phase == QLatin1String("installed")) {
-                phase = licenseAcceptedFor(m) ? QStringLiteral("ready") : QStringLiteral("failed");
-                if (!licenseAcceptedFor(m))
-                    row.insert(QStringLiteral("errorText"), QStringLiteral("请先阅读并同意模型许可协议"));
-            } else if (phase == QLatin1String("stale"))
-                phase = QStringLiteral("failed");
-            row.insert(QStringLiteral("downloadState"), phase);
-        }
         // selected/inUse 由 UI 侧决定（ModelCatalog::refreshCatalog 用 asr/modelId 覆盖 selected）；
         // E 不掌握设置与录制状态，给中性的 false（键名必须存在，见 model_catalog.cpp:54-60）。
         row.insert(QStringLiteral("selected"), false);
@@ -699,13 +614,6 @@ void ModelManager::ModelManagerPrivate::requestDownload(const QString &modelId)
         emit m_owner->downloadFailed(modelId, st->errorText);
         return;
     }
-    if (m->stream) {
-        const QString marker = QDir(modelDirOf(*m)).filePath(QLatin1String(kInstalledMarker));
-        if (QFileInfo::exists(marker) && !QFile::remove(marker)) {
-            failDownload(modelId, QStringLiteral("无法更新安装记录"), false);
-            return;
-        }
-    }
     st->status = QStringLiteral("downloading");
     st->errorText.clear();
     st->bytesTotal = m->totalSize();
@@ -761,13 +669,6 @@ void ModelManager::ModelManagerPrivate::advanceFile(const QString &modelId)
     while (index < m->files.size()) {
         const ManifestFile &f = m->files.at(index);
         const QFileInfo info(dir + QLatin1Char('/') + f.name);
-        if (m->stream && info.isFile() && (info.size() != f.size || !verifiedFile(info, f))) {
-            if (!QFile::remove(info.filePath())) {
-                failDownload(modelId, QStringLiteral("无法清除校验失败的文件：%1").arg(f.name), false);
-                return;
-            }
-            break;
-        }
         if (info.isFile() && (f.size == 0 || info.size() == f.size))
             ++index;   // 上次尝试已完成的文件（按清单大小跳过）
         else
@@ -828,7 +729,6 @@ void ModelManager::ModelManagerPrivate::tryMirror(const QString &modelId, int mi
     dl.rangeResolved = false;
     dl.cancelRequested = false;
     dl.finishedHandled = false;
-    dl.oversized = false;
     dl.fileDone = 0;
     dl.resumeOffset = 0;
 
@@ -931,7 +831,6 @@ void ModelManager::ModelManagerPrivate::onReplyReady(const QString &modelId, QNe
     const ManifestFile &f = m->files.at(dl.fileIndex);
     if (dl.fileDone + chunk.size() > f.size) {
         dl.lastError = QStringLiteral("下载数据超出清单大小：%1").arg(f.name);
-        dl.oversized = m->stream;
         reply->abort();
         return;
     }
@@ -965,12 +864,7 @@ void ModelManager::ModelManagerPrivate::onReplyFinished(const QString &modelId, 
     }
 
     if (reply->error() != QNetworkReply::NoError) {
-        if (dl.oversized) {
-            closePart(dl);
-            QFile::remove(dl.partPath);
-        } else {
-            dl.lastError = replyErrorText(reply);
-        }
+        dl.lastError = replyErrorText(reply);
         const int next = dl.mirrorIndex + 1;
         reply->deleteLater();
         dl.reply.clear();
@@ -996,8 +890,6 @@ void ModelManager::ModelManagerPrivate::verifyDownloadedFile(const QString &mode
     emitChanged();
 
     bool ok = dl.fileDone == f.size;
-    if (ok && m->stream)
-        ok = !dl.oversized && QFileInfo(dl.partPath).size() == f.size;
     if (ok && !f.placeholder)
         ok = digestHex == f.sha256;
     if (ok) {
@@ -1028,10 +920,6 @@ void ModelManager::ModelManagerPrivate::finalizeModel(const QString &modelId)
     emitChanged();
     const QString marker = modelDirOf(*m) + QLatin1Char('/') + QLatin1String(kInstalledMarker);
     QString error;
-    if (m->stream && !installedFilesHealthy(*m, modelDirOf(*m), &error)) {
-        failDownload(modelId, error, false);
-        return;
-    }
     if (!writeInstalledMarker(marker, m_manifest.version, *m, &error)) {
         failDownload(modelId, QStringLiteral("写入安装记录失败：%1").arg(error), false);
         return;
@@ -1075,15 +963,11 @@ void ModelManager::ModelManagerPrivate::failDownload(const QString &modelId, con
 void ModelManager::ModelManagerPrivate::acceptLicense(const QString &modelId,
                                                        const QString &licenseVersion)
 {
-    const ManifestModel *model = m_manifest.find(modelId);
-    if (!model || (model->stream && licenseVersion != model->license.version))
+    if (!m_manifest.find(modelId))
         return;
-    m_licenses.accepted.insert(modelId, model->stream ? model->license.acceptanceKey() : licenseVersion);
-    if ((model->stream && !QDir().mkpath(m_root)) || !m_licenses.save()) {
+    m_licenses.accepted.insert(modelId, licenseVersion);
+    if (!m_licenses.save())
         qWarning("ModelManager: 许可记录写入失败：%s", qPrintable(m_licenses.path));
-        if (model->stream)
-            m_licenses.accepted.remove(modelId);
-    }
     emitChanged();
 }
 
@@ -1148,8 +1032,6 @@ std::optional<subtitle::EngineRequest> ModelManager::ModelManagerPrivate::engine
     const ManifestModel *m = m_manifest.find(modelId);
     if (!m)
         return std::nullopt;
-    if (m->stream && (!licenseAcceptedFor(*m) || state(modelId)->status != QLatin1String("installed")))
-        return std::nullopt;
     const QString dir = modelDirOf(*m);
     const QString marker = dir + QLatin1Char('/') + QLatin1String(kInstalledMarker);
     if (!QFileInfo::exists(marker)) {
@@ -1158,7 +1040,7 @@ std::optional<subtitle::EngineRequest> ModelManager::ModelManagerPrivate::engine
             markStale(modelId, QStringLiteral("缺少安装记录"));
         return std::nullopt;
     }
-    if (!installedMarkerValid(marker, *m, m_manifest.version)) {
+    if (!installedMarkerValid(marker, *m)) {
         markStale(modelId, QStringLiteral("安装记录无效"));
         return std::nullopt;
     }
@@ -1168,15 +1050,6 @@ std::optional<subtitle::EngineRequest> ModelManager::ModelManagerPrivate::engine
         return std::nullopt;
     }
     subtitle::EngineRequest request;
-    if (m->stream) {
-        auto &stream = request.stream.emplace();
-        stream.engineId = m->engine.toStdString();
-        stream.modelId = m->modelId.toStdString();
-        stream.modelDir = std::filesystem::u8path(QDir(dir).absolutePath().toUtf8().toStdString());
-        stream.kind = m->kind.toStdString();
-        stream.threads = m->threads;
-        return request;
-    }
     request.engineId = m->engine.toStdString();
     request.modelId = m->modelId.toStdString();
     request.modelDir = std::filesystem::path(QDir(dir).absolutePath().toStdWString());
@@ -1188,7 +1061,6 @@ std::optional<subtitle::EngineRequest> ModelManager::ModelManagerPrivate::engine
 ModelManager::ModelManager(QObject *parent)
     : QObject(parent), d(new ModelManagerPrivate(this))
 {
-    setProperty("streamModels", d->models(true));
 }
 
 ModelManager::~ModelManager()

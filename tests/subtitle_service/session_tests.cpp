@@ -3,6 +3,7 @@
 #include "subtitle/live/subtitle_merger.h"
 #include "subtitle/service/subtitle_service.h"
 #include "subtitle/service/subtitle_session.h"
+#include "subtitle/service/word_packs.h"
 #include "subtitle/tap/audio_tap.h"
 #include "tests/subtitle_runtime/fake_asr_backend.h"
 #include "tests/subtitle_tap/test_support.h"
@@ -13,6 +14,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QRegularExpression>
+#include <QSaveFile>
 #include <QSettings>
 #include <QTemporaryDir>
 #include <QThread>
@@ -300,7 +302,201 @@ private slots:
         qunsetenv("SUBREC_TEST_ASR_FAKE");
         settings.clear();
         settings.setValue("asr/mode", "live");
+        settings.setValue("asr/draft", "off"); // finals only unless a test asks for drafts
         settings.sync();
+    }
+
+    void obs_drafts_come_from_the_final_model_by_default()
+    {
+        settings.setValue("asr/streamModelId", "streaming-paraformer-bilingual-zh-en-int8"); // no longer matters
+        for (const bool rolling : {true, false}) {
+            if (rolling) settings.remove("asr/draft");
+            else settings.setValue("asr/draft", "off");
+            settings.sync();
+            Factory factory;
+            auto *backend = factory.next.get();
+            SubtitleService service;
+            service.setBackendFactory(&factory);
+            auto tap = service.beginRecording(dir.filePath("draft-source.mp4").toStdString());
+            QVERIFY(tap);
+            feed(*tap, 0);
+            QTRY_VERIFY_WITH_TIMEOUT(backend->accepts.load() > 0, 5000);
+            QCOMPARE(backend->request.stream.has_value(), rolling);
+            if (rolling) {
+                QCOMPARE(backend->request.stream->kind, std::string("rolling"));
+                QVERIFY(backend->request.stream->modelDir.empty());
+                QTRY_VERIFY_WITH_TIMEOUT(!service.currentLine().isEmpty(), 5000);
+            }
+            service.cancelCurrent();
+            QTRY_COMPARE_WITH_TIMEOUT(service.state(), QStringLiteral("idle"), 5000);
+        }
+    }
+
+    void session_glossary_corrects_drafts_and_finals()
+    {
+        Fixture fixture;
+        SubtitleSessionDeps deps;
+        deps.glossary = {{"传中", "", true, {"final"}}};
+        EngineRequest request;
+        request.stream.emplace();
+        fixture.start(std::move(deps), request);
+        feed(*fixture.tap, 0);
+        QTRY_VERIFY(!fixture.lines.isEmpty());
+        for (const auto &line : fixture.lines) QCOMPARE(QString(line).remove('|'), QStringLiteral("传中"));
+        fixture.tap->markSplice();
+        QTRY_COMPARE(cues(fixture.part).size(), size_t(1));
+        QCOMPARE(cues(fixture.part)[0].text, std::string("传中"));
+    }
+
+    void word_packs_come_from_the_program_and_the_folder()
+    {
+        QTemporaryDir folder;
+        const auto write = [&](const char *name, const QByteArray &bytes) {
+            QFile file(folder.filePath(QString::fromUtf8(name)));
+            QVERIFY(file.open(QIODevice::WriteOnly));
+            file.write(bytes);
+        };
+        write("我的球员.txt", "赵松源\n匡兆镭\n");
+        write("带名称.txt", "# 名称：测试词库\r\n# 说明：两个词\r\n传中\r\n优7=U17\r\n");
+        write("空.txt", "# 只有注释\n");
+        write("旧编码.txt", QByteArray::fromHex("b4abd6d0")); // 传中 in GBK
+        write("太大.txt", QByteArray(int(WordPacks::maxFileBytes) + 1, 'a'));
+        write("不是词库.md", "传中\n");
+        WordPacks packs(folder.path());
+        QHash<QString, QVariantMap> found;
+        for (const auto &item : packs.list()) found.insert(item.toMap()["id"].toString(), item.toMap());
+        QCOMPARE(found.size(), 6);
+        const auto first = packs.list().front().toMap();
+        QCOMPARE(first["id"].toString(), "football");
+        QCOMPARE(first["name"].toString(), QStringLiteral("足球解说"));
+        QVERIFY(first["builtIn"].toBool() && first["words"].toInt() > 30 && !first["enabled"].toBool());
+        QCOMPARE(found[QStringLiteral("我的球员")]["words"].toInt(), 2);
+        QCOMPARE(found[QStringLiteral("我的球员")]["name"].toString(), QStringLiteral("我的球员"));
+        QCOMPARE(found[QStringLiteral("带名称")]["name"].toString(), QStringLiteral("测试词库"));
+        QCOMPARE(found[QStringLiteral("带名称")]["note"].toString(), QStringLiteral("两个词"));
+        QCOMPARE(found[QStringLiteral("带名称")]["words"].toInt(), 2);
+        for (const auto &bad : {QStringLiteral("空"), QStringLiteral("旧编码"), QStringLiteral("太大")})
+            QVERIFY2(!found[bad]["error"].toString().isEmpty() && !found[bad]["words"].toInt(), qPrintable(bad));
+
+        QVERIFY(packs.entries().empty()); // nothing is on until the user says so
+        packs.setEnabled({"football", QStringLiteral("我的球员"), QStringLiteral("已删除的")});
+        std::string text = "赵颂员底线船中，对方在进区里包家，看一下第一个球，在城市的近郊";
+        applyGlossary(text, packs.entries());
+        QCOMPARE(QString::fromStdString(text), QStringLiteral("赵松源底线传中，对方在禁区里包夹，看一下第一个球，在城市的近郊"));
+
+        // Two-character words can match across a word boundary; the built-in list must not.
+        const QString right = QStringLiteral("员工们将在进攻时上场，这脚球在原地射门，身穿球衣的最近球队，这是球队附近区域，终场哨响，"
+                                             "之后为球队到达门前，每条传球，全场传球，左腿射门，在面前封堵，只传球，一代球王，相反几次，"
+                                             "球员们将听球迷的，洞穿对方大门，某些防守体系防不住，刘洋还是阿根廷球员");
+        text = right.toStdString();
+        packs.setEnabled({"football"});
+        applyGlossary(text, packs.entries());
+        QCOMPARE(QString::fromStdString(text), right);
+        packs.setEnabled({"football", QStringLiteral("我的球员")});
+
+        write("football.txt", "传中\n"); // the user's file replaces the one of the same name
+        packs.reload();
+        QCOMPARE(packs.entries().size(), size_t(3));
+    }
+
+    void word_packs_follow_the_files()
+    {
+        QTemporaryDir parent;
+        const auto folder = parent.filePath(QStringLiteral("词库"));
+        WordPacks packs(folder);
+        QCOMPARE(packs.list().size(), 1); // only the built-in one, and no folder is made unasked
+        QVERIFY(!QFileInfo::exists(folder));
+        QVERIFY(packs.createFolder());
+        packs.setEnabled({"mine"});
+        QSignalSpy changed(&packs, &WordPacks::changed);
+        const auto write = [&](const QByteArray &bytes) {
+            QSaveFile file(folder + "/mine.txt"); // replaces the file, as editors do
+            QVERIFY(file.open(QIODevice::WriteOnly));
+            file.write(bytes);
+            QVERIFY(file.commit());
+        };
+        write("传中\n");
+        QTRY_COMPARE_WITH_TIMEOUT(packs.entries().size(), size_t(1), 5000);
+        write("传中\n攻门\n");
+        QTRY_COMPARE_WITH_TIMEOUT(packs.entries().size(), size_t(2), 5000);
+        write("传中\n攻门\n下底\n");
+        QTRY_COMPARE_WITH_TIMEOUT(packs.entries().size(), size_t(3), 5000);
+        QVERIFY(QFile::remove(folder + "/mine.txt"));
+        QTRY_COMPARE_WITH_TIMEOUT(packs.list().size(), 1, 5000);
+        QVERIFY(changed.count() >= 4);
+        const auto count = changed.count();
+        packs.reload(); // nothing new
+        QCOMPARE(changed.count(), count);
+    }
+
+    void word_packs_switch_while_recording()
+    {
+        const auto folder = dir.filePath(QStringLiteral("packs"));
+        QVERIFY(QDir().mkpath(folder));
+        {
+            QFile file(folder + "/mine.txt");
+            QVERIFY(file.open(QIODevice::WriteOnly));
+            file.write("final=词库\n");
+        }
+        settings.setValue("asr/wordPackDir", folder);
+        settings.remove("asr/wordPacks");
+        settings.remove("asr/draft"); // live drafts
+        settings.setValue("asr/glossary", QString());
+        settings.sync();
+        Factory factory;
+        SubtitleService service;
+        service.setBackendFactory(&factory);
+        QCOMPARE(service.wordPacks().size(), 2);
+        QSignalSpy listed(&service, &SubtitleService::wordPacksChanged);
+        const auto video = dir.filePath("packs.mp4");
+        auto tap = service.beginRecording(video.toStdString());
+        QVERIFY(tap);
+        int at = 0;
+        const auto shows = [&](const QString &text) {
+            QElapsedTimer wait;
+            wait.start();
+            while (service.currentLine() != text && wait.elapsed() < 5000) {
+                feed(*tap, at, 200);
+                at += 200;
+                QTest::qWait(60);
+            }
+            return service.currentLine() == text;
+        };
+        QVERIFY(shows("final"));
+        service.setWordPackEnabled("MINE", true);
+        QVERIFY(shows(QStringLiteral("词库")));
+        QCOMPARE(listed.count(), 1);
+        QVERIFY(service.wordPacks().at(1).toMap()["enabled"].toBool());
+        service.setWordPackEnabled("mine", false);
+        QVERIFY(shows("final"));
+        settings.sync();
+        QVERIFY(settings.value("asr/wordPacks").toStringList().isEmpty());
+        service.cancelCurrent();
+        QTRY_COMPARE_WITH_TIMEOUT(service.state(), QStringLiteral("idle"), 5000);
+        settings.remove("asr/wordPackDir");
+    }
+
+    void obs_threads_default_follows_the_cpu_and_the_setting_wins()
+    {
+        QCOMPARE(defaultAsrThreads(4), 1);
+        QCOMPARE(defaultAsrThreads(8), 2);
+        QCOMPARE(defaultAsrThreads(32), 2);
+        for (const int chosen : {0, 1, 3}) {
+            if (chosen) settings.setValue("asr/threads", chosen);
+            else settings.remove("asr/threads");
+            settings.sync();
+            Factory factory;
+            auto *backend = factory.next.get();
+            SubtitleService service;
+            service.setBackendFactory(&factory);
+            auto tap = service.beginRecording(dir.filePath("threads.mp4").toStdString());
+            QVERIFY(tap);
+            feed(*tap, 0);
+            QTRY_VERIFY_WITH_TIMEOUT(backend->accepts.load() > 0, 5000);
+            QCOMPARE(backend->request.threads, chosen ? chosen : defaultAsrThreads(QThread::idealThreadCount()));
+            service.cancelCurrent();
+            QTRY_COMPARE_WITH_TIMEOUT(service.state(), QStringLiteral("idle"), 5000);
+        }
     }
 
     void session_final_to_srt_part_throttled()
@@ -888,12 +1084,11 @@ private slots:
         QTRY_COMPARE(service.state(), "done");
         QCOMPARE(factory.creates.load(), 1);
         settings.setValue("asr/pipeline", "obs");
-        settings.setValue("asr/streamModelId", "draft");
+        settings.setValue("asr/draft", "rolling");
         settings.sync();
-        service.setEngineRequestProvider([](const QString &model) {
+        service.setEngineRequestProvider([](const QString &) {
             EngineRequest request;
             request.engineId = "fake";
-            if (model == "draft") request.stream.emplace().modelId = "draft";
             return request;
         });
         service.reloadSettings();

@@ -25,7 +25,7 @@
 | D2 | **A** | P1–P4 新旧管线共存（`asr/pipeline=obs\|legacy`，默认 `obs`）；冻结头只增不破；P5 删除 legacy 延后到 PC3 shortfall 实测后拍板。 |
 | D3 | **A** | `autotest` 包的 `asr/` 同时打入 `subrec_asr_engine.dll` 与 `subrec-asr.exe`；正式发布包（`portable.zip`、`setup.exe`）不含 `asr/`。 |
 | D4 | **A** | 保留冻结 UI/QML 属性名，零 UI 回归。 |
-| D5 | **B** | 可选流式 Paraformer 草稿默认关闭；drop-oldest 初始阈值 `maxLagMs=8000` / `keepMs=2000`。 |
+| D5 | **B** | 草稿由定稿模型滚动识别（2026-12-24 用户决定删除原可选的 Paraformer 草稿模型）；2026-12-26 起：句子满 5 s 放宽、满 7 s 尽快在标点处断开，数字里的小数点不断句；Silero 听不到人声但声音不静音时，用识别模型听最近 5 s，认出歌词就按停顿逐行出，一行不足 6 个字时短停顿和逗号都不断行（2026-12-27）；“常用词纠正”（`asr/glossary`）和词库（`asr/wordPacks`，`subtitle/service/word_packs.h`）同时作用于草稿和定稿，词库可在录制中切换；线程数默认 2（逻辑核少于 8 个时为 1）；drop-oldest 初始阈值 `maxLagMs=8000` / `keepMs=2000`。 |
 
 ## 3. 分支、关键 Commit 与 CI 历史
 

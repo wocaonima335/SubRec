@@ -8,6 +8,7 @@
 #include <atomic>
 #include "subtitle/service/subtitle_job_runner.h"
 #include "subtitle/service/subtitle_session.h"
+#include "subtitle/service/word_packs.h"
 #include "subtitle/core/diagnostic_log.h"
 #include "subtitle/live/recording_health.h"
 #include "subtitle/host/asr_host_client_factory.h"
@@ -23,11 +24,14 @@
 #include <QFileInfo>
 #include <QProcess>
 #include <QSettings>
+#include <QSignalBlocker>
+#include <QStandardPaths>
 #include <QThread>
 #include <QTimer>
 #include <QElapsedTimer>
 #include <QVariant>
 #include <algorithm>
+#include <iterator>
 #include <map>
 
 namespace subtitle::detail {
@@ -56,6 +60,10 @@ std::unique_ptr<QSettings> settings() {
     auto ini = hook("SUBREC_TEST_ASR_SETTINGS");
     if (!ini.isEmpty()) return std::make_unique<QSettings>(ini, QSettings::IniFormat);
     return std::make_unique<QSettings>("SubRec", "SubRec");
+}
+QString wordPackFolder() {
+    const auto chosen = settings()->value("asr/wordPackDir").toString();
+    return chosen.isEmpty() ? QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation) + "/wordlists" : chosen;
 }
 QString hostPath() {
     auto path = hook("SUBREC_TEST_ASR_EXE");
@@ -97,7 +105,8 @@ struct ServiceWorker : QObject {
     std::map<JobId, Ingest> ingests;
     std::map<JobId, SubtitleSession *> sessions;
     void beginObs(ServiceState *receiver, JobId id, QString video, std::shared_ptr<AudioTap> tap,
-                  EngineRequest request, LiveConfig live, ObsConfig config, bool realtime);
+                  EngineRequest request, LiveConfig live, ObsConfig config, bool realtime,
+                  std::vector<GlossaryEntry> glossary);
     void cancel(JobId id) {
         if (auto it = sessions.find(id); it != sessions.end()) it->second->cancel();
         else runner->cancelJob(id);
@@ -254,7 +263,11 @@ struct ServiceState : QObject {
         lineTimer.setTimerType(Qt::PreciseTimer); lineTimer.setInterval(250);
         connect(&lineTimer, &QTimer::timeout, this, [this] {
             if (confirmed == pendingConfirmed && tentative == pendingTentative) return;
-            confirmed = pendingConfirmed; tentative = pendingTentative; emit this->q->currentLineChanged();
+            publishPendingLine();
+        });
+        QObject::connect(&packs, &WordPacks::changed, this, [this] {
+            applyGlossary();
+            emit this->q->wordPacksChanged();
         });
         lineTimer.start(); thread.start();
     }
@@ -313,6 +326,7 @@ struct ServiceState : QObject {
     void publishPendingLine() {
         if (confirmed == pendingConfirmed && tentative == pendingTentative) return;
         confirmed = pendingConfirmed; tentative = pendingTentative;
+        linePublished.start();
         emit q->currentLineChanged();
     }
     void clearCurrentLine() {
@@ -325,6 +339,7 @@ struct ServiceState : QObject {
     std::unique_ptr<DefaultAsrHostClientFactory> factory;
     QThread thread; SubtitleJobRunner *runner = nullptr; ServiceWorker *worker = nullptr;
     QTimer lineTimer;
+    QElapsedTimer linePublished;
     JobId current = 0;
     std::map<JobId, QString> videos;
     std::map<JobId, std::string> serviceStreamReason;
@@ -337,13 +352,27 @@ struct ServiceState : QObject {
     std::shared_ptr<IngestDiagnostics> diagnostic = std::make_shared<IngestDiagnostics>();
     std::shared_ptr<const RunnerProgressDiagnostics> runnerDiagnostic;
     EngineRequest request; LiveConfig live;
+    std::vector<GlossaryEntry> glossary; // the user's own words first, then the enabled word packs
+    WordPacks packs{wordPackFolder()};
+    void applyGlossary() {
+        glossary = parseGlossary(settings()->value("asr/glossary").toString().toStdString());
+        for (auto &entry : glossary) entry.priority = 1;
+        auto more = packs.entries();
+        glossary.insert(glossary.end(), std::make_move_iterator(more.begin()), std::make_move_iterator(more.end()));
+        if (recording && currentObs)
+            QMetaObject::invokeMethod(worker, [w = worker, id = current, words = glossary] {
+                if (auto it = w->sessions.find(id); it != w->sessions.end()) it->second->setGlossary(words);
+            }, Qt::QueuedConnection);
+    }
     SubtitleService::EngineRequestProvider engineRequestProvider;
 };
 void ServiceWorker::beginObs(ServiceState *receiver, JobId id, QString video, std::shared_ptr<AudioTap> tap,
-                             EngineRequest request, LiveConfig live, ObsConfig config, bool realtime)
+                             EngineRequest request, LiveConfig live, ObsConfig config, bool realtime,
+                             std::vector<GlossaryEntry> glossary)
 {
     SubtitleSessionDeps deps;
     deps.lag = config.lag;
+    deps.glossary = std::move(glossary);
     Status status;
     try {
         deps.backend = config.factory->create(config.executor, &status);
@@ -378,6 +407,10 @@ void ServiceWorker::beginObs(ServiceState *receiver, JobId id, QString video, st
             }
             receiver->pendingConfirmed = solid;
             receiver->pendingTentative = draft;
+            // Still at most 4 Hz, but the first change after a quiet interval shows at once.
+            if (!receiver->linePublished.isValid()
+                || receiver->linePublished.elapsed() >= receiver->lineTimer.interval())
+                receiver->publishPendingLine();
         });
     }
     session->start(video, std::move(tap), std::move(request), {}, live);
@@ -394,7 +427,12 @@ void SubtitleService::reloadSettings() {
     s->request.modelDir = std::filesystem::u8path(cfg->value("asr/modelDir").toString().toUtf8().toStdString());
     s->request.language = cfg->value("asr/language", "zh").toString().toStdString();
     s->request.vad.speechPadMs = std::clamp(cfg->value("asr/speechPadMs", 150).toInt(), 0, 1000);
-    s->request.threads = std::clamp(cfg->value("asr/threads", 1).toInt(), 1, 4);
+    s->request.threads = std::clamp(cfg->value("asr/threads", defaultAsrThreads(QThread::idealThreadCount())).toInt(), 1, 4);
+    {
+        const QSignalBlocker quiet(s->packs); // one update below covers both
+        s->packs.setEnabled(cfg->value("asr/wordPacks").toStringList());
+    }
+    s->applyGlossary();
     s->live.partialIntervalMs = std::max(0, cfg->value("asr/partialIntervalMs", 600).toInt());
     s->live.maxSegmentMs = std::max(100, cfg->value("asr/maxSegmentMs", 10000).toInt());
     s->live.agreementN = std::clamp(cfg->value("asr/agreementN", 3).toInt(), 2, 3);
@@ -429,6 +467,7 @@ void SubtitleService::reloadSettings() {
 std::shared_ptr<AudioTap> SubtitleService::beginRecording(const std::filesystem::path &path) noexcept {
     try {
         auto s = stateOf(this); if (s->closing || s->mode == "off" || !s->available || s->recording) return {};
+        s->packs.reload(); // files that changed while nothing was watching
         auto request = s->request;
         if (s->engineRequestProvider) {
             if (auto provided = s->engineRequestProvider(QString::fromStdString(s->request.modelId));
@@ -450,24 +489,15 @@ std::shared_ptr<AudioTap> SubtitleService::beginRecording(const std::filesystem:
             s->serviceStreamReason[id] = "stale";
             qInfo() << "[SubDiag:stream] fallback utcMs=" << QDateTime::currentMSecsSinceEpoch()
                     << "job=" << id << "reason=stale";
-        } else if (s->mode == "live" && request.language == "zh") {
-            const auto cfg = settings();
-            const auto streamId = cfg->value("asr/streamModelId", QString{}).toString();
-            if (streamId.isEmpty()) {
-                request.stream.reset();
-            } else if (!request.stream || request.stream->modelId != streamId.toStdString()) {
-                auto model = s->engineRequestProvider ? s->engineRequestProvider(streamId) : std::nullopt;
-                request.stream = model && model->stream && model->stream->modelId == streamId.toStdString()
-                    ? std::move(model->stream) : std::nullopt;
-            }
-            if (request.stream) {
-                const int silence = cfg->value("asr/streamEndpointSilenceMs", s->live.endpointSilenceMs).toInt();
-                request.stream->endpoint = {2400, std::max(500, silence), s->live.maxSegmentMs};
-            } else if (!streamId.isEmpty()) {
-                s->serviceStreamReason[id] = "missing";
-                qInfo() << "[SubDiag:stream] fallback utcMs=" << QDateTime::currentMSecsSinceEpoch()
-                        << "job=" << id << "reason=missing";
-            }
+        }
+        // Drafts come from the final model re-reading the open sentence: as accurate as the finals,
+        // nothing extra to load.
+        if (s->currentObs && s->mode == "live"
+            && settings()->value("asr/draft", "rolling").toString() == "rolling") {
+            request.stream.emplace();
+            request.stream->engineId = request.engineId;
+            request.stream->modelId = request.modelId;
+            request.stream->kind = "rolling";
         }
         s->video = QString::fromStdString(path.u8string()); s->videos[id] = s->video;
         s->recording = true; s->state = "live"; s->level = !s->currentObs && s->mode == "after" ? 3 : 0;
@@ -478,8 +508,8 @@ std::shared_ptr<AudioTap> SubtitleService::beginRecording(const std::filesystem:
         if (s->currentObs) {
             s->clearCurrentLine();
             s->obsDiagnostic = {};
-            QMetaObject::invokeMethod(w, [w, s, id, video, tap, request, live, realtime, config = s->obs] {
-                w->beginObs(s, id, video, tap, request, live, config, realtime);
+            QMetaObject::invokeMethod(w, [w, s, id, video, tap, request, live, realtime, config = s->obs, glossary = s->glossary] {
+                w->beginObs(s, id, video, tap, request, live, config, realtime, glossary);
             }, Qt::QueuedConnection);
         } else {
             s->pendingConfirmed.clear(); s->pendingTentative.clear();
@@ -538,6 +568,20 @@ int SubtitleService::degradeLevel() const { return stateOf(this)->level; }
 QString SubtitleService::degradeReason() const { return stateOf(this)->reason; }
 QString SubtitleService::refineState() const { return {}; }
 qreal SubtitleService::refineProgress() const { return 0; }
+QVariantList SubtitleService::wordPacks() const { return stateOf(this)->packs.list(); }
+void SubtitleService::refreshWordPacks() { stateOf(this)->packs.reload(); }
+QString SubtitleService::createWordPackFolder() {
+    auto s = stateOf(this);
+    return s->packs.createFolder() ? s->packs.folder() : QString{};
+}
+void SubtitleService::setWordPackEnabled(const QString &id, bool enabled) {
+    auto cfg = settings();
+    auto ids = cfg->value("asr/wordPacks").toStringList();
+    ids.removeIf([&](const QString &known) { return !known.compare(id, Qt::CaseInsensitive); });
+    if (enabled) ids << id;
+    cfg->setValue("asr/wordPacks", ids);
+    stateOf(this)->packs.setEnabled(ids);
+}
 void SubtitleService::openLastSrtFolder() {
     const auto folder = QFileInfo(lastSrtPath()).absolutePath(); if (lastSrtPath().isEmpty()) return;
 #ifdef Q_OS_WIN

@@ -15,6 +15,7 @@ struct Atom {
     bool sentence = false, comma = false;
 };
 bool contains(std::string_view set, std::string_view cp) { return set.find(cp) != std::string_view::npos; }
+bool digit(char c) { return c >= '0' && c <= '9'; }
 int64_t interpolate(int64_t begin, int64_t end, size_t i, size_t n)
 {
     if (!n || i == n) return end;
@@ -46,10 +47,14 @@ std::vector<Cue> buildCues(const FinalSegment &final, const CueConfig &config,
         while (i < text.size() && (static_cast<unsigned char>(text[i]) & 0xc0) == 0x80) ++i;
         const std::string cp = text.substr(first, i - first);
         const size_t weight = effectiveCharCount(cp);
-        const bool punctuation = contains("。！？；….!?;", cp);
-        const bool comma = contains("，、,:：", cp);
+        // "1.94", "1,000" and "3:1" are one number, not the end of a sentence or clause.
+        const bool inNumber = first && i < text.size() && contains(".,:", cp) && digit(text[first - 1]) && digit(text[i]);
+        const bool numberGoesOn = first && digit(cp.front()) && (digit(text[first - 1]) ||
+            (first > 1 && contains(".,:", text.substr(first - 1, 1)) && digit(text[first - 2])));
+        const bool punctuation = !inNumber && contains("。！？；….!?;", cp);
+        const bool comma = !inNumber && contains("，、,:：", cp);
         // Latin/digit runs are indivisible. Punctuation/space stays with the preceding atom.
-        if (!atoms.empty() && (!weight || !atoms.back().weight ||
+        if (!atoms.empty() && (!weight || !atoms.back().weight || numberGoesOn ||
             (atoms.back().weight && effectiveCharCount(atoms.back().text + cp) == 1))) {
             auto &a = atoms.back();
             a.text += cp;

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "subtitle/core/glossary.h"
 #include "subtitle/runtime/asr_backend.h"
 #include "subtitle/runtime/audio_archive_sink.h"
 #include "subtitle/runtime/live_asr_worker.h"
@@ -12,6 +13,7 @@
 #include <QString>
 
 #include <memory>
+#include <vector>
 
 struct SubtitleSessionDeps {
     std::unique_ptr<subtitle::IAsrBackend> backend;
@@ -20,6 +22,7 @@ struct SubtitleSessionDeps {
     std::unique_ptr<subtitle::ITimelineMapper> timeline = std::make_unique<subtitle::PauseTimelineMapper>();
     subtitle::IClock *clock = nullptr;
     subtitle::LagPolicy lag;
+    std::vector<subtitle::GlossaryEntry> glossary; // 常用词纠正: corrects drafts and finals alike
 };
 
 class SubtitleSession : public QObject {
@@ -36,6 +39,7 @@ public slots:
                subtitle::CueConfig cue, subtitle::LiveConfig live);
     void endRecording(bool mp4Finalized);
     void cancel();
+    void setGlossary(std::vector<subtitle::GlossaryEntry> glossary); // from the next result on
 
 signals:
     void stateChanged(subtitle::JobId id, QString state, double lagSeconds);

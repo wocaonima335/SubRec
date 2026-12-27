@@ -3,8 +3,11 @@
 #include "ui/backend/settings_store.h"
 #include "ui/backend/singleton_provider.h"
 
+#include "subtitle/subtitle_types.h"
+
 #include <QDesktopServices>
 #include <QFileInfo>
+#include <QThread>
 #include <QUrl>
 #include <QMetaProperty>
 #include "ui/backend/model_catalog.h"
@@ -76,10 +79,15 @@ void SubtitleView::attach(QObject *service, std::function<void()> reloadSettings
             if (property.hasNotifySignal())
                 connect(service_, property.notifySignal(), this, lineSlot, Qt::UniqueConnection);
         }
+        const int packs = service_->metaObject()->indexOfProperty("wordPacks");
+        if (packs >= 0 && service_->metaObject()->property(packs).hasNotifySignal())
+            connect(service_, service_->metaObject()->property(packs).notifySignal(), this,
+                    metaObject()->method(metaObject()->indexOfSignal("wordPacksChanged()")));
         connect(service_, &QObject::destroyed, this, [this] { attach(nullptr, {}); });
     }
     onServiceChanged();
     onCurrentLineChanged();
+    emit wordPacksChanged();
 }
 
 void SubtitleView::onServiceChanged()
@@ -250,7 +258,12 @@ void SubtitleView::setMaxCharsPerLine(int chars)
 
 int SubtitleView::threads() const
 {
-    return qBound(1, openUiSettings()->value(QStringLiteral("asr/threads"), 1).toInt(), 4);
+    return qBound(1, openUiSettings()->value(QStringLiteral("asr/threads"), defaultThreads()).toInt(), 4);
+}
+
+int SubtitleView::defaultThreads() const
+{
+    return subtitle::defaultAsrThreads(QThread::idealThreadCount());
 }
 
 void SubtitleView::setThreads(int value)
@@ -263,6 +276,47 @@ void SubtitleView::setThreads(int value)
     if (reloadSettings_)
         reloadSettings_();
     emit settingsChanged();
+}
+
+QString SubtitleView::glossary() const
+{
+    return openUiSettings()->value(QStringLiteral("asr/glossary")).toString();
+}
+
+void SubtitleView::setGlossary(const QString &text)
+{
+    if (settingsLocked() || text == glossary())
+        return;
+    openUiSettings()->setValue(QStringLiteral("asr/glossary"), text);
+    if (reloadSettings_)
+        reloadSettings_();
+    emit settingsChanged();
+}
+
+QVariantList SubtitleView::wordPacks() const
+{
+    return objectProperty(service_, "wordPacks").toList();
+}
+
+void SubtitleView::setWordPackEnabled(const QString &id, bool enabled)
+{
+    if (service_)
+        QMetaObject::invokeMethod(service_, "setWordPackEnabled", Q_ARG(QString, id), Q_ARG(bool, enabled));
+}
+
+void SubtitleView::refreshWordPacks()
+{
+    if (service_)
+        QMetaObject::invokeMethod(service_, "refreshWordPacks");
+}
+
+void SubtitleView::openWordPackFolder()
+{
+    QString folder;
+    if (service_)
+        QMetaObject::invokeMethod(service_, "createWordPackFolder", Q_RETURN_ARG(QString, folder));
+    if (!folder.isEmpty())
+        QDesktopServices::openUrl(QUrl::fromLocalFile(folder));
 }
 
 bool SubtitleView::srtBom() const

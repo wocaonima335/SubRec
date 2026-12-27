@@ -52,7 +52,9 @@ try {
     config.vad_speech_pad_ms = request.vad.speechPadMs;
     config.vad_max_segment_ms = request.vad.maxSegmentMs;
     std::string streamDir;
-    if (request.stream && !request.stream->modelDir.empty()) {
+    if (request.stream && request.stream->kind == "rolling") {
+        config.stream_kind = "rolling";
+    } else if (request.stream && !request.stream->modelDir.empty()) {
         const auto &stream = *request.stream;
         streamDir = stream.modelDir.u8string();
         config.stream_model_dir_utf8 = streamDir.c_str();

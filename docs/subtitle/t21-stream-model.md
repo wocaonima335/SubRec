@@ -1,5 +1,10 @@
 # T21：Paraformer 流式草稿（实验开关）
 
+> **2026-12-24 用户决定：删除 Paraformer 草稿模型**（原话「删掉旧的草稿模型」）。设置开关、下载条目、许可文本和
+> `asr/streamModelId` 已移除；草稿改由定稿模型滚动识别当前句（`asr/draft=rolling`，引擎 `stream_kind="rolling"`）。
+> 依据：评测集连续中文语音，草稿错字率 Paraformer 38.5%（断句阈值 500 ms 使草稿每 1.4 s 重开一句；改为 1200 ms 后 10.7%），
+> 滚动识别 6.6%，终稿 6.5% → 6.1%。以下内容只作历史记录。
+
 G1 选项 2 只选用 `streaming-paraformer-bilingual-zh-en-int8`。`models.json` 的 `models` 仍是两个定稿模型；独立的 `streamModels` 数组只有一个 `role: "stream"` 条目，不能用它替换 `asr/modelId`。不随包分发模型或 `test_wavs`，不预取、不随开关下载。中英混说时实时字幕准确度较低，最终字幕以句末定稿为准。
 
 `streaming-zipformer-ctc-zh-int8-2025-06-30`：存档，作为纯中文后备，未登记条目、未核对许可。其余两项已淘汰。
