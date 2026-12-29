@@ -984,6 +984,18 @@ signals:
 - `SentenceFixer`（规整、去误识别、合并短句）仍在 `SubtitleMerger` 内：它与旧管线共用，行为冻结。
 - 新增文字功能：在 `subtitle/text/` 写一个 `ITextStage`，在 `SubtitleSession::Impl` 的构造函数里 `text.add(...)`。
 
+### 18.2 识别引擎内部（`tools/asr_host/capi/`，C ABI 不变）
+
+| 文件 | 管什么 | 依赖 |
+|---|---|---|
+| `clause_rules.h` | 两次重读之后哪一部分可以定稿：`cutSpeech`（说话）、`cutLyrics`（歌词） | 只看文字和时间 |
+| `song_tracker.h` | `SongTracker`：什么时候试听、一句歌词从哪开始、什么时候唱完 | `clause_rules.h` |
+| `rolling_draft.h` | `RollingDraft`：多久重读一次；每遍之后定稿哪部分、剩下的当草稿 | 上面两个 |
+| `pcm_window.h` | `PcmWindow`：还用得着的那段声音，最安静处切分 | 无 |
+| `subrec_asr_capi.cpp` | `CapiEngine`：收声音、VAD、安排先后、调用识别模型、排队交结果；C 接口 | 全部 |
+
+前四个不碰模型，测试在 `tests/asr_host/test_rolling.cpp`（`asr_rolling_tests`）。
+
 ## 附录 A：`design-live-v2.md` §10 迁入原文（2026-11-21 v2，第 554–892 行）
 
 > 以下为迁入时的原文，只把标题各降两级（`##` → `####`）以免与本文节号混淆，正文未改动。其中 §10.1 的结构体是设计草案，

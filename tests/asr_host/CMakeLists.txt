@@ -261,14 +261,17 @@ set_tests_properties(host_stream_diag_summary_periodic host_stream_diag_summary_
 # 引擎里不带模型的几块（tools/asr_host/capi），直接编译源文件，不经过 DLL。
 add_executable(asr_rolling_tests test_main.cpp test_rolling.cpp
     "${SUBREC_ASR_REPO_ROOT}/tools/asr_host/capi/clause_rules.cpp"
-    "${SUBREC_ASR_REPO_ROOT}/tools/asr_host/capi/song_tracker.cpp")
+    "${SUBREC_ASR_REPO_ROOT}/tools/asr_host/capi/song_tracker.cpp"
+    "${SUBREC_ASR_REPO_ROOT}/tools/asr_host/capi/rolling_draft.cpp")
 set_target_properties(asr_rolling_tests PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 target_include_directories(asr_rolling_tests PRIVATE
     "${SUBREC_ASR_REPO_ROOT}" "${SUBREC_ASR_REPO_ROOT}/tools/asr_host/capi")
 foreach(case IN ITEMS rules_speech_is_final_once_two_passes_agree rules_speech_ignores_short_clauses_and_numbers
                       rules_long_speech_settles_for_less rules_need_words_that_match_the_text
                       rules_lyrics_keep_an_early_mark_inside_the_line rules_lyrics_end_at_a_rest
-                      song_listens_now_and_then song_starts_with_a_few_words song_line_ends_when_the_voice_stops)
+                      song_listens_now_and_then song_starts_with_a_few_words song_line_ends_when_the_voice_stops
+                      draft_goes_on_where_the_final_ended draft_has_no_closing_mark draft_waits_for_a_slow_recogniser
+                      draft_finishes_a_sung_line pcm_window_keeps_the_timeline pcm_window_cuts_at_the_quietest_place)
     add_test(NAME ${case} COMMAND asr_rolling_tests ${case})
     set_tests_properties(${case} PROPERTIES TIMEOUT 15 LABELS "subtitle;asr_host")
 endforeach()

@@ -1,5 +1,7 @@
 // 引擎里不带模型的几块：断句规则、听唱歌、滚动草稿、声音缓存。输入都是手写的“重读结果”。
 #include "clause_rules.h"
+#include "pcm_window.h"
+#include "rolling_draft.h"
 #include "song_tracker.h"
 #include "test_framework.h"
 
@@ -151,4 +153,90 @@ TEST(song_line_ends_when_the_voice_stops)
     line.end16k = 2750 * kMs;
     CHECK(song.lineOver(line));
     CHECK(song.lineOver(pass("。", 0, 1000))); // nothing left but a mark
+}
+
+TEST(draft_goes_on_where_the_final_ended)
+{
+    RollingDraft draft;
+    SongTracker song;
+    draft.restart(0);
+    song.restart(0);
+    auto step = draft.next(pass("一二三四五六七，八九", 0, 2800), song);
+    CHECK(!step.final && step.decidedThrough < 0 && step.draft->text == "一二三四五六七，八九");
+    step = draft.next(pass("一二三四五六七，八九十一", 0, 3200), song);
+    CHECK(step.final && step.final->text == "一二三四五六七，");
+    CHECK(step.decidedThrough == 1875 * kMs && step.final->end16k == step.decidedThrough);
+    CHECK(step.final->words.back().endMs == 1875);
+    CHECK(step.draft && step.draft->text == "八九十一" && step.draft->begin16k == step.decidedThrough);
+}
+
+TEST(draft_has_no_closing_mark)
+{
+    RollingDraft draft;
+    SongTracker song;
+    auto step = draft.next(pass("你好吗？", 0, 1000), song);
+    CHECK(step.draft->text == "你好吗" && step.draft->words.size() == 3);
+    step = draft.next(pass("。", 0, 1400), song);
+    CHECK(!step.draft && !step.final);
+}
+
+TEST(draft_waits_for_a_slow_recogniser)
+{
+    RollingDraft draft;
+    SongTracker song;
+    draft.restart(0);
+    CHECK(!draft.due(0, 500 * kMs) && draft.due(0, 600 * kMs));
+    draft.next(pass("一二", 0, 600), song);
+    CHECK(!draft.due(0, 900 * kMs) && draft.due(0, 1000 * kMs));
+    auto slow = pass("一二三", 0, 1000);
+    slow.decodeMs = 800;
+    draft.next(slow, song);
+    CHECK(!draft.due(0, 1900 * kMs) && draft.due(0, 2000 * kMs));
+    draft.forget(); // the sentence closed: the next one does not wait for it
+    CHECK(draft.due(1000 * kMs, 1600 * kMs));
+}
+
+TEST(draft_finishes_a_sung_line)
+{
+    RollingDraft draft;
+    SongTracker song;
+    song.restart(0);
+    auto heard = pass("你是谁呀", 0, 3000, 500);
+    CHECK(song.hear(heard));
+    CHECK(draft.open(heard).draft->text == "你是谁呀");
+    auto step = draft.next(pass("你是谁呀", 0, 3600, 500), song);
+    CHECK(step.final && step.final->text == "你是谁呀" && !step.draft);
+    CHECK(step.decidedThrough == 3600 * kMs && !song.singing());
+    auto again = pass("啦啦啦", 3600, 5000, 100);
+    CHECK(song.hear(again));
+    step = draft.next(pass("啦", 3600, 6000), song); // one character is not a line
+    CHECK(!step.final && !step.draft && step.decidedThrough == 6000 * kMs);
+}
+
+TEST(pcm_window_keeps_the_timeline)
+{
+    PcmWindow pcm;
+    pcm.restart(1000);
+    const std::vector<float> block{1.f, 2.f, 3.f, 4.f};
+    pcm.append(block.data(), block.size());
+    pcm.append(block.data(), block.size());
+    CHECK(pcm.begin() == 1000 && pcm.end() == 1008 && *pcm.at(1005) == 2.f);
+    pcm.forgetBefore(1003);
+    CHECK(pcm.begin() == 1003 && pcm.end() == 1008 && *pcm.at(1003) == 4.f && *pcm.at(1005) == 2.f);
+    pcm.forgetBefore(900);
+    CHECK(pcm.begin() == 1003);
+    CHECK(pcm.energy(1004, 1006) == 5.);
+    pcm.restart(2000);
+    CHECK(pcm.begin() == 2000 && pcm.end() == 2000);
+}
+
+TEST(pcm_window_cuts_at_the_quietest_place)
+{
+    PcmWindow pcm;
+    pcm.restart(0);
+    std::vector<float> sound(size_t(10000 * kMs), 0.5f);
+    for (int64_t i = 8000 * kMs; i < 8060 * kMs; ++i) sound[size_t(i)] = 0.f;
+    for (int64_t i = 2000 * kMs; i < 2100 * kMs; ++i) sound[size_t(i)] = 0.f; // too early to count
+    pcm.append(sound.data(), sound.size());
+    CHECK(pcm.quietCut(0, pcm.end()) == 8030 * kMs);
 }
