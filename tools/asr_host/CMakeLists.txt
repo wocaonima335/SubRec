@@ -115,6 +115,7 @@ function(subrec_add_asr_engine target)
     add_library(${target} SHARED
         capi/subrec_asr_capi.h capi/subrec_asr_capi.cpp
         capi/clause_rules.h capi/clause_rules.cpp
+        capi/song_tracker.h capi/song_tracker.cpp
         src/asr_engine.cpp src/stream_engine.cpp
         src/engine_fake.cpp src/engine_fake_stream.cpp)
     set_target_properties(${target} PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF

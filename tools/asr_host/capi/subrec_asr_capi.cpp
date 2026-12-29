@@ -2,6 +2,7 @@
 
 #include "asr_engine.h"
 #include "clause_rules.h"
+#include "song_tracker.h"
 #if !SUBREC_ASR_CAPI_FAKE
 #include "engine_sherpa.h"
 #ifdef _WIN32
@@ -290,9 +291,9 @@ public:
         if (m_finished) return fail(SUBREC_ASR_E_NOT_READY, "engine already flushed");
         if (m_restart) {
             m_vad->reset(first16k);
-            m_base = m_vadThrough = m_decodedThrough = m_draftThrough = m_probeThrough = first16k;
+            m_base = m_vadThrough = m_decodedThrough = m_draftThrough = first16k;
             m_draft = {};
-            m_song = m_songEnd = -1;
+            m_song.restart(first16k);
             m_restart = false;
         }
         m_pcm.insert(m_pcm.end(), pcm, pcm + count);
@@ -413,10 +414,10 @@ private:
         return best;
     }
 
-    bool sentenceOpen() const { return m_song >= 0 || m_vad->inSpeech(); }
+    bool sentenceOpen() const { return m_song.singing() || m_vad->inSpeech(); }
     int64_t sentenceBegin() const
     {
-        return std::max({m_song >= 0 ? m_song : m_vad->openSegmentBegin16k(), m_decodedThrough, m_base});
+        return std::max({m_song.singing() ? m_song.lineBegin() : m_vad->openSegmentBegin16k(), m_decodedThrough, m_base});
     }
 
     subrec_asr_status readPass(int64_t begin, subtitle::FinalSegment &pass)
@@ -449,28 +450,17 @@ private:
         m_results.push_back(std::move(draft));
     }
 
-    // To Silero, singing over music is no speech at all, at any threshold. The recogniser does read
-    // the words, and of music without a voice it makes nothing or a single character. So while the
-    // detector hears nothing but the sound is not silent, let the recogniser listen to the last
-    // seconds; text of a few characters opens a sentence that stays open while words keep coming.
+    // Nobody speaks: is it singing? (song_tracker.h)
     subrec_asr_status listenForSong()
     {
-        constexpr int64_t second = 1000 * kAsrSamplesPerMs;
-        const bool recent = m_songEnd >= 0 && m_end - m_songEnd < 15 * second; // between two verses
-        const auto begin = std::max({m_end - kSongWindow, m_decodedThrough, m_base});
-        if (m_end - begin < (recent ? 2 : 3) * second || m_end - m_probeThrough < (recent ? 1 : 2) * second)
-            return SUBREC_ASR_OK;
-        m_probeThrough = m_end;
+        const auto begin = std::max({m_end - asrhost::SongTracker::kWindow, m_decodedThrough, m_base});
+        if (!m_song.due(begin, m_end)) return SUBREC_ASR_OK;
         double energy = 0;
         for (auto i = begin; i < m_end; ++i) energy += double(m_pcm[size_t(i - m_base)]) * m_pcm[size_t(i - m_base)];
         if (energy < 3e-5 * double(m_end - begin)) return SUBREC_ASR_OK; // under -45 dBFS
         subtitle::FinalSegment pass;
         const auto code = readPass(begin, pass);
-        if (code != SUBREC_ASR_OK) return code;
-        if (spokenCount(pass.words) < (recent ? 3u : 4u)) return SUBREC_ASR_OK;
-        const auto first = std::find_if(pass.words.begin(), pass.words.end(), [](const auto &w) { return !isPunctuation(w.text); });
-        m_song = std::clamp((first->beginMs - 200) * kAsrSamplesPerMs, begin, m_end - 1);
-        pass.begin16k = m_song;
+        if (code != SUBREC_ASR_OK || !m_song.hear(pass)) return code;
         m_draft = pass;
         m_draftThrough = m_end;
         queueDraft(std::move(pass));
@@ -484,7 +474,6 @@ private:
     subrec_asr_status roll()
     {
         constexpr int64_t firstPass = 600 * kAsrSamplesPerMs, step = 400 * kAsrSamplesPerMs;
-        constexpr int64_t songOverMs = 2000;
         if (!sentenceOpen()) return listenForSong();
         const auto begin = sentenceBegin();
         // Audio time between passes stays above 1.25 x the last decode, so passes never pile up.
@@ -496,26 +485,22 @@ private:
         if (code != SUBREC_ASR_OK) return code;
         m_draftThrough = m_end;
 
-        const auto nowMs = m_end / kAsrSamplesPerMs;
-        if (m_song >= 0) {
-            const auto last = std::find_if(pass.words.rbegin(), pass.words.rend(), [](const auto &w) { return !isPunctuation(w.text); });
-            if (last == pass.words.rend() || nowMs - last->beginMs >= songOverMs) { // the voice has stopped
-                if (spokenCount(pass.words) > 1) {
-                    QueuedResult line;
-                    line.segment = std::move(pass);
-                    line.segment.id = m_nextId++;
-                    m_results.push_back(std::move(line));
-                }
-                m_decodedThrough = m_songEnd = m_probeThrough = m_end;
-                m_song = -1;
-                m_draft = {};
-                ++m_utt;
-                return SUBREC_ASR_OK;
+        if (m_song.singing() && m_song.lineOver(pass)) {
+            if (spokenCount(pass.words) > 1) {
+                QueuedResult line;
+                line.segment = std::move(pass);
+                line.segment.id = m_nextId++;
+                m_results.push_back(std::move(line));
             }
+            m_decodedThrough = m_end;
+            m_song.endLine(m_end);
+            m_draft = {};
+            ++m_utt;
+            return SUBREC_ASR_OK;
         }
 
         // What the two passes agree on becomes final; the next pass starts after it.
-        const auto cutHere = m_song >= 0 ? asrhost::cutLyrics(pass, m_draft) : asrhost::cutSpeech(pass, m_draft);
+        const auto cutHere = m_song.singing() ? asrhost::cutLyrics(pass, m_draft) : asrhost::cutSpeech(pass, m_draft);
         if (const auto settled = cutHere.words) {
             const auto cut = std::clamp(cutHere.atMs * kAsrSamplesPerMs, begin + 1, m_end - 1);
             QueuedResult clause;
@@ -592,7 +577,7 @@ private:
         }
         auto natural = closed.size();
         if (finish) m_vad->finish(closed);
-        if (m_song >= 0) { // the open song line covers whatever the detector closed meanwhile
+        if (m_song.singing()) { // the open song line covers whatever the detector closed meanwhile
             closed.clear();
             natural = 0;
             if (finish) closed.emplace_back(sentenceBegin(), m_end);
@@ -610,10 +595,10 @@ private:
             }
         }
         if (finish) {
-            m_song = -1;
+            m_song.drop();
             return SUBREC_ASR_OK;
         }
-        auto keep = m_vadThrough - (m_rolling ? std::max(m_history, kSongWindow) : m_history);
+        auto keep = m_vadThrough - (m_rolling ? std::max(m_history, asrhost::SongTracker::kWindow) : m_history);
         if (sentenceOpen()) {
             keep = sentenceBegin();
             while (m_maxSegment > 0 && m_end - keep >= m_maxSegment) {
@@ -644,10 +629,7 @@ private:
     int64_t m_streamBegin = -1, m_utt = 0;
     subtitle::FinalSegment m_draft; // last rolling pass over the open sentence
     int64_t m_draftThrough = 0;
-    static constexpr int64_t kSongWindow = 5000 * kAsrSamplesPerMs;
-    int64_t m_song = -1;            // begin of the open sung line, -1 = none
-    int64_t m_songEnd = -1;         // where the last one ended
-    int64_t m_probeThrough = 0;     // last time the recogniser listened for singing
+    asrhost::SongTracker m_song;
     bool m_rolling = false;
     bool m_restart = true, m_finished = false, m_streamFailed = false;
 #if SUBREC_ASR_CAPI_FAKE

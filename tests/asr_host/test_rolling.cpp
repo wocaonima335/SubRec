@@ -1,5 +1,6 @@
 // 引擎里不带模型的几块：断句规则、听唱歌、滚动草稿、声音缓存。输入都是手写的“重读结果”。
 #include "clause_rules.h"
+#include "song_tracker.h"
 #include "test_framework.h"
 
 #include <string>
@@ -107,4 +108,47 @@ TEST(rules_lyrics_end_at_a_rest)
     CHECK(!cutLyrics(brief, brief).words);
     const auto paused = pass("一二三________四五六", 0, 4000);
     CHECK(firstWords(paused, cutLyrics(paused, paused).words) == "一二三");
+}
+
+TEST(song_listens_now_and_then)
+{
+    constexpr int64_t second = 1000 * kMs;
+    SongTracker song;
+    song.restart(10 * second);
+    CHECK(!song.due(10 * second, 12 * second)); // too little to go by
+    CHECK(song.due(10 * second, 13 * second));
+    CHECK(!song.due(10 * second, 14 * second)); // it has just listened
+    CHECK(song.due(10 * second, 15 * second));
+    song.endLine(20 * second); // between two verses it listens sooner and more often
+    CHECK(song.due(20 * second, 22 * second));
+    CHECK(song.due(20 * second, 23 * second));
+    CHECK(!song.due(34 * second, 36 * second)); // 15 s later it is just music again
+}
+
+TEST(song_starts_with_a_few_words)
+{
+    SongTracker song;
+    song.restart(0);
+    auto hum = pass("，啦啦啦", 1000, 5000);
+    CHECK(!song.hear(hum) && !song.singing()); // the model makes a word or two of pure music
+    auto words = pass("，你是谁呀", 1000, 5000);
+    CHECK(song.hear(words) && song.singing());
+    CHECK(song.lineBegin() == (1000 + 250 - 200) * kMs && words.begin16k == song.lineBegin());
+    song.endLine(6000 * kMs);
+    auto next = pass("啦啦啦", 6000, 9000); // after a line three are enough
+    CHECK(song.hear(next) && song.lineBegin() == 6000 * kMs);
+    song.drop();
+    CHECK(!song.singing());
+}
+
+TEST(song_line_ends_when_the_voice_stops)
+{
+    SongTracker song;
+    song.restart(0);
+    auto line = pass("你是谁呀", 0, 2700);
+    CHECK(song.hear(line));
+    CHECK(!song.lineOver(line)); // the last word began at 750 ms
+    line.end16k = 2750 * kMs;
+    CHECK(song.lineOver(line));
+    CHECK(song.lineOver(pass("。", 0, 1000))); // nothing left but a mark
 }
