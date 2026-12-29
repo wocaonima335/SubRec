@@ -9,6 +9,7 @@
 #   subtitle_headers（INTERFACE：include 根 = 仓库根，C++17）
 #   subtitle_tap ← subtitle_audio            纯 C++17（tap 实现阶段再加 avutil）
 #   subtitle_core ← subtitle_live            纯 C++17
+#   subtitle_core ← subtitle_text            纯 C++17（文字处理链）
 #   subtitle_protocol                        纯 C++17，与 tools/asr_host 子进程共用 host/asr_protocol.cpp
 #   subtitle_host（Qt Core）← subtitle_service（Qt Core）    subtitle_models（Qt Core；E 实现时加 Network）
 #   subtitle_pure（INTERFACE 聚合全部纯 C++ 目标）
@@ -57,6 +58,7 @@ add_subdirectory(audio)
 add_subdirectory(runtime)
 add_subdirectory(core)
 add_subdirectory(live)
+add_subdirectory(text)
 add_subdirectory(host)        # subtitle_protocol 总是构建；subtitle_host 仅在有 Qt 时
 if(SUBREC_SUBTITLE_HAS_QT)
     add_subdirectory(service)
@@ -65,7 +67,7 @@ endif()
 
 add_library(subtitle_pure INTERFACE)
 target_link_libraries(subtitle_pure INTERFACE
-    subtitle_tap subtitle_audio subtitle_runtime subtitle_core subtitle_live subtitle_protocol)
+    subtitle_tap subtitle_audio subtitle_runtime subtitle_core subtitle_live subtitle_text subtitle_protocol)
 
 if(SUBREC_SUBTITLE_M0_CHECKS)
     add_subdirectory(m0_check)
@@ -84,6 +86,7 @@ if((SUBREC_SUBTITLE_STANDALONE AND BUILD_TESTING) OR
     # Package B: synthetic subtitle core tests.
     add_subdirectory("${SUBREC_SUBTITLE_INCLUDE_ROOT}/tests/subtitle_core" "tests/subtitle_core")
     add_subdirectory("${SUBREC_SUBTITLE_INCLUDE_ROOT}/tests/subtitle_rules" "tests/subtitle_rules")
+    add_subdirectory("${SUBREC_SUBTITLE_INCLUDE_ROOT}/tests/subtitle_text" "tests/subtitle_text")
     # Package H: synthetic live subtitle tests.
     add_subdirectory("${SUBREC_SUBTITLE_INCLUDE_ROOT}/tests/subtitle_live" "tests/subtitle_live")
     # Package D: host client and service tests.

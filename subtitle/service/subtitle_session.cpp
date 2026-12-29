@@ -5,6 +5,8 @@
 #include "subtitle/live/sentence_fixer.h"
 #include "subtitle/live/subtitle_merger.h"
 #include "subtitle/tap/audio_tap.h"
+#include "subtitle/text/glossary_stage.h"
+#include "subtitle/text/text_pipeline.h"
 
 #include <QDateTime>
 #include <QDebug>
@@ -23,8 +25,10 @@ struct SubtitleSession::Impl final : IAsrResultSink {
     enum class State { Live, Finishing, Done, Failed };
 
     Impl(SubtitleSession *owner, JobId job, SubtitleSessionDeps dependencies)
-        : session(owner), id(job), deps(std::move(dependencies)), timer(owner)
+        : session(owner), id(job), deps(std::move(dependencies)), timer(owner),
+          glossary(text.add(std::make_unique<GlossaryStage>(std::move(deps.glossary))))
     {
+        // Further text features go here, in the order they should run: text.add(...).
         if (!deps.clock) deps.clock = &clock;
         if (!deps.timeline) deps.timeline = std::make_unique<PauseTimelineMapper>();
         QObject::connect(&timer, &QTimer::timeout, owner, [this] { tick(); });
@@ -52,6 +56,8 @@ struct SubtitleSession::Impl final : IAsrResultSink {
     SteadyClock clock;
     SubtitleSessionDeps deps;
     QTimer timer;
+    TextPipeline text;
+    GlossaryStage &glossary;
     std::shared_ptr<AudioTap> tap;
     std::unique_ptr<LiveAsrWorker> worker;
     SubtitleDocument doc;
@@ -183,7 +189,7 @@ struct SubtitleSession::Impl final : IAsrResultSink {
         post([this, results = std::move(results)]() mutable {
             if (stopped || state == State::Failed || state == State::Done) return;
             for (auto &result : results) {
-                if (!deps.glossary.empty()) applyGlossary(result.text, result.words, deps.glossary);
+                text.run(result);
                 if (result.kind == AsrResultKind::Stream) {
                     if (!streaming || state != State::Live) continue;
                     lastResultEnd = std::max(lastResultEnd, result.end16k);
@@ -474,7 +480,7 @@ void SubtitleSession::cancel()
 
 void SubtitleSession::setGlossary(std::vector<GlossaryEntry> glossary)
 {
-    m_impl->deps.glossary = std::move(glossary); // results are handled on this thread too
+    m_impl->glossary.setGlossary(std::move(glossary)); // results are handled on this thread too
 }
 
 void SubtitleSession::shutdown(bool timedOut)

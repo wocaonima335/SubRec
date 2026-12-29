@@ -16,4 +16,4 @@ add_library(subtitle_service STATIC
 set_target_properties(subtitle_service PROPERTIES AUTOMOC ON AUTORCC ON)
 target_link_libraries(subtitle_service PUBLIC
     subtitle_runtime
-    subtitle_headers subtitle_host subtitle_live subtitle_audio subtitle_tap subtitle_core Qt6::Core)
+    subtitle_headers subtitle_host subtitle_live subtitle_text subtitle_audio subtitle_tap subtitle_core Qt6::Core)

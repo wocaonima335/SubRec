@@ -98,6 +98,11 @@ O15 §6.5 第 2 步建议的「提供方 / 使用方逐项签字」未见记录�
 | A12 | `tools/asr_host/capi/subrec_asr_capi.h` | C ABI、结构布局、状态码与导出符号（§16） | 谁分配谁释放，异常不出 DLL | ABI 版本 `1u` | DLL → `InProcessDllBackend` | P2、P4 |
 | A13 | `subtitle/runtime/`、`subtitle/service/subtitle_session.h` | `LiveAsrWorker`、落盘、终稿、时间轴、`SubtitleSession`（含 `diagnostics()`、`isStopped()`、`shutdown(bool timedOut)`，§17） | 先归档再丢旧，硬边界不跨句 | 不落盘、不补跑、启用暂停映射 | worker → session → service | P1、P3 |
 
+### 1.6 模块拆分（2026-12-29）
+
+用户批准（原话）：「第 1～4 步（文字处理链、拆引擎、管线接口、旧代码集中存放），同意新增和移动头文件」。
+只搬代码，不改字幕效果；既有头文件的签名、字段和语义都不变。各步内容见 §18。
+
 ## 2. 兼容性约定与验证
 
 | 约定 | 实现 | 测试（ctest 名） |
@@ -967,6 +972,17 @@ signals:
   录制状态立即提示 `lagging`；距最后一次丢旧至少 3 秒且 `lagSec < keepMs / 1000` 后恢复 `live`。停录、失败和完成优先于该提示。
 
 ---
+
+## 18. 模块拆分（2026-12-29，进程内管线）
+
+### 18.1 文字处理链（`subtitle/text/`，CMake 目标 `subtitle_text`）
+
+- `text_pipeline.h`：`ITextStage`（一个文字处理环节）与 `TextPipeline`（按 `add()` 的先后执行）。草稿只经过
+  `handlesDrafts()` 为 true 的环节，定稿经过全部环节；环节把 `text` 清空即丢弃这一句，排版仍会收到它并记为 `Dropped`。
+- `glossary_stage.h`：第一环，常用词纠正和词库，草稿和定稿都改。
+- 位置：`SubtitleSession` 收到识别结果后、交给 `SubtitleMerger` 之前，在字幕线程执行。
+- `SentenceFixer`（规整、去误识别、合并短句）仍在 `SubtitleMerger` 内：它与旧管线共用，行为冻结。
+- 新增文字功能：在 `subtitle/text/` 写一个 `ITextStage`，在 `SubtitleSession::Impl` 的构造函数里 `text.add(...)`。
 
 ## 附录 A：`design-live-v2.md` §10 迁入原文（2026-11-21 v2，第 554–892 行）
 
