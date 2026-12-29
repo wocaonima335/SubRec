@@ -3,6 +3,14 @@ add_library(subtitle_service STATIC
     subtitle_service.h
     subtitle_job_runner.h
     subtitle_service.cpp
+    # 管线接口和两条管线
+    subtitle_pipeline.h
+    pipeline_support.h
+    pipeline_support.cpp
+    obs_pipeline.h
+    obs_pipeline.cpp
+    legacy_pipeline.h
+    legacy_pipeline.cpp
     subtitle_session.h
     subtitle_session.cpp
     subtitle_job_runner.cpp

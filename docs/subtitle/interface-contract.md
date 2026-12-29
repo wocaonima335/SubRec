@@ -996,6 +996,15 @@ signals:
 
 前四个不碰模型，测试在 `tests/asr_host/test_rolling.cpp`（`asr_rolling_tests`）。
 
+### 18.3 管线接口（`subtitle/service/subtitle_pipeline.h`）
+
+- `SubtitlePipeline`：`reload`、`available`、`start`、`stop`、`cancel`、`finish`、`diagnostics`，以及默认不做事的
+  `setGlossary`、`onRecorderHealth`、`restoreLive`。除 `finish` 在字幕线程外，全部在界面线程调用且不阻塞。
+- `SubtitleStatus`：当前录制在界面上的样子（state、进度、当前这一行、降级级别、错误），由 `SubtitleService` 实现，管线写入。
+- 两条管线平级：`obs_pipeline.h`（进程内，默认）与 `legacy_pipeline.h`（独立识别程序）。各自创建、持有自己在字幕线程上的
+  对象，互不引用；第一次被选中时才创建，所以默认设置下旧管线的对象不再存在。
+- 选择管线只有一处：`subtitle_service.cpp` 的 `ServiceState::pipeline()`，按 `asr/pipeline`；录制开始后不再更换。
+
 ## 附录 A：`design-live-v2.md` §10 迁入原文（2026-11-21 v2，第 554–892 行）
 
 > 以下为迁入时的原文，只把标题各降两级（`##` → `####`）以免与本文节号混淆，正文未改动。其中 §10.1 的结构体是设计草案，

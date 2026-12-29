@@ -13,6 +13,10 @@ set(subrec_subtitle_qt_headers
     subtitle/host/subtitle_metatypes.h
     subtitle/service/subtitle_service.h
     subtitle/service/subtitle_session.h
+    subtitle/service/subtitle_pipeline.h
+    subtitle/service/pipeline_support.h
+    subtitle/service/obs_pipeline.h
+    subtitle/service/legacy_pipeline.h
     subtitle/service/subtitle_job_runner.h
     subtitle/service/refine_scheduler.h
     subtitle/service/word_packs.h
