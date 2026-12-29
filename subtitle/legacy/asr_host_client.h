@@ -1,6 +1,6 @@
 #pragma once
 // M0 冻结：AsrHostClient——主进程侧的子进程代理（design-live-v2.md §10.3 C、§7.2–§7.6、§5.2；
-// 上版 design-verified.md §11.3 C）。协议细节见 subtitle/host/asr_protocol.h 与 docs/subtitle/ipc-protocol.md。
+// 上版 design-verified.md §11.3 C）。协议细节见 subtitle/legacy/asr_protocol.h 与 docs/subtitle/ipc-protocol.md。
 //
 // 接口归属：M0；实现归工作包 D。CMake 目标 subtitle_host（Qt Core）。
 // 线程：对象活在 SubtitleJobRunner 线程（"subtitle" QThread），所有方法只在该线程调用，信号在该线程发出。
@@ -18,8 +18,8 @@
 // - 看门狗判定不在本类：Runner 把 heartbeat/busy/loaded 转给 HostWatchdog，需要时调用 kill()。
 // - 不同 role 的实例互相独立：实时宿主 role=live，精修宿主 role=refine（M2，RefineScheduler 通过工厂创建）。
 
-#include "subtitle/host/job_limits.h"
-#include "subtitle/host/subtitle_metatypes.h"
+#include "subtitle/legacy/job_limits.h"
+#include "subtitle/service/subtitle_metatypes.h"
 #include "subtitle/subtitle_types.h"
 
 #include <QObject>

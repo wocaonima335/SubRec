@@ -1,6 +1,6 @@
 #pragma once
 // M0 冻结：宿主看门狗 HostWatchdog（design-live-v2.md §7.3、§7.4、§7.5、§10.3 W）。
-// 接口归属：M0；实现归工作包 W。CMake 目标 subtitle_live（纯 C++17，IClock 可注入）。
+// 接口归属：M0；实现归工作包 W。CMake 目标 subtitle_legacy_core（纯 C++17，IClock 可注入）。
 //
 // 检测（poll）
 // - KillHung：距最后一次 hb ≥ hbTimeoutMs（5 s）。onLoadStarted 之前（进程刚启动）以启动时刻计。

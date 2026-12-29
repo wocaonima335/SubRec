@@ -6,7 +6,7 @@
 #include "test_framework.h"
 
 #include "legacy/asr_protocol_89902bd.h"
-#include "subtitle/host/asr_protocol.h"
+#include "subtitle/legacy/asr_protocol.h"
 
 #include <cmath>
 #include <filesystem>

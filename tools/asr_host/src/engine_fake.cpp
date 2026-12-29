@@ -14,7 +14,6 @@
 #include "engine_fake.h"
 #include "fake_hooks.h"
 
-#include "subtitle/host/asr_protocol.h"
 
 #include <algorithm>
 #include <chrono>
@@ -31,6 +30,13 @@
 #endif
 
 namespace asrhost {
+namespace {
+// Exit codes of the old recogniser program, which this engine makes fail on request. They are those of
+// subtitle/legacy/asr_protocol.h; the fault_* tests of tests/asr_host compare them.
+constexpr int kExitOutOfMemory = 137;
+constexpr int kExitCpuUnsupported = static_cast<int>(subtitle::ErrorCode::EngineCpuUnsupported);
+constexpr uint32_t kStatusIllegalInstruction = 0xC000001Du;
+}
 
 namespace {
 
@@ -180,11 +186,11 @@ std::atomic<int64_t> &fakeInjectionSegBase() noexcept
 [[noreturn]] void injectIllegalInstrExit() noexcept
 {
 #if defined(_WIN32)
-    RaiseException(subtitle::proto::kStatusIllegalInstruction, EXCEPTION_NONCONTINUABLE, 0, nullptr);
+    RaiseException(kStatusIllegalInstruction, EXCEPTION_NONCONTINUABLE, 0, nullptr);
     std::abort();   // RaiseException 不该返回
 #else
-    std::fprintf(stderr, "subrec-asr: fake illegalInstr exit %d\n", subtitle::proto::kExitCpuUnsupported);
-    std::_Exit(subtitle::proto::kExitCpuUnsupported);
+    std::fprintf(stderr, "subrec-asr: fake illegalInstr exit %d\n", kExitCpuUnsupported);
+    std::_Exit(kExitCpuUnsupported);
 #endif
 }
 
@@ -345,7 +351,7 @@ subtitle::Status FakeAsrEngine::recognize(const float *pcm16k, size_t n, Recogni
         std::fflush(stderr);
         // 不能用 std::exit：它的 _IO_cleanup 要锁全部 stdio 流，而 IO 线程正阻塞在 fgets(stdin)
         // 上持有 stdin 锁（glibc 死锁）。_Exit 立即终止，退出码同样为 137。
-        std::_Exit(subtitle::proto::kExitOutOfMemory);
+        std::_Exit(kExitOutOfMemory);
     }
     if (m_options.hangAtSeg >= 0 && localSeg == m_options.hangAtSeg) {
         std::fprintf(stderr, "subrec-asr: fake hangAtSeg=%lld\n", static_cast<long long>(localSeg));

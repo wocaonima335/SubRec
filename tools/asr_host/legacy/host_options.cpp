@@ -1,8 +1,8 @@
-// 命令行解析（工作包 C）。参数名见 subtitle/host/asr_protocol.h（kArgRole 等）。
+// 命令行解析（工作包 C）。参数名见 subtitle/legacy/asr_protocol.h（kArgRole 等）。
 
 #include "host_options.h"
 
-#include "subtitle/host/asr_protocol.h"
+#include "subtitle/legacy/asr_protocol.h"
 
 #include <cstdlib>
 #include <cstring>

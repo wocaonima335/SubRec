@@ -1,6 +1,6 @@
 #pragma once
 // M0 冻结：PCM spool（design-verified.md §11.3 A + design-live-v2.md §10.3 A、§7.1）。
-// 接口归属：M0；实现归工作包 A。CMake 目标 subtitle_audio（纯 C++17）。
+// 接口归属：M0；实现归工作包 A。CMake 目标 subtitle_legacy_core（纯 C++17）。
 //
 // 文件格式：16 kHz、单声道、s16le 的 WAV，追加写的平面文件（不是环形）。RIFF 长度在 finalize 时回填；
 // 录制中读者（subrec-asr 子进程，只读共享打开）以 committed16k 为准，不信任 RIFF 头里的长度。

@@ -1,4 +1,4 @@
-#include "subtitle/live/degrade_controller.h"
+#include "subtitle/legacy/degrade_controller.h"
 
 #include <iostream>
 #include <stdexcept>

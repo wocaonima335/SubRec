@@ -1,6 +1,6 @@
 #pragma once
 // subrec-asr 内部引擎接口（design-verified.md §11.3 C 的 IAsrEngine / IVad，按 design-live-v2.md §10.1 的
-// FinalSegment 字段扩展）。只在子进程内使用，不跨进程；跨进程契约只有 subtitle/host/asr_protocol.h。
+// FinalSegment 字段扩展）。只在子进程内使用，不跨进程；跨进程契约只有 subtitle/legacy/asr_protocol.h。
 //
 // 接口归属：M0 给出初版；之后归工作包 C（ZCode 终端）独占，C 可自行调整本文件而不需要 Codex 同意，
 // 前提是不改变 docs/subtitle/ipc-protocol.md 的外部行为。

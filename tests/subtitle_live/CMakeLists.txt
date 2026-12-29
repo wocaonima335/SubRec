@@ -39,6 +39,7 @@ foreach(case IN ITEMS revisions display_updates token_guard no_tokens_utf8 token
     set_tests_properties(subtitle_h_stream_${case} PROPERTIES TIMEOUT 30 LABELS "subtitle;live;H")
 endforeach()
 
+if(SUBREC_BUILD_LEGACY_SUBTITLE)   # 旧管线的降级、看门狗和丢帧证据
 # ---- Package W: injected timestamps and ManualClock, no sleeps or host process. ----
 add_executable(subtitle_w_degrade_tests w_degrade.cpp)
 add_executable(subtitle_w_watchdog_tests w_watchdog.cpp)
@@ -48,7 +49,7 @@ set(w_degrade_cases l0_l1_lag l0_l1_rtf l0_l1_cpu l1_l2_lag l1_l2_rtf sustain_re
 set(w_watchdog_cases heartbeat decode_rtf load_timeout backoff restart_window poison poison_idle
     gpu_cpu nonretry oom process_started set_backend reset_for_job)
 foreach(group IN ITEMS degrade watchdog)
-    target_link_libraries(subtitle_w_${group}_tests PRIVATE subtitle_live)
+    target_link_libraries(subtitle_w_${group}_tests PRIVATE subtitle_legacy_core)
     foreach(case IN LISTS w_${group}_cases)
         add_test(NAME subtitle_w_${group}_${case} COMMAND subtitle_w_${group}_tests ${case})
         set_tests_properties(subtitle_w_${group}_${case} PROPERTIES TIMEOUT 10 LABELS "subtitle;live;W")
@@ -57,7 +58,7 @@ endforeach()
 # T14 (A5/A6): streamLag in both tick entries; legacy/ holds the 89902bd controller for parity.
 add_executable(subtitle_w_stream_lag_tests w_stream_lag.cpp
     legacy/degrade_controller_89902bd.h legacy/degrade_controller_89902bd.cpp)
-target_link_libraries(subtitle_w_stream_lag_tests PRIVATE subtitle_live)
+target_link_libraries(subtitle_w_stream_lag_tests PRIVATE subtitle_legacy_core)
 foreach(case IN ITEMS absent_matches_legacy threshold_hold no_value_resets priority min_interval
         l0_only rec_precedes entries_equivalent)
     add_test(NAME subtitle_w_stream_lag_${case} COMMAND subtitle_w_stream_lag_tests ${case})
@@ -65,7 +66,7 @@ foreach(case IN ITEMS absent_matches_legacy threshold_hold no_value_resets prior
 endforeach()
 # T20 (W): streamLag hysteresis (120 s recovery, 30 s probation with 5 s hold, L1 lock at count >= 2).
 add_executable(subtitle_w_stream_hysteresis_tests w_stream_hysteresis.cpp)
-target_link_libraries(subtitle_w_stream_hysteresis_tests PRIVATE subtitle_live)
+target_link_libraries(subtitle_w_stream_hysteresis_tests PRIVATE subtitle_legacy_core)
 foreach(case IN ITEMS first_degrade recover_needs_120s probation_5s probation_expires
         second_degrade_locks_l1 other_reason_not_counted nullopt_no_timing
         force_level_keeps_count instances_isolated oscillation_10min runner_echo_keeps_probation)
@@ -75,13 +76,13 @@ endforeach()
 
 add_executable(subtitle_rec_health_tests w_rec_health.cpp)
 add_executable(subtitle_rec_replay_tests w_rec_replay.cpp)
-target_link_libraries(subtitle_rec_replay_tests PRIVATE subtitle_live)
+target_link_libraries(subtitle_rec_replay_tests PRIVATE subtitle_legacy_core)
 foreach(case IN ITEMS o8_full o8_burst cpu_gate unpaired_lagged unmatched phase_bounds pair_rate
         pc3_t24_b1 pc3_t24_multi lagged_only bidirectional_pair stale_not_forgiven multi_slot_no_pair)
     add_test(NAME subtitle_rec_replay_${case} COMMAND subtitle_rec_replay_tests ${case})
     set_tests_properties(subtitle_rec_replay_${case} PROPERTIES TIMEOUT 10 LABELS "ci;subtitle;live;rec")
 endforeach()
-target_link_libraries(subtitle_rec_health_tests PRIVATE subtitle_live)
+target_link_libraries(subtitle_rec_health_tests PRIVATE subtitle_legacy_core)
 foreach(case IN ITEMS o8 burst cpu_gate sustained old_event pairing boundaries)
     add_test(NAME subtitle_rec_health_${case} COMMAND subtitle_rec_health_tests ${case})
     set_tests_properties(subtitle_rec_health_${case} PROPERTIES TIMEOUT 10 LABELS "ci;subtitle;live;rec")
@@ -93,19 +94,20 @@ endforeach()
 if(TARGET queue_module)
     add_executable(media_clock_rec_phase_tests ../media_clock/rec_phase_tests.cpp ../../queue/video_tick_scheduler.cpp)
     target_include_directories(media_clock_rec_phase_tests PRIVATE ../.. "${FFMPEG_INCLUDE_DIR}")
-    target_link_libraries(media_clock_rec_phase_tests PRIVATE subtitle_live "${AVUTIL_LIB}")
+    target_link_libraries(media_clock_rec_phase_tests PRIVATE subtitle_legacy_core "${AVUTIL_LIB}")
     foreach(rate IN ITEMS 30 ntsc beat)
         add_test(NAME media_clock_rec_phase_${rate} COMMAND media_clock_rec_phase_tests ${rate})
         set_tests_properties(media_clock_rec_phase_${rate} PROPERTIES TIMEOUT 10 LABELS "ci;clock;rec")
     endforeach()
     add_executable(media_clock_rec_health_tests ../media_clock/rec_health_tests.cpp ../../queue/video_tick_scheduler.cpp)
     target_include_directories(media_clock_rec_health_tests PRIVATE ../.. "${FFMPEG_INCLUDE_DIR}")
-    target_link_libraries(media_clock_rec_health_tests PRIVATE subtitle_live "${AVUTIL_LIB}")
+    target_link_libraries(media_clock_rec_health_tests PRIVATE subtitle_legacy_core "${AVUTIL_LIB}")
     foreach(rate IN ITEMS 30 ntsc)
         add_test(NAME media_clock_rec_health_${rate} COMMAND media_clock_rec_health_tests ${rate})
         set_tests_properties(media_clock_rec_health_${rate} PROPERTIES TIMEOUT 10 LABELS "ci;clock;rec")
     endforeach()
 endif()
+endif()   # SUBREC_BUILD_LEGACY_SUBTITLE
 
 include("${CMAKE_CURRENT_LIST_DIR}/../../cmake/SubRecTests.cmake")
 subrec_configure_tests()

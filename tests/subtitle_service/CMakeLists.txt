@@ -1,4 +1,5 @@
 find_package(Qt6 REQUIRED COMPONENTS Test Network)
+if(SUBREC_BUILD_LEGACY_SUBTITLE)   # 旧管线：SubtitleJobRunner 和经它运行的服务
 add_executable(subtitle_d_service_tests service_tests.cpp)
 set_target_properties(subtitle_d_service_tests PROPERTIES AUTOMOC ON)
 target_link_libraries(subtitle_d_service_tests PRIVATE subtitle_service subtitle_models Qt6::Test Qt6::Network)
@@ -31,17 +32,24 @@ foreach(case IN LISTS cases)
     add_test(NAME subtitle_d_service_${case} COMMAND subtitle_d_service_tests ${case})
     set_tests_properties(subtitle_d_service_${case} PROPERTIES TIMEOUT 30 LABELS "subtitle;service;D")
 endforeach()
+endif()   # SUBREC_BUILD_LEGACY_SUBTITLE
 if(SUBREC_TAP_HAS_FFMPEG)
     add_executable(subtitle_session_tests session_tests.cpp)
     set_target_properties(subtitle_session_tests PROPERTIES AUTOMOC ON)
     target_link_libraries(subtitle_session_tests PRIVATE subtitle_service Qt6::Test)
     target_include_directories(subtitle_session_tests PRIVATE "${SUBREC_TAP_FFMPEG_INCLUDE}")
-    target_compile_definitions(subtitle_session_tests PRIVATE SUBREC_TAP_HAS_FFMPEG=1 ASR_EXE="$<TARGET_FILE:subrec-asr>")
-    add_dependencies(subtitle_session_tests subrec-asr)
-    foreach(case IN ITEMS session_final_to_srt_part_throttled session_finalize_writes_srt_atomically
+    target_compile_definitions(subtitle_session_tests PRIVATE SUBREC_TAP_HAS_FFMPEG=1)
+    set(legacy_switch_cases)
+    if(SUBREC_BUILD_LEGACY_SUBTITLE)
+        target_compile_definitions(subtitle_session_tests PRIVATE SUBREC_LEGACY_SUBTITLE=1 ASR_EXE="$<TARGET_FILE:subrec-asr>")
+        add_dependencies(subtitle_session_tests subrec-asr)
+        set(legacy_switch_cases service_pipeline_switch_obs_legacy service_pipeline_compatibility_defaults)
+    else()
+        set(legacy_switch_cases service_without_the_old_pipeline_uses_obs)
+    endif()
+    foreach(case IN ITEMS ${legacy_switch_cases} session_final_to_srt_part_throttled session_finalize_writes_srt_atomically
             session_boundary_blocks_cue_crossing session_backend_open_failure_sets_unavailable
-            session_dropped_ranges_logged service_pipeline_switch_obs_legacy
-            service_obs_engine_preflight service_pipeline_compatibility_defaults
+            session_dropped_ranges_logged service_obs_engine_preflight
             service_shutdown_while_finishing service_shutdown_drains_recording
             service_backend_failure_preserves_part service_cancel_preserves_part
             session_pts_gap_is_not_lag session_drop_boundary_and_finalize_context

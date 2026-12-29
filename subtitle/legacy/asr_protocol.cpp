@@ -7,7 +7,7 @@
 // HostProtocolError；其余载荷字段可选，缺省取 asr_protocol.h 结构体的默认值，未知字段一律忽略。
 // 整数必须是 JSON number 且为整值、|值| < 2^53（§1 通则，超出 → HostProtocolError）。
 
-#include "subtitle/host/asr_protocol.h"
+#include "subtitle/legacy/asr_protocol.h"
 
 #include <algorithm>
 #include <cmath>

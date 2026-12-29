@@ -1,5 +1,5 @@
 #pragma once
-// subrec-asr 命令行解析。参数名见 subtitle/host/asr_protocol.h（kArgRole 等），文档见 docs/subtitle/ipc-protocol.md §2。
+// subrec-asr 命令行解析。参数名见 subtitle/legacy/asr_protocol.h（kArgRole 等），文档见 docs/subtitle/ipc-protocol.md §2。
 // 归属：工作包 C（ZCode 终端）。
 
 #include "subtitle/subtitle_error.h"

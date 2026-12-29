@@ -1,7 +1,7 @@
 #include "../subtitle_tap/test_support.h"
-#include "subtitle/audio/ingest_worker.h"
+#include "subtitle/legacy/ingest_worker.h"
 #include "subtitle/audio/mono_resampler_16k.h"
-#include "subtitle/audio/pcm_spool.h"
+#include "subtitle/legacy/pcm_spool.h"
 #include "subtitle/tap/audio_tap.h"
 #include <algorithm>
 #include <atomic>

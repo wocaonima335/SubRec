@@ -6,7 +6,7 @@ if(SUBREC_SUBTITLE_STANDALONE AND NOT TARGET subrec-asr-fakehost)
 endif()
 add_executable(subtitle_d_host_tests host_tests.cpp)
 set_target_properties(subtitle_d_host_tests PROPERTIES AUTOMOC ON)
-target_link_libraries(subtitle_d_host_tests PRIVATE subtitle_host subtitle_live Qt6::Test)
+target_link_libraries(subtitle_d_host_tests PRIVATE subtitle_host subtitle_legacy_core Qt6::Test)
 target_compile_definitions(subtitle_d_host_tests PRIVATE
     ASR_EXE="$<TARGET_FILE:subrec-asr>" FAKEHOST_EXE="$<TARGET_FILE:subrec-asr-fakehost>")
 add_dependencies(subtitle_d_host_tests subrec-asr subrec-asr-fakehost)

@@ -23,6 +23,9 @@
 #include <mutex>
 
 using namespace subtitle;
+#ifndef ASR_EXE
+#define ASR_EXE "no-such-program" // built without the old pipeline
+#endif
 
 namespace {
 void feed(AudioTap &tap, int firstMs, int durationMs = 500)
@@ -724,7 +727,7 @@ private slots:
 
     void service_obs_engine_preflight()
     {
-        qputenv("SUBREC_TEST_ASR_EXE", ASR_EXE);
+        qputenv("SUBREC_TEST_ASR_EXE", ASR_EXE); // present, and still never used
         qputenv("SUBREC_TEST_ASR_FAKE", "rtf=0.01");
         settings.setValue("asr/pipeline", "obs");
         settings.sync();
@@ -765,6 +768,7 @@ private slots:
         QCOMPARE(service.state(), "unavailable");
     }
 
+#if SUBREC_LEGACY_SUBTITLE
     void service_pipeline_compatibility_defaults()
     {
         HostLaunchSpy spy;
@@ -795,6 +799,7 @@ private slots:
         QCOMPARE(service.state(), "unavailable");
         QVERIFY(!service.beginRecording(dir.filePath("no-fallback.mp4").toStdString()));
     }
+#endif
 
     void service_shutdown_while_finishing() { checkRecovery(Exit::Timeout); }
     void service_backend_failure_preserves_part() { checkRecovery(Exit::Failure); }
@@ -1055,6 +1060,7 @@ private slots:
         QVERIFY(approximatelyOneHz >= 1);
     }
 
+#if SUBREC_LEGACY_SUBTITLE
     void service_pipeline_switch_obs_legacy()
     {
         qputenv("SUBREC_TEST_ASR_EXE", ASR_EXE);
@@ -1102,6 +1108,23 @@ private slots:
         QTRY_COMPARE(service.state(), "idle");
         QVERIFY(!QFileInfo::exists(dir.filePath("stream.srt")));
     }
+#else
+    void service_without_the_old_pipeline_uses_obs()
+    {
+        settings.setValue("asr/pipeline", "legacy");
+        settings.sync();
+        Factory factory;
+        SubtitleService service;
+        service.setBackendFactory(&factory);
+        auto tap = service.beginRecording(dir.filePath("obs.mp4").toStdString());
+        QVERIFY(tap);
+        feed(*tap, 0);
+        QTRY_VERIFY(serviceDiagnostics(&service).fed16k > 0);
+        service.endRecording(true);
+        QTRY_COMPARE(service.state(), "done");
+        QVERIFY(!QFileInfo::exists(dir.filePath("obs.subtitle.wav")));
+    }
+#endif
 };
 
 QTEST_GUILESS_MAIN(SessionTests)

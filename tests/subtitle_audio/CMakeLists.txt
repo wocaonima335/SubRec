@@ -1,5 +1,5 @@
 add_executable(subtitle_audio_tests audio_tests.cpp)
-target_link_libraries(subtitle_audio_tests PRIVATE subtitle_audio)
+target_link_libraries(subtitle_audio_tests PRIVATE subtitle_audio subtitle_legacy_core)
 target_compile_definitions(subtitle_audio_tests PRIVATE SUBREC_TAP_HAS_FFMPEG=$<BOOL:${SUBREC_TAP_HAS_FFMPEG}>)
 set(audio_cases fir_impulse fir_chunks_filter spool_roundtrip publish_monotonic worker_lifecycle idle_splice)
 if(SUBREC_TAP_HAS_FFMPEG)

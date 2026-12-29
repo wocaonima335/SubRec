@@ -1,5 +1,5 @@
-#include "subtitle/live/degrade_controller.h"
-#include "subtitle/live/recording_health.h"
+#include "subtitle/legacy/degrade_controller.h"
+#include "subtitle/legacy/recording_health.h"
 
 #include <algorithm>
 #include <cstring>

@@ -5,6 +5,7 @@
 #      ci 标签 + 目标进 SUBREC_TEST_TARGETS（顶层 WIN32 块汇成 subrec_tests 依赖）。
 # 纯 C++17 测试框架（无外部依赖）；崩溃/挂起类用例逐个设 TIMEOUT，ctest 不会卡死。
 
+if(SUBREC_BUILD_LEGACY_SUBTITLE)   # 旧管线的独立识别程序
 add_executable(asr_host_tests
     test_framework.h
     test_main.cpp
@@ -13,7 +14,7 @@ add_executable(asr_host_tests
     wav_builder.h
     host_driver.h
     test_paths.h
-    "${SUBREC_ASR_REPO_ROOT}/tools/asr_host/fake_host/fake_host_script.cpp"
+    "${SUBREC_ASR_REPO_ROOT}/tools/asr_host/legacy/fake_host/fake_host_script.cpp"
     test_protocol.cpp
     test_protocol_stream.cpp
     legacy/asr_protocol_89902bd.h
@@ -29,7 +30,7 @@ add_executable(asr_host_tests
 )
 target_include_directories(asr_host_tests PRIVATE
     "${SUBREC_ASR_REPO_ROOT}"
-    "${SUBREC_ASR_REPO_ROOT}/tools/asr_host"
+    "${SUBREC_ASR_REPO_ROOT}/tools/asr_host/legacy"
     "${SUBREC_ASR_REPO_ROOT}/tools/asr_host/src")
 target_link_libraries(asr_host_tests PRIVATE subrec_asr_core)
 add_executable(asr_stream_test_child stream_test_child.cpp)
@@ -39,7 +40,7 @@ add_dependencies(asr_host_tests asr_stream_test_child)
 # T16 基线运行时快照（625eb7e）；仅用于无 stream 的进程级差分验证。
 add_executable(asr_host_baseline
     legacy/host_runtime_625eb7e.cpp
-    "${SUBREC_ASR_REPO_ROOT}/tools/asr_host/src/main.cpp")
+    "${SUBREC_ASR_REPO_ROOT}/tools/asr_host/legacy/main.cpp")
 target_link_libraries(asr_host_baseline PRIVATE subrec_asr_core)
 if(WIN32 AND NOT MSVC AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_link_options(asr_host_baseline PRIVATE -municode)
@@ -258,6 +259,8 @@ set_tests_properties(host_stream_fake_rtf_sweep PROPERTIES TIMEOUT 150)
 set_tests_properties(host_stream_diag_jump host_stream_diag_lockstep PROPERTIES TIMEOUT 150)
 set_tests_properties(host_stream_diag_summary_periodic host_stream_diag_summary_killed host_stream_diag_cap PROPERTIES TIMEOUT 150)
 
+endif()   # SUBREC_BUILD_LEGACY_SUBTITLE
+
 # 引擎里不带模型的几块（tools/asr_host/capi），直接编译源文件，不经过 DLL。
 add_executable(asr_rolling_tests test_main.cpp test_rolling.cpp
     "${SUBREC_ASR_REPO_ROOT}/tools/asr_host/capi/clause_rules.cpp"
@@ -282,7 +285,7 @@ if(WIN32)
     set_target_properties(asr_capi_tests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "$<TARGET_FILE_DIR:subrec_asr_engine_fake>")
 endif()
 target_link_libraries(asr_capi_tests PRIVATE subrec_asr_engine_fake Threads::Threads)
-if(TARGET subrec_asr_engine)
+if(TARGET subrec_asr_engine AND TARGET asr_host_tests)
     add_dependencies(asr_host_tests asr_capi_tests asr_rolling_tests)
 endif()
 foreach(case IN ITEMS capi_buffer_too_small_keeps_result_queued capi_exception_becomes_status

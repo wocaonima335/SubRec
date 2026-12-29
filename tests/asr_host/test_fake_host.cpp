@@ -5,7 +5,7 @@
 #include "test_paths.h"
 
 #include "fake_host/fake_host_script.h"
-#include "subtitle/host/asr_protocol.h"
+#include "subtitle/legacy/asr_protocol.h"
 
 #include <cstdint>
 #include <cstdio>

@@ -1,6 +1,6 @@
 #pragma once
 // M0 冻结：SubtitleJobRunner（design-live-v2.md §10.3 D、§9.1、§9.3；上版 design-verified.md §11.3 D）。
-// 接口归属：M0；实现归工作包 D。CMake 目标 subtitle_service（Qt Core）。
+// 接口归属：M0；实现归工作包 D。CMake 目标 subtitle_legacy（Qt Core）。
 //
 // - 活在 "subtitle" QThread；SubtitleService 通过 Queued 调用槽，Runner 通过 Queued 信号回报。
 // - 内部组合：AsrHostClient（经 AsrHostClientFactory）+ HostWatchdog + DegradeController + SubtitleMerger
@@ -9,7 +9,7 @@
 // - 多 Job FIFO：新录制开始时上一 Job 若仍在追赶则暂停并记 resume16k（§6.4 最后一条）。
 // - 不阻塞 GUI 线程；shutdown 中的等待发生在本线程。
 
-#include "subtitle/host/subtitle_metatypes.h"
+#include "subtitle/service/subtitle_metatypes.h"
 #include "subtitle/subtitle_types.h"
 
 #include <QObject>

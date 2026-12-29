@@ -124,7 +124,9 @@ if(SUBREC_BUILD_SUBTITLE)
     add_subdirectory(tools/asr_host)
     if(SUBREC_BUILD_LIFECYCLE_TESTS)
         enable_testing()
-        add_subdirectory(tests/subtitle_pipeline)
+        if(SUBREC_BUILD_LEGACY_SUBTITLE)   # 两条管线对照的端到端测试
+            add_subdirectory(tests/subtitle_pipeline)
+        endif()
         # COD-10 plan B: keep subtitle-OFF build registration unchanged.
         add_subdirectory(tests/autotest_ui)
     endif()

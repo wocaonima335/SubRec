@@ -1,6 +1,6 @@
 #pragma once
 // M0 冻结：降级状态机 DegradeController（design-live-v2.md §6.2、§6.3、§10.3 W、D20）。
-// 接口归属：M0；实现归工作包 W。CMake 目标 subtitle_live（纯 C++17，无时钟依赖：时间取 LoadSample::nowMs）。
+// 接口归属：M0；实现归工作包 W。CMake 目标 subtitle_legacy_core（纯 C++17，无时钟依赖：时间取 LoadSample::nowMs）。
 //
 // 迁移规则（§6.3，阈值均为初值，PC3 校准后只改 DegradeThresholds 默认值）
 //   L0→L1：lag > 6 s 持续 10 s，或 rtf > 0.5 持续 10 s，或 sysCpu > 90 % 持续 10 s

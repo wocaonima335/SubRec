@@ -1,5 +1,5 @@
-#include "subtitle/live/host_watchdog.h"
-#include "subtitle/host/asr_protocol.h"
+#include "subtitle/legacy/host_watchdog.h"
+#include "subtitle/legacy/asr_protocol.h"
 
 #include <algorithm>
 

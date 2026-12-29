@@ -14,7 +14,7 @@ target_compile_features(subtitle_pipeline_tests PRIVATE cxx_std_17)
 target_include_directories(subtitle_pipeline_tests BEFORE PRIVATE fakes ../.. "${FFMPEG_ROOT}/include")
 target_compile_definitions(subtitle_pipeline_tests PRIVATE SUBREC_HAS_SUBTITLE=1
     ASR_EXE="$<TARGET_FILE:subrec-asr>" FAKEHOST_EXE="$<TARGET_FILE:subrec-asr-fakehost>")
-target_link_libraries(subtitle_pipeline_tests PRIVATE subtitle_audio subtitle_host subtitle_live subtitle_service Qt6::Test Threads::Threads)
+target_link_libraries(subtitle_pipeline_tests PRIVATE subtitle_audio subtitle_host subtitle_legacy_core subtitle_live subtitle_service Qt6::Test Threads::Threads)
 foreach(component IN ITEMS avcodec avutil)
     find_library(pipeline_${component} NAMES ${component} PATHS "${FFMPEG_ROOT}/lib" NO_DEFAULT_PATH REQUIRED)
     target_link_libraries(subtitle_pipeline_tests PRIVATE "${pipeline_${component}}")
@@ -51,7 +51,7 @@ add_dependencies(subtitle_scheduler_hook_tests subrec-asr)
 target_link_libraries(subtitle_scheduler_hook_tests PRIVATE
     recorder_module capture_module queue_module muxer_module demuxer_module decoder_module
     resampler_module filter_module thread_module event_module encoder_module
-    subtitle_tap subtitle_audio subtitle_host subtitle_live Qt6::Test Qt6::Gui Qt6::Widgets ${FFMPEG_LIBRARIES})
+    subtitle_tap subtitle_audio subtitle_host subtitle_legacy_core subtitle_live Qt6::Test Qt6::Gui Qt6::Widgets ${FFMPEG_LIBRARIES})
 add_test(NAME subtitle_pipeline_scheduler_hooks COMMAND subtitle_scheduler_hook_tests lifecycle)
 add_test(NAME subtitle_pipeline_scheduler_pause_splices COMMAND subtitle_scheduler_hook_tests scheduler_pause_splices)
 set_tests_properties(subtitle_pipeline_scheduler_hooks subtitle_pipeline_scheduler_pause_splices

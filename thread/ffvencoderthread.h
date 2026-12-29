@@ -4,7 +4,7 @@
 #include "ffthread.h"
 #include "queue/video_tick_scheduler.h"
 #if defined(SUBREC_HAS_SUBTITLE)
-#include "subtitle/live/recording_health.h"
+#include "subtitle/legacy/recording_health.h"
 #endif
 
 extern "C"

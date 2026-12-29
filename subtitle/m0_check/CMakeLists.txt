@@ -8,17 +8,17 @@ file(GLOB_RECURSE subrec_subtitle_all_headers CONFIGURE_DEPENDS
 
 # 需要 Qt 的头文件
 set(subrec_subtitle_qt_headers
-    subtitle/host/asr_host_client.h
-    subtitle/host/asr_host_client_factory.h
-    subtitle/host/subtitle_metatypes.h
+    subtitle/legacy/asr_host_client.h
+    subtitle/legacy/asr_host_client_factory.h
+    subtitle/service/subtitle_metatypes.h
     subtitle/service/subtitle_service.h
     subtitle/service/subtitle_session.h
     subtitle/service/subtitle_pipeline.h
     subtitle/service/pipeline_support.h
     subtitle/service/obs_pipeline.h
-    subtitle/service/legacy_pipeline.h
-    subtitle/service/subtitle_job_runner.h
-    subtitle/service/refine_scheduler.h
+    subtitle/legacy/legacy_pipeline.h
+    subtitle/legacy/subtitle_job_runner.h
+    subtitle/legacy/refine_scheduler.h
     subtitle/service/word_packs.h
     subtitle/models/model_manager.h)
 
@@ -47,4 +47,7 @@ endif()
 
 add_executable(subtitle_m0_link_check link_check.cpp)
 target_link_libraries(subtitle_m0_link_check PRIVATE subtitle_pure)
+if(SUBREC_BUILD_LEGACY_SUBTITLE)
+    target_compile_definitions(subtitle_m0_link_check PRIVATE SUBREC_LEGACY_SUBTITLE=1)
+endif()
 add_test(NAME subtitle_m0_link_check COMMAND subtitle_m0_link_check)

@@ -1,11 +1,11 @@
-#include "subtitle/service/legacy_pipeline.h"
+#include "subtitle/legacy/legacy_pipeline.h"
 
-#include "subtitle/audio/ingest_worker.h"
-#include "subtitle/audio/pcm_spool.h"
-#include "subtitle/host/asr_host_client_factory.h"
-#include "subtitle/live/recording_health.h"
+#include "subtitle/legacy/ingest_worker.h"
+#include "subtitle/legacy/pcm_spool.h"
+#include "subtitle/legacy/asr_host_client_factory.h"
+#include "subtitle/legacy/recording_health.h"
 #include "subtitle/service/pipeline_support.h"
-#include "subtitle/service/subtitle_job_runner.h"
+#include "subtitle/legacy/subtitle_job_runner.h"
 #include "subtitle/tap/audio_tap.h"
 
 #include <QCoreApplication>

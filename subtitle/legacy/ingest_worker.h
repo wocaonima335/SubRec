@@ -1,6 +1,6 @@
 #pragma once
 // M0 冻结：IngestWorker（design-live-v2.md §10.3 A、§3.3、§8.2、§9.3）。
-// 接口归属：M0；实现归工作包 A。CMake 目标 subtitle_audio（纯 C++17，std::thread，无 Qt）。
+// 接口归属：M0；实现归工作包 A。CMake 目标 subtitle_legacy_core（纯 C++17，std::thread，无 Qt）。
 //
 // 职责（自有 std::thread）：
 //   AudioTap::pop → 按 pts48k 补洞（补零，计 gaps/gapSamples）→ MonoResampler16k → PcmSpool::append

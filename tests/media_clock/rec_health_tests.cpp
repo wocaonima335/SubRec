@@ -1,6 +1,6 @@
 #include "queue/video_tick_scheduler.h"
-#include "subtitle/live/recording_health.h"
-#include "subtitle/live/degrade_controller.h"
+#include "subtitle/legacy/recording_health.h"
+#include "subtitle/legacy/degrade_controller.h"
 
 #include <iostream>
 #include <stdexcept>

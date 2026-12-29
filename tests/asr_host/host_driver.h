@@ -4,7 +4,7 @@
 #include "child_process.h"
 #include "test_framework.h"
 
-#include "subtitle/host/asr_protocol.h"
+#include "subtitle/legacy/asr_protocol.h"
 #include "subtitle/subtitle_types.h"
 
 #include <algorithm>

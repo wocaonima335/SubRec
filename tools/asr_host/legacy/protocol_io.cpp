@@ -4,7 +4,7 @@
 
 #include "host_runtime.h"
 
-#include "subtitle/host/asr_protocol.h"
+#include "subtitle/legacy/asr_protocol.h"
 #include "subtitle/subtitle_error.h"
 
 #include <cstdio>

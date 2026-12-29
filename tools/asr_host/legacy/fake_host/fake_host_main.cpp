@@ -7,7 +7,7 @@
 
 #include "fake_host_script.h"
 
-#include "subtitle/host/asr_protocol.h"
+#include "subtitle/legacy/asr_protocol.h"
 #include "subtitle/subtitle_error.h"
 
 #include <atomic>

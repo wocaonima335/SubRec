@@ -5,7 +5,7 @@
 #include "capture/capture_error_state.h"
 #if defined(SUBREC_HAS_SUBTITLE)
 #include "subtitle/subtitle_types.h"
-#include "subtitle/live/recording_health.h"
+#include "subtitle/legacy/recording_health.h"
 #endif
 
 #include <QObject>

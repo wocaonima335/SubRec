@@ -1,7 +1,7 @@
 // T20 (W): streamLag degradation hysteresis (120 s recovery, 30 s probation with 5 s hold,
 // L1 lock after 2nd degrade), covering both tick(LoadSample) and tick(LoadSample, decision).
-#include "subtitle/live/degrade_controller.h"
-#include "subtitle/live/recording_health.h"
+#include "subtitle/legacy/degrade_controller.h"
+#include "subtitle/legacy/recording_health.h"
 
 #include <iostream>
 #include <memory>

@@ -13,7 +13,7 @@
 #   subrec-asr-fakehost      进程外假宿主（脚本回放协议，供主进程测试）
 #
 # 与主进程共享的只有三个纯 C++17 头 subtitle/subtitle_types.h、subtitle/subtitle_error.h、
-# subtitle/host/asr_protocol.h，以及 subtitle/host/asr_protocol.cpp（直接编译进来，不经 subtitle/ 的 CMake）。
+# subtitle/legacy/asr_protocol.h，以及 subtitle/legacy/asr_protocol.cpp（直接编译进来，不经 subtitle/ 的 CMake）。
 # host_stubs.cpp 已按工作包规则删除并拆分为各同名 .cpp。
 
 cmake_minimum_required(VERSION 3.16)
@@ -35,34 +35,43 @@ set(SUBREC_ASR_VERSION "0.0.0-m0" CACHE STRING "subrec-asr version string report
 find_package(Threads REQUIRED)
 option(SUBREC_ASR_WITH_SHERPA "Build the SenseVoice and Silero engines using the sherpa-onnx C API" OFF)
 
+option(SUBREC_BUILD_LEGACY_SUBTITLE "Build the old subtitle pipeline (asr/pipeline=legacy) and its recogniser program" ON)
+
+# ---- 旧管线的独立识别程序（legacy/）----
+if(SUBREC_BUILD_LEGACY_SUBTITLE)
 add_library(subrec_asr_core STATIC
     src/asr_engine.h
     src/asr_engine.cpp
     src/stream_engine.cpp
     src/engine_fake_stream.h
     src/engine_fake_stream.cpp
-    src/stream_channel.h
-    src/stream_channel.cpp
+    legacy/stream_channel.h
+    legacy/stream_channel.cpp
     src/engine_fake.h
     src/engine_fake.cpp
     src/fake_hooks.h
-    src/host_options.h
-    src/host_options.cpp
-    src/host_runtime.h
-    src/host_runtime.cpp
-    src/protocol_io.cpp
-    src/segment_state_machine.cpp
-    src/spool_tail_reader.cpp
-    src/parent_watch.cpp
-    "${SUBREC_ASR_REPO_ROOT}/subtitle/host/asr_protocol.h"
-    "${SUBREC_ASR_REPO_ROOT}/subtitle/host/asr_protocol.cpp"
+    legacy/host_options.h
+    legacy/host_options.cpp
+    legacy/host_runtime.h
+    legacy/host_runtime.cpp
+    legacy/protocol_io.cpp
+    legacy/segment_state_machine.cpp
+    legacy/spool_tail_reader.cpp
+    legacy/parent_watch.cpp
+    "${SUBREC_ASR_REPO_ROOT}/subtitle/legacy/asr_protocol.h"
+    "${SUBREC_ASR_REPO_ROOT}/subtitle/legacy/asr_protocol.cpp"
 )
 # include 根 = 仓库根，只为了 "subtitle/..." 这三个共享头；宿主代码不得 include subtitle/ 下其他文件。
 target_include_directories(subrec_asr_core PUBLIC
     "${SUBREC_ASR_REPO_ROOT}"
-    "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${CMAKE_CURRENT_SOURCE_DIR}/legacy")
 target_compile_definitions(subrec_asr_core PUBLIC SUBREC_ASR_VERSION="${SUBREC_ASR_VERSION}")
 target_link_libraries(subrec_asr_core PUBLIC Threads::Threads)
+if(WIN32)
+    target_link_libraries(subrec_asr_core PUBLIC psapi)   # GetProcessMemoryInfo
+endif()
+endif()
 if(SUBREC_ASR_WITH_SHERPA)
     set(SHERPA_ONNX_ROOT "$ENV{SHERPA_ONNX_ROOT}" CACHE PATH "Local sherpa-onnx C API distribution")
     find_path(SHERPA_ONNX_INCLUDE_DIR NAMES sherpa-onnx/c-api/c-api.h
@@ -72,37 +81,36 @@ if(SUBREC_ASR_WITH_SHERPA)
     if(NOT SHERPA_ONNX_INCLUDE_DIR OR NOT SHERPA_ONNX_C_API_LIBRARY)
         message(FATAL_ERROR "SUBREC_ASR_WITH_SHERPA=ON requires the local sherpa-onnx C API header and library. Set SHERPA_ONNX_ROOT to a distribution containing include/sherpa-onnx/c-api/c-api.h and lib/sherpa-onnx-c-api.")
     endif()
-    target_sources(subrec_asr_core PRIVATE src/engine_sherpa.h src/engine_sherpa.cpp
-        src/engine_sherpa_stream.h src/engine_sherpa_stream.cpp)
-    target_compile_definitions(subrec_asr_core PUBLIC SUBREC_ASR_HAS_SHERPA=1)
-    target_include_directories(subrec_asr_core PUBLIC "${SHERPA_ONNX_INCLUDE_DIR}")
-    target_link_libraries(subrec_asr_core PUBLIC "${SHERPA_ONNX_C_API_LIBRARY}")
+    if(TARGET subrec_asr_core)
+        target_sources(subrec_asr_core PRIVATE src/engine_sherpa.h src/engine_sherpa.cpp
+            src/engine_sherpa_stream.h src/engine_sherpa_stream.cpp)
+        target_compile_definitions(subrec_asr_core PUBLIC SUBREC_ASR_HAS_SHERPA=1)
+        target_include_directories(subrec_asr_core PUBLIC "${SHERPA_ONNX_INCLUDE_DIR}")
+        target_link_libraries(subrec_asr_core PUBLIC "${SHERPA_ONNX_C_API_LIBRARY}")
+    endif()
     get_filename_component(SHERPA_ONNX_LIBRARY_DIR "${SHERPA_ONNX_C_API_LIBRARY}" DIRECTORY)
     # Build-tree executables (including tests) can find the local shared libraries.
     list(APPEND CMAKE_BUILD_RPATH "${SHERPA_ONNX_LIBRARY_DIR}")
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         find_library(SHERPA_ONNX_RUNTIME_LIBRARY NAMES onnxruntime
             HINTS "${SHERPA_ONNX_ROOT}" PATH_SUFFIXES lib)
-        if(SHERPA_ONNX_RUNTIME_LIBRARY)
+        if(SHERPA_ONNX_RUNTIME_LIBRARY AND TARGET subrec_asr_core)
             target_link_libraries(subrec_asr_core PUBLIC "${SHERPA_ONNX_RUNTIME_LIBRARY}")
             get_filename_component(SHERPA_ONNX_RUNTIME_DIR "${SHERPA_ONNX_RUNTIME_LIBRARY}" DIRECTORY)
             list(APPEND CMAKE_BUILD_RPATH "${SHERPA_ONNX_RUNTIME_DIR}")
         endif()
     endif()
 endif()
-if(WIN32)
-    target_link_libraries(subrec_asr_core PUBLIC psapi)   # GetProcessMemoryInfo
-endif()
-
-add_executable(subrec-asr src/main.cpp)
+if(SUBREC_BUILD_LEGACY_SUBTITLE)
+add_executable(subrec-asr legacy/main.cpp)
 target_link_libraries(subrec-asr PRIVATE subrec_asr_core)
 
 add_executable(subrec-asr-fakehost
-    fake_host/fake_host_script.h
-    fake_host/fake_host_script.cpp
-    fake_host/fake_host_main.cpp
-    "${SUBREC_ASR_REPO_ROOT}/subtitle/host/asr_protocol.h"
-    "${SUBREC_ASR_REPO_ROOT}/subtitle/host/asr_protocol.cpp")
+    legacy/fake_host/fake_host_script.h
+    legacy/fake_host/fake_host_script.cpp
+    legacy/fake_host/fake_host_main.cpp
+    "${SUBREC_ASR_REPO_ROOT}/subtitle/legacy/asr_protocol.h"
+    "${SUBREC_ASR_REPO_ROOT}/subtitle/legacy/asr_protocol.cpp")
 target_include_directories(subrec-asr-fakehost PRIVATE "${SUBREC_ASR_REPO_ROOT}")
 
 # wmain 入口：MinGW 需要 -municode 设置入口点（MSVC 自动选择 wmainCRTStartup）。
@@ -110,6 +118,9 @@ if(WIN32 AND NOT MSVC AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_link_options(subrec-asr PRIVATE -municode)
     target_link_options(subrec-asr-fakehost PRIVATE -municode)
 endif()
+endif()
+
+# ---- 进程内引擎 DLL（capi/）----
 
 function(subrec_add_asr_engine target)
     add_library(${target} SHARED

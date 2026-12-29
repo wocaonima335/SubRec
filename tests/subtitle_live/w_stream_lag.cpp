@@ -3,8 +3,8 @@
 //   (legacy/degrade_controller_89902bd), through tick(LoadSample) and tick(LoadSample, decision).
 // - streamLagSec present: threshold/hold boundaries, no-value reset, reason priority, minimum
 //   interval, L0-only scope, rec precedence; both entries behave identically.
-#include "subtitle/live/degrade_controller.h"
-#include "subtitle/live/recording_health.h"
+#include "subtitle/legacy/degrade_controller.h"
+#include "subtitle/legacy/recording_health.h"
 #include "legacy/degrade_controller_89902bd.h"
 
 #include <iostream>

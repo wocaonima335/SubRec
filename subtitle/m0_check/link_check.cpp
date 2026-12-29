@@ -1,9 +1,7 @@
 // M0 链接检查：调用全部纯 C++17 目标中声明的函数，确认每个非 inline 声明都有（桩）定义。
 // 不检查行为——桩的返回值没有意义。返回 0 即通过。
 
-#include "subtitle/audio/ingest_worker.h"
 #include "subtitle/audio/mono_resampler_16k.h"
-#include "subtitle/audio/pcm_spool.h"
 #include "subtitle/core/cue_builder.h"
 #include "subtitle/core/event_tags.h"
 #include "subtitle/core/glossary.h"
@@ -11,10 +9,6 @@
 #include "subtitle/core/itn_extra.h"
 #include "subtitle/core/subtitle_writers.h"
 #include "subtitle/core/text_normalizer.h"
-#include "subtitle/host/asr_protocol.h"
-#include "subtitle/host/job_limits.h"
-#include "subtitle/live/degrade_controller.h"
-#include "subtitle/live/host_watchdog.h"
 #include "subtitle/live/local_agreement.h"
 #include "subtitle/live/sentence_fixer.h"
 #include "subtitle/live/subtitle_merger.h"
@@ -23,6 +17,14 @@
 #include "subtitle/subtitle_types.h"
 #include "subtitle/tap/audio_tap.h"
 #include "subtitle/tap/recording_hook.h"
+#if SUBREC_LEGACY_SUBTITLE
+#include "subtitle/legacy/ingest_worker.h"
+#include "subtitle/legacy/pcm_spool.h"
+#include "subtitle/legacy/asr_protocol.h"
+#include "subtitle/legacy/job_limits.h"
+#include "subtitle/legacy/degrade_controller.h"
+#include "subtitle/legacy/host_watchdog.h"
+#endif
 
 #include <cstdio>
 #include <memory>
@@ -44,7 +46,9 @@ int main()
     expect(errorCategory(ErrorCode::RefineHostFailed) == 7, "errorCategory");
     static_assert(tapToAsrSamples(48000) == 16000, "tapToAsrSamples");
     static_assert(asrSamplesToMs(16000) == 1000, "asrSamplesToMs");
+#if SUBREC_LEGACY_SUBTITLE
     static_assert(JobLimits::liveCpuRate(8) == 1875, "liveCpuRate");
+#endif
 
     // ---- A ----
     auto tap = std::make_shared<AudioTap>();
@@ -64,6 +68,7 @@ int main()
     rs.flush(out);
     rs.reset();
 
+#if SUBREC_LEGACY_SUBTITLE
     auto spool = std::make_shared<PcmSpool>();
     (void)spool->create("x.wav");
     const float silence[160]{};
@@ -76,7 +81,9 @@ int main()
     (void)spool->writtenSamples();
     (void)spool->path();
 
+#endif
     ManualClock clock;
+#if SUBREC_LEGACY_SUBTITLE
     {
         IngestWorker ingest(tap, spool, clock);
         (void)ingest.start();
@@ -85,6 +92,7 @@ int main()
         (void)ingest.stats();
         (void)ingest.lastError();
     }
+#endif
 
     // ---- B / K ----
     (void)normalizeText("a", NormalizeOptions{});
@@ -166,6 +174,7 @@ int main()
     merger.onStream(StreamUpdate{});            // T14（A8）
     (void)merger.streamRevisions();
 
+#if SUBREC_LEGACY_SUBTITLE
     // ---- W ----
     DegradeController dc(DegradeThresholds{});
     (void)dc.tick(LoadSample{});
@@ -195,6 +204,7 @@ int main()
     expect(proto::acceptedByRole(proto::Message{proto::Refine{}}, proto::kRoleRefine), "acceptedByRole refine2");
     expect(proto::parseBackend(proto::backendName(Backend::Vulkan)) == Backend::Vulkan, "backend roundtrip");
     expect(std::string(proto::typeName(proto::Message{proto::StreamMsg{}})) == "stream", "proto::typeName stream");   // T14（A3）
+#endif
 
     std::printf(failures ? "subtitle_m0_link_check: %d failure(s)\n" : "subtitle_m0_link_check: OK\n", failures);
     return failures ? 1 : 0;

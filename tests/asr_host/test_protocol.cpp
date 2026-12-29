@@ -3,7 +3,7 @@
 
 #include "test_framework.h"
 
-#include "subtitle/host/asr_protocol.h"
+#include "subtitle/legacy/asr_protocol.h"
 
 #include <cmath>
 #include <filesystem>

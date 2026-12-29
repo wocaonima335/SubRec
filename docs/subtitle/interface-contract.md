@@ -1005,6 +1005,30 @@ signals:
   对象，互不引用；第一次被选中时才创建，所以默认设置下旧管线的对象不再存在。
 - 选择管线只有一处：`subtitle_service.cpp` 的 `ServiceState::pipeline()`，按 `asr/pipeline`；录制开始后不再更换。
 
+### 18.4 旧管线集中存放
+
+旧管线专用的代码只搬位置，内容不变；本文其余章节、`work-packages.md` 和 `docs/obs-handoff/` 里的旧路径按下表对照。
+
+| 原位置 | 现在 | CMake 目标 |
+|---|---|---|
+| `subtitle/audio/` 的 `pcm_spool`、`ingest_worker` | `subtitle/legacy/` | `subtitle_legacy_core` |
+| `subtitle/live/` 的 `degrade_controller`、`host_watchdog` | `subtitle/legacy/` | `subtitle_legacy_core` |
+| `subtitle/live/recording_health` | `subtitle/legacy/` | `subtitle_recording_health` |
+| `subtitle/host/` 的 `asr_host_client*`、`job_limits.h` | `subtitle/legacy/` | `subtitle_host` |
+| `subtitle/host/asr_protocol` | `subtitle/legacy/` | `subtitle_protocol` |
+| `subtitle/service/` 的 `subtitle_job_runner`、`refine_scheduler`、`legacy_pipeline` | `subtitle/legacy/` | `subtitle_legacy` |
+| `tools/asr_host/src/` 的 `main`、`host_*`、`parent_watch`、`protocol_io`、`segment_state_machine`、`spool_tail_reader`、`stream_channel` | `tools/asr_host/legacy/` | `subrec_asr_core`、`subrec-asr` |
+| `tools/asr_host/fake_host/` | `tools/asr_host/legacy/fake_host/` | `subrec-asr-fakehost` |
+| `subtitle/host/subtitle_metatypes.h`（两条管线共用） | `subtitle/service/` | `subtitle_pipeline` |
+
+- 编译开关 `SUBREC_BUILD_LEGACY_SUBTITLE`，默认 `ON`。`OFF` 时上表的目标和它们的测试都不编译，设置里写 `asr/pipeline=legacy`
+  会记一条警告并使用进程内管线。
+- 例外：`subtitle_recording_health` 总是编译。录制线程（`thread/ffvencoderthread`）仍在收集丢帧证据，只有旧管线使用。
+- 两条管线共用、留在原处：`subtitle/core/`、`subtitle/tap/`、`mono_resampler_16k`、`local_agreement`、`sentence_fixer`、
+  `subtitle_merger`，以及 `tools/asr_host/src/` 的识别引擎。
+- 删除旧管线（P5，待用户决定）：删两个 `legacy/` 目录、开关为 `ON` 才登记的测试、录制端的丢帧证据收集；之后
+  `SentenceFixer` 的规整和去误识别可以搬进文字处理链。
+
 ## 附录 A：`design-live-v2.md` §10 迁入原文（2026-11-21 v2，第 554–892 行）
 
 > 以下为迁入时的原文，只把标题各降两级（`##` → `####`）以免与本文节号混淆，正文未改动。其中 §10.1 的结构体是设计草案，

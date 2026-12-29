@@ -7,7 +7,7 @@
 // - 解码线程：SpoolTailReader → IVad → SegmentStateMachine → IAsrEngine；发 busy / partial / final / progress。
 // - 父进程看门线程：ParentWatch 等父进程句柄，返回即 TerminateProcess(GetCurrentProcess())。
 
-#include "subtitle/host/asr_protocol.h"
+#include "subtitle/legacy/asr_protocol.h"
 #include "subtitle/subtitle_error.h"
 #include "subtitle/subtitle_types.h"
 

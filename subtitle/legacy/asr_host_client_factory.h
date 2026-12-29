@@ -8,7 +8,7 @@
 // 两种方式都不需要模型（docs/subtitle/ipc-protocol.md §8、design-live-v2.md §11.1）。
 // 线程：create 在 Runner 线程调用；返回对象归调用方所有（parent 为空时）。
 
-#include "subtitle/host/asr_host_client.h"
+#include "subtitle/legacy/asr_host_client.h"
 
 #include <QString>
 #include <QStringList>

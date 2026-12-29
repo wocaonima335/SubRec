@@ -40,5 +40,5 @@ target_include_directories(thread_module PRIVATE
 
 if(SUBREC_BUILD_SUBTITLE)
     target_link_libraries(thread_module PRIVATE subtitle_tap)
-    target_link_libraries(thread_module PRIVATE subtitle_live)
+    target_link_libraries(thread_module PRIVATE subtitle_recording_health)
 endif()

@@ -6,7 +6,7 @@
 #include "engine_fake.h"
 #include "host_options.h"
 
-#include "subtitle/host/asr_protocol.h"
+#include "subtitle/legacy/asr_protocol.h"
 
 using namespace asrhost;
 using namespace subtitle;

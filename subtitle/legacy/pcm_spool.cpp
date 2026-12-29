@@ -1,4 +1,4 @@
-#include "subtitle/audio/pcm_spool.h"
+#include "subtitle/legacy/pcm_spool.h"
 
 #include <algorithm>
 #include <array>

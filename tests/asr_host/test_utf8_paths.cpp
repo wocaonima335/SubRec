@@ -7,7 +7,7 @@
 #include "test_paths.h"
 #include "wav_builder.h"
 
-#include "subtitle/host/asr_protocol.h"
+#include "subtitle/legacy/asr_protocol.h"
 
 #include <cstdio>
 #include <string>

@@ -17,6 +17,10 @@
   4. `ITimelineMapper`：字幕时间轴与录制/暂停时间轴的映射。
 - 评估工具 `obs_gap_eval.py` 会输出 M1–M10 指标，并在 “Activation” 小节给出各预留接口是否激活的结论。
 
+> **2026-12-29 模块拆分**：文字处理链、引擎内部、管线接口已拆开，旧管线的代码集中到 `subtitle/legacy/` 和
+> `tools/asr_host/legacy/`（开关 `SUBREC_BUILD_LEGACY_SUBTITLE`，默认 ON）。本目录文档里的旧文件路径见
+> `docs/subtitle/interface-contract.md` §18.4 的对照表。
+
 ## 2. 5 项已批准核心决策（D1–D5）
 
 | 决策 | 取值 | 内容 |

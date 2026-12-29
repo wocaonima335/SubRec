@@ -1,6 +1,6 @@
 // ==== 测试夹具：89902bd 的 degrade_controller.cpp，只改命名空间与 include（说明见 degrade_controller_89902bd.h）====
 #include "degrade_controller_89902bd.h"
-#include "subtitle/live/recording_health.h"
+#include "subtitle/legacy/recording_health.h"
 
 #include <algorithm>
 

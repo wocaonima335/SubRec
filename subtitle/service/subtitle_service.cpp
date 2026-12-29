@@ -1,13 +1,15 @@
 // 界面线程：读设置、选管线、把当前录制的状态交给界面。怎样识别和存盘由管线负责（subtitle_pipeline.h）。
 #include "subtitle/service/subtitle_service.h"
 #include "subtitle/core/diagnostic_log.h"
-#include "subtitle/host/subtitle_metatypes.h"
-#include "subtitle/service/legacy_pipeline.h"
+#include "subtitle/service/subtitle_metatypes.h"
 #include "subtitle/service/obs_pipeline.h"
 #include "subtitle/service/pipeline_support.h"
 #include "subtitle/service/subtitle_diagnostics.h"
 #include "subtitle/service/subtitle_pipeline.h"
 #include "subtitle/service/word_packs.h"
+#if SUBREC_LEGACY_SUBTITLE
+#include "subtitle/legacy/legacy_pipeline.h"
+#endif
 #include "subtitle/tap/audio_tap.h"
 #include <QDebug>
 #include <QDir>
@@ -57,10 +59,16 @@ struct ServiceState final : QObject, SubtitleStatus {
     }
     // The one place that knows which pipelines there are. Each is created when it is first chosen.
     SubtitlePipeline &pipeline(const QString &name) {
-        const bool old = name == "legacy";
-        auto &slot = old ? legacy : obs;
-        if (!slot) slot = old ? createLegacyPipeline(*this, thread) : createObsPipeline(*this, thread);
-        return *slot;
+        if (name == "legacy") {
+#if SUBREC_LEGACY_SUBTITLE
+            if (!legacy) legacy = createLegacyPipeline(*this, thread);
+            return *legacy;
+#else
+            qWarning() << "[SubDiag:service] asr/pipeline=legacy is not in this build, using obs";
+#endif
+        }
+        if (!obs) obs = createObsPipeline(*this, thread);
+        return *obs;
     }
     std::vector<SubtitlePipeline *> pipelines() const {
         std::vector<SubtitlePipeline *> created;

@@ -3,9 +3,9 @@
 // 桩行为：不启动进程；命令方法为空操作；start 立即发出 failed(0, NotSupported)。
 
 // Package D: the preceding comments describe the replaced M0 stub.
-#include "subtitle/host/asr_host_client.h"
-#include "subtitle/host/asr_host_client_factory.h"
-#include "subtitle/host/asr_protocol.h"
+#include "subtitle/legacy/asr_host_client.h"
+#include "subtitle/legacy/asr_host_client_factory.h"
+#include "subtitle/legacy/asr_protocol.h"
 #include "capture/test_hook_gate.h"
 
 #include <QCoreApplication>
