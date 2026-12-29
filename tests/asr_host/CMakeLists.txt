@@ -258,6 +258,19 @@ set_tests_properties(host_stream_fake_rtf_sweep PROPERTIES TIMEOUT 150)
 set_tests_properties(host_stream_diag_jump host_stream_diag_lockstep PROPERTIES TIMEOUT 150)
 set_tests_properties(host_stream_diag_summary_periodic host_stream_diag_summary_killed host_stream_diag_cap PROPERTIES TIMEOUT 150)
 
+# 引擎里不带模型的几块（tools/asr_host/capi），直接编译源文件，不经过 DLL。
+add_executable(asr_rolling_tests test_main.cpp test_rolling.cpp
+    "${SUBREC_ASR_REPO_ROOT}/tools/asr_host/capi/clause_rules.cpp")
+set_target_properties(asr_rolling_tests PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+target_include_directories(asr_rolling_tests PRIVATE
+    "${SUBREC_ASR_REPO_ROOT}" "${SUBREC_ASR_REPO_ROOT}/tools/asr_host/capi")
+foreach(case IN ITEMS rules_speech_is_final_once_two_passes_agree rules_speech_ignores_short_clauses_and_numbers
+                      rules_long_speech_settles_for_less rules_need_words_that_match_the_text
+                      rules_lyrics_keep_an_early_mark_inside_the_line rules_lyrics_end_at_a_rest)
+    add_test(NAME ${case} COMMAND asr_rolling_tests ${case})
+    set_tests_properties(${case} PROPERTIES TIMEOUT 15 LABELS "subtitle;asr_host")
+endforeach()
+
 add_executable(asr_capi_tests test_main.cpp test_capi.cpp)
 set_target_properties(asr_capi_tests PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 if(WIN32)
@@ -265,7 +278,7 @@ if(WIN32)
 endif()
 target_link_libraries(asr_capi_tests PRIVATE subrec_asr_engine_fake Threads::Threads)
 if(TARGET subrec_asr_engine)
-    add_dependencies(asr_host_tests asr_capi_tests)
+    add_dependencies(asr_host_tests asr_capi_tests asr_rolling_tests)
 endif()
 foreach(case IN ITEMS capi_buffer_too_small_keeps_result_queued capi_exception_becomes_status
                       capi_bad_alloc_is_105 capi_cancel_from_other_thread capi_utf8_model_path

@@ -1,6 +1,7 @@
 #include "subrec_asr_capi.h"
 
 #include "asr_engine.h"
+#include "clause_rules.h"
 #if !SUBREC_ASR_CAPI_FAKE
 #include "engine_sherpa.h"
 #ifdef _WIN32
@@ -33,6 +34,8 @@
 #include <vector>
 
 namespace {
+using asrhost::isPunctuation;
+using asrhost::spokenCount;
 using subtitle::kAsrSamplesPerMs;
 constexpr int64_t kVadFrame = 512;
 thread_local char lastError[1024]{};
@@ -391,23 +394,6 @@ private:
         }
     }
 
-    // SenseVoice writes punctuation as tokens of its own.
-    static bool isPunctuation(const std::string &token)
-    {
-        for (const char *mark : {"，", "。", "？", "！", "、", "；", "：", ",", ".", "?", "!"})
-            if (token == mark) return true;
-        return false;
-    }
-
-    // A place where a sentence may be cut. The point of "1.94" and the comma of "1,000" are not.
-    static bool isClauseMark(const std::vector<subtitle::Word> &words, size_t i)
-    {
-        const auto digit = [](char c) { return c >= '0' && c <= '9'; };
-        if (!isPunctuation(words[i].text)) return false;
-        return !(words[i].text.size() == 1 && i && i + 1 < words.size() && !words[i - 1].text.empty() &&
-                 !words[i + 1].text.empty() && digit(words[i - 1].text.back()) && digit(words[i + 1].text.front()));
-    }
-
     // Speech without a usable mark still has to be cut somewhere: at the quietest 60 ms of its
     // last 2.5 s, which is between words more often than not.
     int64_t quietCut(int64_t begin, int64_t limit) const
@@ -425,31 +411,6 @@ private:
             if (energy < lowest) { lowest = energy; best = at + window / 2; }
         }
         return best;
-    }
-
-    // Words that carry text: Han characters or pieces of Latin words, not marks.
-    static size_t spokenCount(const std::vector<subtitle::Word> &words, size_t count = SIZE_MAX)
-    {
-        return size_t(std::count_if(words.begin(), words.begin() + ptrdiff_t(std::min(count, words.size())),
-                                    [](const auto &w) { return !isPunctuation(w.text); }));
-    }
-
-    // How long a rest has to be to end a sung line before words[count]. Slow songs rest inside
-    // their lines, for longer than fast ones do between them: a line of a few characters waits
-    // for a long rest, a longer one for a rest that stands out from its own pace.
-    static int64_t lineRestMs(const std::vector<subtitle::Word> &words, size_t count)
-    {
-        constexpr int64_t restMs = 900, shortLineRestMs = 1800;
-        std::vector<int64_t> gaps;
-        int64_t previous = -1;
-        for (size_t i = 0; i < count; ++i) {
-            if (isPunctuation(words[i].text)) continue;
-            if (previous >= 0) gaps.push_back(words[i].beginMs - previous);
-            previous = words[i].beginMs;
-        }
-        if (gaps.size() + 1 < kSongLineChars) return shortLineRestMs;
-        std::nth_element(gaps.begin(), gaps.begin() + ptrdiff_t(gaps.size() / 2), gaps.end());
-        return std::max(restMs, 2 * gaps[gaps.size() / 2]);
     }
 
     bool sentenceOpen() const { return m_song >= 0 || m_vad->inSpeech(); }
@@ -517,17 +478,13 @@ private:
     }
 
     // Rolling drafts: the final model re-reads the open sentence about twice a second, so a
-    // draft is as accurate as the final. A clause that two passes agree on and that ended over
-    // a second ago is final at once: the next pass starts after it. That keeps every pass short
-    // and cuts long speech at punctuation instead of in the middle of a word. Every pass costs
-    // more the longer the sentence is, so after 5 s it is enough that both passes put a mark at
-    // the same place, whatever they made of the words, and after 7 s the mark of one pass will do.
+    // draft is as accurate as the final. What clause_rules.h calls settled is final at once and the
+    // next pass starts after it. That keeps every pass short and cuts long speech at punctuation
+    // instead of in the middle of a word.
     subrec_asr_status roll()
     {
         constexpr int64_t firstPass = 600 * kAsrSamplesPerMs, step = 400 * kAsrSamplesPerMs;
-        constexpr int64_t settledMs = 1000, minClauseMs = 1500;
-        constexpr int64_t longMs = 5000, longSettledMs = 700, urgentMs = 7000, urgentSettledMs = 500, samePlaceMs = 300;
-        constexpr int64_t songOverMs = 2000, songUrgentMs = 9000;
+        constexpr int64_t songOverMs = 2000;
         if (!sentenceOpen()) return listenForSong();
         const auto begin = sentenceBegin();
         // Audio time between passes stays above 1.25 x the last decode, so passes never pile up.
@@ -539,7 +496,7 @@ private:
         if (code != SUBREC_ASR_OK) return code;
         m_draftThrough = m_end;
 
-        const auto nowMs = m_end / kAsrSamplesPerMs, beginMs = begin / kAsrSamplesPerMs;
+        const auto nowMs = m_end / kAsrSamplesPerMs;
         if (m_song >= 0) {
             const auto last = std::find_if(pass.words.rbegin(), pass.words.rend(), [](const auto &w) { return !isPunctuation(w.text); });
             if (last == pass.words.rend() || nowMs - last->beginMs >= songOverMs) { // the voice has stopped
@@ -557,56 +514,10 @@ private:
             }
         }
 
-        std::string joined;
-        for (const auto &word : pass.words) joined += word.text;
-        size_t settled = 0; // words of the clause that becomes final now
-        int64_t restCutMs = -1; // sung lines end at a rest, mostly without a mark
-        if (joined == pass.text && m_draft.begin16k == begin) {
-            const auto count = std::min(pass.words.size(), m_draft.words.size());
-            // Lyrics are shown line by line, and the model likes a mark after the first two or
-            // three words of a line ("在我眼中，你是谁"): that one does not end a sung line.
-            const auto endsClause = [&](size_t i) {
-                return isClauseMark(pass.words, i) && pass.words[i].endMs - beginMs >= minClauseMs &&
-                       (m_song < 0 || spokenCount(pass.words, i) >= kSongLineChars);
-            };
-            for (size_t i = 0; i + 1 < count && pass.words[i].text == m_draft.words[i].text; ++i)
-                if (endsClause(i) && pass.words[i].endMs + settledMs <= nowMs) settled = i + 1;
-            const auto samePlace = [&](const subtitle::Word &mark) {
-                for (size_t i = 0; i < m_draft.words.size(); ++i)
-                    if (isClauseMark(m_draft.words, i) &&
-                        std::abs(m_draft.words[i].beginMs - mark.beginMs) <= samePlaceMs) return true;
-                return false;
-            };
-            const bool urgent = nowMs - beginMs >= urgentMs;
-            if (!settled && nowMs - beginMs >= longMs)
-                for (size_t i = 0; i + 1 < pass.words.size(); ++i)
-                    if (endsClause(i) && pass.words[i].endMs + (urgent ? urgentSettledMs : longSettledMs) <= nowMs &&
-                        (urgent || samePlace(pass.words[i])))
-                        settled = i + 1;
-            if (!settled && m_song >= 0) {
-                const bool tooLong = nowMs - beginMs >= songUrgentMs;
-                int64_t longest = 0;
-                size_t previous = pass.words.size();
-                for (size_t i = 0; i < pass.words.size(); ++i) {
-                    if (!tooLong && (i >= count || pass.words[i].text != m_draft.words[i].text)) break;
-                    if (isPunctuation(pass.words[i].text)) continue;
-                    if (previous < i && pass.words[i].beginMs - beginMs >= minClauseMs) {
-                        const auto rest = pass.words[i].beginMs - pass.words[previous].beginMs;
-                        if (rest > longest && (tooLong || rest >= lineRestMs(pass.words, i))) {
-                            longest = rest;
-                            restCutMs = pass.words[i].beginMs - std::min<int64_t>(100, rest / 2);
-                            settled = i;
-                        }
-                    }
-                    previous = i;
-                }
-            }
-        }
-        if (settled) {
-            // Token times are spikes inside the sounds: cut half way between the mark and the next word.
-            const auto &mark = pass.words[settled - 1];
-            const auto cut = std::clamp((restCutMs >= 0 ? restCutMs : (mark.beginMs + mark.endMs) / 2) * kAsrSamplesPerMs,
-                                        begin + 1, m_end - 1);
+        // What the two passes agree on becomes final; the next pass starts after it.
+        const auto cutHere = m_song >= 0 ? asrhost::cutLyrics(pass, m_draft) : asrhost::cutSpeech(pass, m_draft);
+        if (const auto settled = cutHere.words) {
+            const auto cut = std::clamp(cutHere.atMs * kAsrSamplesPerMs, begin + 1, m_end - 1);
             QueuedResult clause;
             clause.segment = pass;
             clause.segment.id = m_nextId++;
@@ -734,7 +645,6 @@ private:
     subtitle::FinalSegment m_draft; // last rolling pass over the open sentence
     int64_t m_draftThrough = 0;
     static constexpr int64_t kSongWindow = 5000 * kAsrSamplesPerMs;
-    static constexpr size_t kSongLineChars = 6; // a sung line this long may end at a mark or a short rest
     int64_t m_song = -1;            // begin of the open sung line, -1 = none
     int64_t m_songEnd = -1;         // where the last one ended
     int64_t m_probeThrough = 0;     // last time the recogniser listened for singing
