@@ -19,7 +19,7 @@ the release package ships the exact corresponding source.
 
 | File | Purpose |
 | --- | --- |
-| `versions.env` | Pinned upstream repos, refs and commits (externally verified with `git ls-remote` on 2026-10-26) |
+| `versions.env` | Pinned upstream repos, refs and commits (externally verified with `git ls-remote` on 2026-10-26). `NVCODEC_MIRROR` is tried only when `NVCODEC_REPO` cannot be cloned; the commit check is the same |
 | `build-ffmpeg.sh` | Fetch + verify pins, build static deps, configure/build FFmpeg, check result |
 | `collect-sources.sh` | Create `sources/` (git-archive tarballs, build scripts, `BUILD_CONFIG.txt`, `SHA256SUMS`) |
 | `BUILD_WARNINGS.md` | Every warning of the first real build, with verdict and reason |

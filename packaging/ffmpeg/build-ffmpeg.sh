@@ -59,21 +59,38 @@ export PKG_CONFIG_LIBDIR=$DEPS/lib/pkgconfig
 export PKG_CONFIG_PATH=
 
 # --- fetch ----------------------------------------------------------------------------
-# fetch NAME REPO REF COMMIT [SPARSE_PATH...]
+# clone_ref REPO REF DIR [SPARSE_PATH...]
+# Runs as an `if` condition, where `set -e` is off: every command must be chained with &&.
+clone_ref() {
+    local repo=$1 ref=$2 dir=$3; shift 3
+    if [ $# -gt 0 ]; then
+        git clone --quiet --depth 1 --filter=blob:none --sparse --branch "$ref" "$repo" "$dir" \
+            && git -C "$dir" sparse-checkout set "$@"
+    else
+        git clone --quiet --depth 1 --branch "$ref" "$repo" "$dir"
+    fi
+}
+
+# fetch NAME "REPO [MIRROR...]" REF COMMIT [SPARSE_PATH...]
 # Shallow-clones REF and requires that HEAD is exactly COMMIT (a commit id, never an annotated
 # tag object). A moved branch (x264 "stable") falls back to fetching COMMIT.
+# A MIRROR is tried only when the clone before it fails; COMMIT is checked whichever one is used.
 fetch() {
-    local name=$1 repo=$2 ref=$3 commit=$4; shift 4
-    local dir=$SRC/$name head
+    local name=$1 repos=$2 ref=$3 commit=$4; shift 4
+    local dir=$SRC/$name head repo
     if [ ! -d "$dir/.git" ]; then
-        log "clone $name $ref"
-        if [ $# -gt 0 ]; then
-            git clone --quiet --depth 1 --filter=blob:none --sparse --branch "$ref" "$repo" "$dir"
-            git -C "$dir" sparse-checkout set "$@"
-        else
-            git clone --quiet --depth 1 --branch "$ref" "$repo" "$dir"
-        fi
+        for repo in $repos; do
+            log "clone $name $ref from $repo"
+            if clone_ref "$repo" "$ref" "$dir" "$@"; then
+                break
+            fi
+            log "warning: $name: cannot clone $repo"
+            rm -rf "$dir"
+        done
+        [ -d "$dir/.git" ] || die "$name: no repository could be cloned ($repos)"
     fi
+    # The repository really used (also right when the checkout is left from an earlier run).
+    repo=$(git -C "$dir" remote get-url origin)
     head=$(git -C "$dir" rev-parse HEAD)
     if [ "$head" != "$commit" ]; then
         log "$name: $ref is at $head, fetching pinned $commit"
@@ -90,7 +107,7 @@ fetch() {
 
 : > "$INFO/sources.tsv"
 fetch ffmpeg           "$FFMPEG_REPO"  "$FFMPEG_REF"  "$FFMPEG_COMMIT"
-fetch nv-codec-headers "$NVCODEC_REPO" "$NVCODEC_REF" "$NVCODEC_COMMIT"
+fetch nv-codec-headers "$NVCODEC_REPO $NVCODEC_MIRROR" "$NVCODEC_REF" "$NVCODEC_COMMIT"
 fetch amf              "$AMF_REPO"     "$AMF_REF"     "$AMF_COMMIT" amf/public/include
 fetch libvpl           "$LIBVPL_REPO"  "$LIBVPL_REF"  "$LIBVPL_COMMIT"
 case $VARIANT in
